@@ -208,7 +208,16 @@ Run the same commands on a second machine and the two managers share the work. N
 be configured: they find each other's claims in the repository.
 
 `github-issue-worker watch --dry-run` does everything except write: it logs every claim, label,
-comment, push and merge it would have made.
+comment, push and merge it would have made. Every command takes `--dry-run`, before or after its
+name. Nothing outside the cache directory is written: no claim ref, no branch or checkpoint push, no
+GitHub request other than a read, no `config.json`, `state.json` or `history.jsonl`. Each write left
+out is logged as `dry run, not written: …`. What a dry run would have written it keeps in memory for
+the rest of the command, so a claim it "took" is renewed and released like a real one. Run
+transcripts go to the cache's `dry-run/logs/`, the one-manager lock and the local control files to
+`dry-run/` there, so a dry run never contends with a real manager, and `remove --dry-run` never asks
+a running manager to remove anything. `ui --demo --screenshots <dir> --dry-run` lists the
+screenshots it would have taken. A dry run stops where a step has to read back what it never wrote,
+such as the checks of a pull request it did not open.
 
 `github-issue-worker once` is `watch --once` as its own command, for cron or a scheduler: the same
 startup checks, exactly one poll-and-work pass, and it waits for the work that pass started before
