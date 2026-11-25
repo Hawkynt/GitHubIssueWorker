@@ -231,3 +231,15 @@ def test_given_only_the_session_start_when_observed_then_nothing_has_worked_yet(
     observed = CopilotAdapter("copilot").observe(run(tmp_path), first_line)
     assert observed.session == FIRST_SESSION
     assert observed.worked is False and observed.models == ()
+
+
+def test_given_a_limit_warning_on_a_successful_run_when_reported_then_it_is_no_limit(
+    tmp_path: Path,
+) -> None:
+    write_outcome(tmp_path)
+    warning = "You've used over 75% of your weekly rate limit. Your limit resets in 2 days."
+    report = CopilotAdapter("copilot").report(
+        run(tmp_path), exit_code=0, stdout=fixture("first-run.ndjson"), stderr=warning
+    )
+    assert report.limit is None and report.error is None
+    assert report.outcome is not None and report.outcome.kind == "done"

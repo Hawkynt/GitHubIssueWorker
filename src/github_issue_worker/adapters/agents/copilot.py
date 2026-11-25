@@ -121,8 +121,10 @@ class CopilotAdapter:
             if event.get("type") == "session.error"
         ]
         session = observed.session
+        failed = exit_code != 0 or bool(failures)
+        # Only a failed run can be limited: Copilot also warns at 50 to 95 % of a limit.
         messages = [m for m in failures if m] + [
-            line.strip() for line in stderr.splitlines() if line.strip()
+            line.strip() for line in stderr.splitlines() if line.strip() and failed
         ]
         for message in messages:
             if _LIMIT.search(message):
@@ -138,7 +140,7 @@ class CopilotAdapter:
         usage = None if run.session else _usage(run.worktree / USAGE_FILE)
         outcome, problem = read_outcome(run.worktree)
         error = problem
-        if exit_code != 0 or failures:
+        if failed:
             error = "; ".join(m for m in failures if m) or stderr.strip() or f"exit {exit_code}"
         report = RunReport(session, outcome, usage=usage, error=error)
         return replace(
