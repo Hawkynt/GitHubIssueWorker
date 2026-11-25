@@ -439,6 +439,31 @@ def test_given_an_installation_that_does_not_answer_when_detected_then_it_says_w
     assert "version" not in found["codex"]
 
 
+def test_given_copilot_on_path_when_detected_then_it_is_proposed_with_its_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from github_issue_worker.adapters.installations import Unavailable
+
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    tool(tmp_path / "bin" / ("copilot.cmd" if sys.platform == "win32" else "copilot"))
+
+    def answers(proposal: dict[str, object], home: Path) -> str:
+        return "GitHub Copilot CLI 1.0.115."
+
+    def silent(proposal: dict[str, object], home: Path) -> str:
+        raise Unavailable("copilot --version failed")
+
+    [found] = detect_workers(tmp_path, probe=answers)
+    assert (found["name"], found["agent"], found["installation"]) == (
+        "copilot",
+        "copilot",
+        {"type": "path"},
+    )
+    assert found["version"] == "GitHub Copilot CLI 1.0.115."
+    [unproven] = detect_workers(tmp_path, probe=silent)
+    assert unproven["problem"] == "copilot --version failed" and "version" not in unproven
+
+
 def test_given_an_unproven_installation_when_saving_detected_workers_then_it_is_left_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
