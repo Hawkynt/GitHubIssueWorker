@@ -267,7 +267,7 @@ def test_given_a_copilot_worker_when_saved_from_its_page_then_model_and_effort_a
     client: TestClient, backend: DemoBackend
 ) -> None:
     form = {
-        "name": "copilot",
+        "name": "copilot-2",
         "agent": "copilot",
         "account": "openai-plus",
         "model": "gpt-6-luna",
@@ -275,9 +275,9 @@ def test_given_a_copilot_worker_when_saved_from_its_page_then_model_and_effort_a
         "installation.type": "path",
     }
     client.post("/workers/new", data=form)
-    saved = next(w for w in backend.config().workers if w.name == "copilot")
+    saved = next(w for w in backend.config().workers if w.name == "copilot-2")
     assert (saved.agent, saved.model, saved.effort) == ("copilot", "gpt-6-luna", "high")
-    page = client.get("/workers/copilot").text
+    page = client.get("/workers/copilot-2").text
     assert 'name="effort"' in page and "xhigh" in page
 
 
@@ -862,6 +862,14 @@ def test_given_the_cockpit_when_shown_then_every_lane_names_its_harness_version(
     assert "2.1.331 (Claude Code)" in crew and "codex-cli 0.169.0" in crew
 
 
+def test_given_the_demo_cockpit_when_shown_then_a_copilot_lane_shows_its_model_and_version(
+    client: TestClient,
+) -> None:
+    crew = client.get("/workers").text.split('aria-label="Crew"', 1)[1].split("</section>", 1)[0]
+    assert "Copilot" in crew and "GitHub Copilot CLI 1.0.115." in crew
+    assert "Claude Sonnet 4.5" in crew
+
+
 def test_given_a_worker_described_by_hand_when_it_answers_then_it_is_added(
     client: TestClient, backend: DemoBackend
 ) -> None:
@@ -897,7 +905,7 @@ def test_given_a_portable_folder_when_previewed_then_each_profile_shows_tool_ver
     assert "codex-cli 0.169.0" in rows["ChatGPTCodex"]
     assert "not signed in" in rows["GoogleGemini"]
     assert "<button disabled" in rows["GoogleGemini"]
-    assert "copilot is not a supported agent" in rows["copilot"]
+    assert "ClaudeCodePortable cannot run copilot workers" in rows["copilot"]
 
 
 def test_given_a_portable_profile_when_added_twice_then_two_workers_use_it(

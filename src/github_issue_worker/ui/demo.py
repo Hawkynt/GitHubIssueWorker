@@ -52,6 +52,7 @@ CONFIG = {
         "openai-plus": {},
         "google-pro": {},
         "local-gpu": {},
+        "github-copilot": {},
     },
     "workers": [
         {
@@ -109,6 +110,14 @@ CONFIG = {
             "account": "local-gpu",
             "priority": 9,
             "installation": {"type": "claudelocal"},
+        },
+        {
+            "name": "copilot",
+            "agent": "copilot",
+            "account": "github-copilot",
+            "priority": 4,
+            "model": "claude-sonnet-4.5",
+            "effort": "high",
         },
         {"name": "opencode", "agent": "opencode", "account": "local-gpu", "priority": 10},
     ],
@@ -231,6 +240,15 @@ _WORKERS = (
         agent_kind="claude",
     ),
     WorkerView(
+        "copilot",
+        "Copilot",
+        "github-copilot",
+        "Claude Sonnet 4.5",
+        "idle",
+        group="copilot",
+        agent_kind="copilot",
+    ),
+    WorkerView(
         "opencode",
         "OpenCode",
         "local-gpu",
@@ -245,6 +263,7 @@ VERSIONS = {
     "claude": "2.1.331 (Claude Code)",
     "codex": "codex-cli 0.169.0",
     "antigravity": "1.1.1",
+    "copilot": "GitHub Copilot CLI 1.0.115.",
 }
 """What the demo's installations answer ``--version`` with, as real ones did (F15.9)."""
 
@@ -842,7 +861,7 @@ class DemoBackend:
 
         return [
             profile("ChatGPTCodex", "codex", version=VERSIONS["codex"]),
-            profile("copilot", "copilot", problem="copilot is not a supported agent"),
+            profile("copilot", "copilot", problem="ClaudeCodePortable cannot run copilot workers"),
             profile("default", "claude", version=VERSIONS["claude"]),
             profile("GoogleGemini", "antigravity", problem="agy --version failed: not signed in"),
         ]
