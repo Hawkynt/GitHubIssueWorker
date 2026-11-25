@@ -178,3 +178,10 @@ def test_change_lines_are_the_subject_and_the_bodys_change_lines() -> None:
         "# checkboxes get an outline, their background cannot be styled",
     ]
     assert change_lines(PROSE) == ["+ the Settings page highlights unsaved values (F14.12)"]
+
+
+@pytest.mark.parametrize("word", ["Copilot", "copilot", "COPILOT"])
+def test_given_a_commit_naming_copilot_when_checked_by_default_then_it_is_refused(
+    word: str,
+) -> None:
+    assert Rule.AI_TRACE in rules(f"# retry on timeout{BODY}\nWritten with {word}.")

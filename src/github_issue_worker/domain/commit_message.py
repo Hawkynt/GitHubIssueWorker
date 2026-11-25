@@ -20,6 +20,7 @@ DEFAULT_FORBIDDEN_WORDS = (
     "gemini",
     "antigravity",
     "opencode",
+    "copilot",
     "llm",
     "agents?",
 )
