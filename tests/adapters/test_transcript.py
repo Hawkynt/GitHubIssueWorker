@@ -50,3 +50,24 @@ def test_anything_unrecognised_is_shown_as_it_is() -> None:
     entries = transcript("plain text from a launcher\n" + json.dumps({"odd": 1}))
     assert [entry.kind for entry in entries] == ["raw", "raw"]
     assert entries[0].text == "plain text from a launcher"
+
+
+def test_given_a_copilot_run_when_rendered_then_it_shows_its_tool_steps_and_answer() -> None:
+    entries = transcript(read("copilot/first-run.ndjson"))
+    assert [entry.title for entry in entries if entry.kind == "tool"] == ["apply_patch"]
+    assert any(entry.kind == "output" and "hello.txt" in entry.text for entry in entries)
+    assert [entry.text for entry in entries if entry.kind == "message"] == ["done"]
+    assert entries[-1].kind == "done"
+    assert not any(entry.kind == "raw" for entry in entries)
+
+
+def test_given_a_resumed_copilot_run_when_rendered_then_its_reasoning_is_shown() -> None:
+    entries = transcript(read("copilot/resume.ndjson"))
+    assert any(entry.kind == "thinking" for entry in entries)
+
+
+def test_given_a_failed_copilot_run_when_rendered_then_the_error_is_called_out() -> None:
+    entries = transcript(read("copilot/model-error.ndjson"))
+    assert [entry.kind for entry in entries] == ["error", "error"]
+    assert "is not available" in entries[0].text
+    assert entries[1].text == "exit 1"
