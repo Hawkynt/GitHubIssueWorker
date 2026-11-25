@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 SCREENSHOTS = (
     ("issues.png", "/", True),
     ("workers.png", "/workers", True),
+    ("worker.png", "/workers/claude", True),
     ("log.png", "/workers/claude/log", False),
     ("issue.png", "/issues/acme/telemetry-gateway/214", True),
     ("repositories.png", "/repositories", False),

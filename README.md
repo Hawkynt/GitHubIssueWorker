@@ -276,6 +276,12 @@ motion.
 
 ![Cockpit with readouts, crew lanes, throughput, model mix and time to merge](docs/screenshots/workers.png)
 
+**Worker.** One worker's every setting: its agent, account and installation, and the model it runs
+on, picked from the agent's known models or typed, with the effort the agent reasons at, offered as
+exactly the levels that agent accepts.
+
+![The settings of one worker with its model and effort](docs/screenshots/worker.png)
+
 **Log.** What a local agent says and does while it works: its messages, the commands and tools it
 runs, and their output, refreshed as it goes.
 
