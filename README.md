@@ -880,7 +880,8 @@ recognised as aliases. Editing or atomically replacing the configuration does no
 
 Ownership lasts through shutdown and is released by the operating system even after a crash or
 forced termination; no stale PID cleanup is needed. Lock files live in the machine's temporary
-directory and are retained for safe reuse; they are not configuration settings. Failure to access
+directory (a dry run's in the cache's `dry-run/locks/`, so it never blocks a real manager, F10.4) and
+are retained for safe reuse; they are not configuration settings. Failure to access
 or acquire the lock for reasons other than an existing owner refuses startup with a diagnostic.
 Managers using different configuration paths may run together (use different UI ports or `--no-ui`
 where needed); each keeps its own state, manager id and cache, see below. Managers on different machines remain independent even with the same configuration
@@ -1009,7 +1010,8 @@ removes another's worktree. `--state-dir` and `--cache-dir` replace these defaul
 configurations the same explicit directory makes them one manager in the claims and is not supported.
 
 Each invocation keeps its transcript under the state directory's
-`logs/<owner>/<repository>/<issue>/` as a unique `.ndjson` file. A matching `.json` file records
+`logs/<owner>/<repository>/<issue>/` as a unique `.ndjson` file (a dry run's under the cache's
+`dry-run/logs/` instead, F10.4). A matching `.json` file records
 `transcript` (the filename), `worker` (the executing worker), `cost_usd` (`null` when unknown)
 and `stderr` (diagnostic output). Retries and continuations have separate records, including when
 started by the same worker within one second. Missing monetary costs remain unknown; reported zero
@@ -1316,7 +1318,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟥 **F10.2** `once`: one poll-and-work pass, for cron or a scheduler.
 - [ ] 🟥 **F10.3** `work <owner/repo#n> [--worker <name>]`: claim and work exactly one issue now with
   an idle worker, ignoring the queue order but never another worker's valid claim.
-- [ ] 🟥 **F10.4** `--dry-run` on every command: no claim, label, comment, push, merge or file outside
+- [x] 🟥 **F10.4** `--dry-run` on every command: no claim, label, comment, push, merge or file outside
   the cache is written, and each would-be write is logged.
 - [ ] 🟥 **F10.5** `release <owner/repo#n> [--force]`: release a claim with a checkpoint. Without
   `--force` only this manager's claims; with it any claim, recorded in the claim's history.
