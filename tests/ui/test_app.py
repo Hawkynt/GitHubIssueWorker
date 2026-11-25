@@ -263,6 +263,24 @@ def test_a_command_worker_with_limit_patterns_and_exit_codes_is_saved_from_its_p
     assert "75, 3" in client.get("/workers/mycli").text
 
 
+def test_given_a_copilot_worker_when_saved_from_its_page_then_model_and_effort_are_kept(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    form = {
+        "name": "copilot",
+        "agent": "copilot",
+        "account": "openai-plus",
+        "model": "gpt-6-luna",
+        "effort": "high",
+        "installation.type": "path",
+    }
+    client.post("/workers/new", data=form)
+    saved = next(w for w in backend.config().workers if w.name == "copilot")
+    assert (saved.agent, saved.model, saved.effort) == ("copilot", "gpt-6-luna", "high")
+    page = client.get("/workers/copilot").text
+    assert 'name="effort"' in page and "xhigh" in page
+
+
 def test_an_invalid_worker_is_refused(client: TestClient) -> None:
     form = {
         "name": "x",

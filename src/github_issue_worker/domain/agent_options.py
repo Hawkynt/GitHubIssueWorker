@@ -3,7 +3,9 @@
 Both are the vendors' own: Claude Code 2.1.332 documents ``--effort <level>`` with the levels below
 and the model aliases in ``claude --help``; Codex 0.160.0 takes ``model_reasoning_effort`` with
 the levels of its configuration and lists its models with the reasoning levels each supports in its
-own model cache. The model lists are suggestions only: any name the agent accepts may be typed.
+own model cache; the Copilot CLI documents ``--reasoning-effort <level>`` with the levels below
+in ``copilot --help``. The model lists are suggestions only: any name the agent accepts may be
+typed.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 _EFFORT_LEVELS: dict[str, tuple[str, ...]] = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
     "codex": ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"),
+    "copilot": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
 }
 
 _KNOWN_MODELS: dict[str, tuple[str, ...]] = {
