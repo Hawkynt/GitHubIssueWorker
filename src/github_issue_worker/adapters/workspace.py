@@ -63,10 +63,6 @@ class Workspace:
         self.dry_run = dry_run
         """Push nothing and log each push instead (F10.4); the cache itself is still written."""
 
-    @property
-    def cache(self) -> Path:
-        return self._cache
-
     # --- layout ----------------------------------------------------------------------------------
 
     def _root(self, repository: str) -> Path:

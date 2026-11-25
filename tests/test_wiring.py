@@ -12,6 +12,7 @@ import pytest
 import github_issue_worker.wiring as wiring
 from github_issue_worker.adapters.state_store import JsonStateStore
 from github_issue_worker.application.coordinator import Coordinator
+from github_issue_worker.application.github_host import GitHubHost
 from github_issue_worker.application.manager import RepositoryWatch, WorkerSlot
 from github_issue_worker.configuration import (
     Configuration,
@@ -1089,3 +1090,61 @@ def test_given_an_effort_edited_live_when_the_worker_runs_next_then_it_uses_the_
     runtime.sync_slots()
     args = runtime.adapters["claude"].invocation(run).argv
     assert args[args.index("--effort") + 1] == "low"
+
+
+def _dry_runtime(tmp_path: Path) -> Runtime:
+    from github_issue_worker.wiring import build_runtime
+
+    return build_runtime(
+        Configuration(repositories=[RepositorySettings(repository="o/r")]),
+        tmp_path / "home",
+        tmp_path / "state" / "state.json",
+        tmp_path / "cache",
+        dry_run=True,
+    )
+
+
+def test_given_dry_run_when_the_runtime_is_built_then_every_writer_is_a_dry_one(
+    tmp_path: Path,
+) -> None:
+    from github_issue_worker.application.dry_run import DryRunClaims
+
+    runtime = _dry_runtime(tmp_path)
+    watch = runtime.watch(RepositorySettings(repository="o/r"))
+
+    assert isinstance(watch.store, DryRunClaims)
+    assert isinstance(watch.coordinator.store, DryRunClaims)
+    assert isinstance(watch.host, GitHubHost) and watch.host.dry_run
+    assert runtime.workspace.dry_run
+    assert not (tmp_path / "state").exists()  # not even the manager id is written
+
+
+def test_given_dry_run_when_a_run_is_logged_and_recorded_then_nothing_lands_in_the_state_dir(
+    tmp_path: Path,
+) -> None:
+    from github_issue_worker.application.history import RunRecord
+
+    runtime = _dry_runtime(tmp_path)
+    started = datetime(2026, 11, 25, tzinfo=UTC)
+
+    log = runtime._new_log(WorkerSlot(name="w", agent="claude", account="a"), "o/r", 1)
+    runtime.record(
+        RunRecord("o/r", 1, "w", "claude", "m", "first", "merged", started, started, started)
+    )
+
+    assert log.is_relative_to(tmp_path / "cache" / "dry-run" / "logs")
+    assert not (tmp_path / "state").exists()
+
+
+def test_given_dry_run_when_a_repository_is_removed_then_the_configuration_file_is_unchanged(
+    tmp_path: Path,
+) -> None:
+    from github_issue_worker.configuration import save
+
+    path = tmp_path / "config.json"
+    save(Configuration(repositories=[RepositorySettings(repository="o/r")]), path)
+    before = path.read_bytes()
+
+    _dry_runtime(tmp_path).remove_repository("o/r", path)
+
+    assert path.read_bytes() == before

@@ -426,6 +426,7 @@ def test_given_the_live_backend_when_a_worker_is_paused_then_the_configuration_k
     runtime = SimpleNamespace(
         config=config,
         apply=lambda new, manager: (applied.append(new), setattr(runtime, "config", new)),
+        dry_run=False,
     )
     path = tmp_path / "config.json"
     backend = RuntimeBackend(runtime, SimpleNamespace(workers=[]), path, lambda *_: [])  # type: ignore[arg-type]
@@ -436,6 +437,32 @@ def test_given_the_live_backend_when_a_worker_is_paused_then_the_configuration_k
 
     backend.set_worker_enabled("claude.2", True)  # an instance names its worker
     assert load(path).workers[0].enabled is True
+
+
+def test_given_a_dry_run_when_the_ui_saves_settings_then_they_apply_but_config_json_is_untouched(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from github_issue_worker.configuration import AccountSettings, Configuration, WorkerSettings
+
+    config = Configuration(
+        accounts={"a": AccountSettings()},
+        workers=[WorkerSettings(name="claude", agent="claude", account="a")],
+    )
+    applied: list[Configuration] = []
+    runtime = SimpleNamespace(
+        config=config,
+        apply=lambda new, manager: (applied.append(new), setattr(runtime, "config", new)),
+        dry_run=True,
+    )
+    path = tmp_path / "config.json"
+    backend = RuntimeBackend(runtime, SimpleNamespace(workers=[]), path, lambda *_: [])  # type: ignore[arg-type]
+
+    with caplog.at_level("INFO"):
+        backend.set_worker_enabled("claude", False)
+
+    assert applied[-1].workers[0].enabled is False
+    assert not path.exists()
+    assert f"dry run, not written: {path}" in caplog.text
 
 
 def test_given_the_live_backend_when_paused_then_the_runtime_state_holds_it() -> None:

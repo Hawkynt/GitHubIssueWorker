@@ -411,7 +411,7 @@ class RuntimeBackend:
             self._runtime.apply(config, self._manager)
         except (WorkspaceError, GitHubError, ClaimStoreError, GhUnavailable) as error:
             raise ActionError(f"Not applied: {error}") from None
-        save(config, self._path)
+        save(config, self._path, dry_run=self._runtime.dry_run)
 
     def check_repository(self, repository: str) -> None:
         try:

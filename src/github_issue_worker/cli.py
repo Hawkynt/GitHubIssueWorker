@@ -51,6 +51,7 @@ _REPOSITORY = re.compile(
     r"(?:\.git)?(?:/issues/(?P<issue>\d+))?/?$"
 )
 _DRAIN_WAIT_SECONDS = 5.0
+_DRY_RUN_HELP = "write nothing outside the cache; log every write left out"
 
 
 class _Host(Protocol):
@@ -115,16 +116,26 @@ def _add(config: Configuration, path: Path, args: argparse.Namespace, hosts: Hos
     if repository not in {r.repository for r in config.repositories}:
         # Assigned, not appended: only assignment marks the key as set, and save writes set keys.
         config.repositories = [*config.repositories, RepositorySettings(repository=repository)]
-        save(config, path)
+        save(config, path, dry_run=args.dry_run)
     print(f"watching {repository}")
     return 0
 
 
 def _control_directory(args: argparse.Namespace, home: Path) -> Path:
+    """The state directory; a dry run's own below the cache, apart from any real manager's."""
     from github_issue_worker.wiring import state_dir
 
+    if args.dry_run:
+        return _dry_run_directory(args, home)
     state, _ = _dirs(args)
     return state.parent if state is not None else state_dir(home)
+
+
+def _dry_run_directory(args: argparse.Namespace, home: Path) -> Path:
+    from github_issue_worker.wiring import cache_dir, dry_run_dir
+
+    _, cache = _dirs(args)
+    return dry_run_dir(cache or cache_dir(home))
 
 
 def _remove(
@@ -150,7 +161,7 @@ def _workers(config: Configuration, path: Path, args: argparse.Namespace, home: 
         print(json.dumps(proposed, indent=2))
         if args.save:
             _add_detected_workers(config, proposed)
-            save(config, path)
+            save(config, path, dry_run=args.dry_run)
         return 0
 
     from github_issue_worker.adapters.installations import Unavailable, resolve
@@ -183,7 +194,7 @@ def _watch(
         _add_detected_workers(
             config, detect_workers(home, config.manager.portable_roots), enabled=False
         )
-        save(config, path)
+        save(config, path, dry_run=args.dry_run)
 
     runtime = runtime_factory(config, home, *_dirs(args))
     if first_run or getattr(args, "paused", False):
@@ -323,6 +334,14 @@ def _ui(args: argparse.Namespace) -> int:
     if not args.demo:
         print("the UI is part of `watch`; `ui --demo` serves the demo fleet", file=sys.stderr)
         return 2
+    if args.screenshots and args.dry_run:
+        from github_issue_worker.application.dry_run import would
+        from github_issue_worker.ui.server import SCREENSHOTS
+
+        for name, _, _ in SCREENSHOTS:
+            would(str(args.screenshots / name))
+            print(args.screenshots / name)
+        return 0
     if args.screenshots:
         for written in capture_screenshots(DemoBackend(), args.screenshots):
             print(written)
@@ -424,7 +443,7 @@ def _release(config: Configuration, args: argparse.Namespace, home: Path) -> int
     from github_issue_worker.wiring import build_runtime
 
     repository, number = normalize_issue(args.issue)
-    runtime = build_runtime(config, home, *_dirs(args))
+    runtime = build_runtime(config, home, *_dirs(args), dry_run=args.dry_run)
     settings = next((r for r in config.repositories if r.repository == repository), None)
     watch = runtime.watch(settings or RepositorySettings(repository=repository))
     stored = watch.store.read(number)
@@ -449,7 +468,7 @@ def _work(config: Configuration, args: argparse.Namespace, home: Path) -> int:
     from github_issue_worker.wiring import build_runtime
 
     repository, number = normalize_issue(args.issue)
-    runtime = build_runtime(config, home, *_dirs(args))
+    runtime = build_runtime(config, home, *_dirs(args), dry_run=args.dry_run)
     settings = next((r for r in config.repositories if r.repository == repository), None)
     watch = runtime.watch(settings or RepositorySettings(repository=repository))
     slots = [s for s in runtime.slots if s.available and (args.worker in (None, s.name))]
@@ -471,10 +490,13 @@ def _work(config: Configuration, args: argparse.Namespace, home: Path) -> int:
     return 0 if verdict.kind in ("merged", "needs-input", "awaiting-review", "paused") else 1
 
 
-def _build_runtime() -> RuntimeFactory:
+def _build_runtime(dry_run: bool) -> RuntimeFactory:
     from github_issue_worker.wiring import build_runtime
 
-    return build_runtime
+    def build(config: Configuration, home: Path, state: Path | None, cache: Path | None) -> Runtime:
+        return build_runtime(config, home, state, cache, dry_run=dry_run)
+
+    return build
 
 
 def _dirs(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
@@ -501,6 +523,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cache-dir", type=Path, help="clones and worktrees (default: ~/.cache/...)"
     )
+    parser.add_argument("--dry-run", action="store_true", help=_DRY_RUN_HELP)
     commands = parser.add_subparsers(dest="command", required=True)
 
     add = commands.add_parser("add", help="watch a repository you can push to")
@@ -566,6 +589,11 @@ def _parser() -> argparse.ArgumentParser:
     release.add_argument("--force", action="store_true", help="also another manager's claim")
 
     commands.add_parser("status", help="workers, accounts and claims")
+    for command in commands.choices.values():
+        # After the command's name too, without overriding one given before it.
+        command.add_argument(
+            "--dry-run", action="store_true", default=argparse.SUPPRESS, help=_DRY_RUN_HELP
+        )
     return parser
 
 
@@ -586,7 +614,8 @@ def main(
     args.config_path, args.home = path, home
     try:
         if args.command in {"watch", "once"}:
-            with manager_lock(path) as target:
+            locks = _dry_run_directory(args, home) / "locks" if args.dry_run else None
+            with manager_lock(path, locks) as target:
                 # Use the exact target locked, even if a symlink is retargeted during startup.
                 return _run_command(args, parser, target, home, host_factory, runtime_factory)
         return _run_command(args, parser, path, home, host_factory, runtime_factory)
@@ -614,15 +643,15 @@ def _run_command(
         from github_issue_worker.adapters.gh_api import GhApi
         from github_issue_worker.application.github_host import GitHubHost
 
-        return GitHubHost(GhApi(home=home), repository)
+        return GitHubHost(GhApi(home=home), repository, dry_run=args.dry_run)
 
     try:
         if args.command == "add":
             return _add(config, path, args, host_factory or hosts)
         if args.command == "remove":
-            return _remove(path, args, home, runtime_factory or _build_runtime())
+            return _remove(path, args, home, runtime_factory or _build_runtime(args.dry_run))
         if args.command == "list":
-            return _list(config, args, home, runtime_factory or _build_runtime())
+            return _list(config, args, home, runtime_factory or _build_runtime(args.dry_run))
         if args.command == "workers":
             return _workers(config, path, args, home)
         if args.command == "watch":
@@ -631,7 +660,7 @@ def _run_command(
                     config,
                     args,
                     home,
-                    runtime_factory or _build_runtime(),
+                    runtime_factory or _build_runtime(args.dry_run),
                     path,
                     once=args.once,
                     no_ui=args.no_ui,
@@ -642,7 +671,7 @@ def _run_command(
                     config,
                     args,
                     home,
-                    runtime_factory or _build_runtime(),
+                    runtime_factory or _build_runtime(args.dry_run),
                     path,
                     once=True,
                     no_ui=True,
@@ -650,7 +679,7 @@ def _run_command(
         if args.command == "ui":
             return _ui(args)
         if args.command == "status":
-            return _status(config, args, home, runtime_factory or _build_runtime())
+            return _status(config, args, home, runtime_factory or _build_runtime(args.dry_run))
         if args.command == "release":
             return _release(config, args, home)
         if args.command == "work":

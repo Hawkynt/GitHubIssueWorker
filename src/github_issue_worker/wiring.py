@@ -28,6 +28,7 @@ from github_issue_worker.adapters.state_store import JsonStateStore
 from github_issue_worker.adapters.verifier import Verifier
 from github_issue_worker.adapters.workspace import Workspace, WorkspaceError
 from github_issue_worker.application.coordinator import ClaimHandle, Coordinator
+from github_issue_worker.application.dry_run import DryRunClaims
 from github_issue_worker.application.github_host import GitHubHost
 from github_issue_worker.application.history import HistoryStore, RunRecord
 from github_issue_worker.application.housekeeping import Housekeeping
@@ -62,6 +63,7 @@ from github_issue_worker.ports.agents import (
     RunObservation,
     RunReport,
 )
+from github_issue_worker.ports.claims import ClaimStore
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +79,11 @@ def log_dir(state: Path, repository: str, issue: int) -> Path:
 
 def cache_dir(home: Path) -> Path:
     return home / ".cache" / "GitHubIssueWorker"
+
+
+def dry_run_dir(cache: Path) -> Path:
+    """Where a dry run keeps what a real run keeps outside the cache (F10.4)."""
+    return cache / "dry-run"
 
 
 def remote_url(repository: str) -> str:
@@ -302,20 +309,26 @@ class Runtime:
     _version_checked: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     probe: Callable[[WorkerSettings, Path], str] = worker_version
     """Proves a worker's installation exists and says its version; replaceable in tests."""
+    dry_run: bool = False
+    """Write nothing outside the cache and log each write left out (F10.4)."""
+    log_root: Path | None = None
+    """Where run transcripts go, when not beside the state (a dry run keeps them in the cache)."""
 
     def watch(self, settings: RepositorySettings) -> RepositoryWatch:
         name = settings.repository
         if name not in self.watches:
-            store = GitClaimStore(
+            store: ClaimStore = GitClaimStore(
                 lambda: self.workspace.clone(name), home=self.home, push_url=remote_url(name)
             )
+            if self.dry_run:
+                store = DryRunClaims(store)
             fleet = self.config.fleet
             coordinator = Coordinator(
                 store,
                 self.api.clock,
                 ClaimPolicy(fleet.claim_validity, fleet.claim_grace, fleet.max_takeovers),
             )
-            host = GitHubHost(self.api, name)
+            host = GitHubHost(self.api, name, dry_run=self.dry_run)
             watch = RepositoryWatch(
                 name=name,
                 host=host,
@@ -411,7 +424,7 @@ class Runtime:
         """Each agent run's output gets its own file, kept for the issue's log page."""
         stamp = self.api.clock.now().strftime("%Y%m%dT%H%M%S")
         path = (
-            log_dir(self.state_path.parent, repository, issue)
+            log_dir(self.log_root or self.state_path.parent, repository, issue)
             / f"{stamp}-{slot.name}-{uuid4().hex}.ndjson"
         )
         slot.log_path = path
@@ -528,7 +541,7 @@ class Runtime:
             # Re-read after draining work, preserving unrelated settings saved in the meantime.
             current = load(path)
             current.repositories = [r for r in current.repositories if r.repository != repository]
-            save(current, path)
+            save(current, path, dry_run=self.dry_run)
             if manager is not None:
                 manager.forget_repository(watch)
             self.watches.pop(repository, None)
@@ -686,7 +699,9 @@ class Runtime:
                 self.state_path.parent / "logs", self.manager_id
             )
         return HistoryStore(
-            self.state_path.parent / "history.jsonl", enrich=self._history_evidence.restore
+            self.state_path.parent / "history.jsonl",
+            enrich=self._history_evidence.restore,
+            dry_run=self.dry_run,
         )
 
     def record(self, run: RunRecord) -> None:
@@ -722,18 +737,23 @@ def build_runtime(
     home: Path | None = None,
     state_path: Path | None = None,
     cache: Path | None = None,
+    *,
+    dry_run: bool = False,
 ) -> Runtime:
     home = home or account_home(config.manager.home)
     state_path = state_path or state_dir(home) / "state.json"
-    state = JsonStateStore(state_path)
+    state = JsonStateStore(state_path, dry_run=dry_run)
+    cache = cache or cache_dir(home)
     runtime = Runtime(
         config=config,
         home=home,
         api=GhApi(home=home),
         state=state,
         manager_id=state.manager_id(config.manager.name or socket.gethostname()),
-        workspace=Workspace(cache or cache_dir(home), remote_url, home),
+        workspace=Workspace(cache, remote_url, home, dry_run=dry_run),
         state_path=state_path,
+        dry_run=dry_run,
+        log_root=dry_run_dir(cache) if dry_run else None,
     )
     runtime.sync_slots()
     return runtime
