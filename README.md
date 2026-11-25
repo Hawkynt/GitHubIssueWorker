@@ -898,7 +898,7 @@ first, and a moved UI listener reopens on its new address.
   },
   "workers": [
     { "name": "claude", "agent": "claude", "account": "anthropic-max", "priority": 1, "model": "opus",
-      "installation": { "type": "claudecodeportable", "profile": "default" } },
+      "effort": "high", "installation": { "type": "claudecodeportable", "profile": "default" } },
     { "name": "codex", "agent": "codex", "account": "openai-plus", "priority": 2,
       "installation": { "type": "claudecodeportable", "profile": "codex" } },
     { "name": "antigravity", "agent": "antigravity", "account": "google-pro", "priority": 3,

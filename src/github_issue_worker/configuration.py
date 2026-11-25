@@ -27,6 +27,7 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_camel
 
+from github_issue_worker.domain.agent_options import effort_levels
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS
 
 _DURATION = re.compile(
@@ -186,6 +187,8 @@ class WorkerSettings(_Settings):
     priority: int = 100
     tags: list[str] = Field(default_factory=list)
     model: str | None = None
+    effort: str | None = Field(default=None, min_length=1)
+    """How much the agent reasons; one of its own levels, or ``None`` for the agent's default."""
     max_budget_usd_per_run: float | None = Field(default=None, gt=0)
     command: list[str] | None = None
     limit_patterns: list[str] = Field(default_factory=list)
@@ -312,6 +315,14 @@ def _semantic_problems(config: Configuration) -> list[Problem]:
         if worker.agent == "command" and not worker.command:
             problems.append(
                 Problem(path=f"{at}.command", message="a command worker needs a command")
+            )
+        levels = effort_levels(worker.agent)
+        if worker.effort is not None and levels and worker.effort not in levels:
+            problems.append(
+                Problem(
+                    path=f"{at}.effort",
+                    message=f"{worker.agent} knows the efforts {', '.join(levels)}",
+                )
             )
         for number, pattern in enumerate(worker.limit_patterns):
             try:

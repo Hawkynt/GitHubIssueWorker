@@ -38,6 +38,26 @@ def test_a_first_run_is_headless_schema_bound_and_reads_the_prompt_from_stdin(
     assert invocation.cwd == tmp_path
 
 
+def test_a_run_reasons_at_the_configured_effort(tmp_path: Path) -> None:
+    codex = CodexAdapter(executable="codex", effort="xhigh", timezone=BERLIN, now=lambda: NOW)
+    argv = codex.invocation(run(tmp_path)).argv
+    assert argv[argv.index("-c") + 1] == "model_reasoning_effort=xhigh"
+    assert argv[-1] == "-"
+
+
+def test_a_resumed_run_keeps_the_configured_effort(tmp_path: Path) -> None:
+    codex = CodexAdapter(executable="codex", effort="low", timezone=BERLIN, now=lambda: NOW)
+    argv = codex.invocation(run(tmp_path, session="01a18d18")).argv
+    assert argv[:4] == ["codex", "exec", "resume", "01a18d18"]
+    assert argv[argv.index("-c") + 1] == "model_reasoning_effort=low"
+
+
+def test_a_run_without_an_effort_leaves_codex_s_own_default(tmp_path: Path) -> None:
+    argv = adapter().invocation(run(tmp_path)).argv
+    assert "-c" not in argv
+    assert not any("model_reasoning_effort" in arg for arg in argv)
+
+
 def test_a_continuation_resumes_the_session(tmp_path: Path) -> None:
     argv = adapter().invocation(run(tmp_path, session="01a18d18")).argv
     assert argv[:4] == ["codex", "exec", "resume", "01a18d18"]

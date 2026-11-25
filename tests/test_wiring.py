@@ -76,6 +76,49 @@ def test_a_claudelocal_worker_gets_no_budget_flag(tmp_path: Path) -> None:
     assert "--max-budget-usd" not in argv(worker, tmp_path)
 
 
+def effort_worker(agent: str, installation: dict[str, str], effort: str) -> WorkerSettings:
+    body = {"name": "w", "agent": agent, "account": "a", "installation": installation}
+    body["effort"] = effort
+    return parse(json.dumps({"accounts": {"a": {}}, "workers": [body]})).workers[0]
+
+
+def test_given_a_claude_worker_with_an_effort_when_it_runs_then_claude_gets_it(
+    tmp_path: Path,
+) -> None:
+    claude = executable(tmp_path / "bin" / "claude")
+    worker = effort_worker("claude", {"type": "executable", "path": str(claude)}, "xhigh")
+    args = argv(worker, tmp_path)
+    assert args[args.index("--effort") + 1] == "xhigh"
+
+
+def test_given_a_codex_worker_with_an_effort_when_it_runs_then_codex_gets_it(
+    tmp_path: Path,
+) -> None:
+    codex = executable(tmp_path / "bin" / "codex")
+    worker = effort_worker("codex", {"type": "executable", "path": str(codex)}, "minimal")
+    assert "model_reasoning_effort=minimal" in argv(worker, tmp_path)
+
+
+def test_given_a_claudelocal_worker_with_an_effort_when_it_runs_then_it_is_ignored(
+    tmp_path: Path,
+) -> None:
+    executable(tmp_path / "ClaudeLocal" / "claude.sh")
+    executable(tmp_path / "ClaudeLocal" / "Claude.bat")
+    worker = effort_worker(
+        "claude", {"type": "claudelocal", "root": str(tmp_path / "ClaudeLocal")}, "high"
+    )
+    assert "--effort" not in argv(worker, tmp_path)
+
+
+def test_given_an_antigravity_worker_with_an_effort_when_it_runs_then_it_is_ignored(
+    tmp_path: Path,
+) -> None:
+    agy = executable(tmp_path / "bin" / "agy")
+    worker = effort_worker("antigravity", {"type": "executable", "path": str(agy)}, "high")
+    args = argv(worker, tmp_path)
+    assert "--effort" not in args and not any("effort" in arg for arg in args)
+
+
 def command_worker(
     installation: dict[str, object] | None = None, **extra: object
 ) -> WorkerSettings:
