@@ -42,10 +42,19 @@ def test_no_stack_means_nothing_to_run(tmp_path: Path) -> None:
 
 
 def test_verification_runs_in_the_worktree_and_reports_failure(tmp_path: Path) -> None:
-    ok, _ = Verifier(test="test -f present.txt").verify(tmp_path)
+    # A Python script, so the check needs no POSIX `test` on PATH under Windows' cmd.
+    (tmp_path / "check.py").write_text(
+        "import pathlib, sys\n"
+        "present = pathlib.Path('present.txt').is_file()\n"
+        "print('fine' if present else 'missing')\n"
+        "sys.exit(0 if present else 1)\n",
+        encoding="utf-8",
+    )
+    check = f'"{sys.executable}" check.py'
+    ok, _ = Verifier(test=check).verify(tmp_path)
     assert not ok
     (tmp_path / "present.txt").write_text("", encoding="utf-8")
-    ok, output = Verifier(test="test -f present.txt && echo fine").verify(tmp_path)
+    ok, output = Verifier(test=check).verify(tmp_path)
     assert ok and "fine" in output
 
 
