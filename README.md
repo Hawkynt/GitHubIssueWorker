@@ -1403,7 +1403,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [ ] 🟦 **F12.12** `remote` adapter for vendor cloud agents: submit the task with the checkpoint,
   poll, collect the diff into the worktree, then the same verification and commit gate as a local
   run.
-- [ ] 🟧 **F12.13** `copilot` adapter: `copilot -p --output-format json --allow-all-tools
+- [x] 🟧 **F12.13** `copilot` adapter: `copilot -p --output-format json --allow-all-tools
   --allow-all-paths --no-ask-user --disable-builtin-mcps`, deny rules for `git push` and `gh`,
   `--resume=<id>`, `--model` and `workers[].effort` as `--reasoning-effort`, the prompt as a pointer
   to `.ghiw/prompt.md`, token usage from `--usage-output-file`, rate-limit and quota messages as
@@ -1702,7 +1702,9 @@ headers the manager needs for conditional polling, server time and rate limits.
 - **Usage-limit detection depends on vendor output.** Headless CLIs report limits as text, in
   structured events, or sometimes not at all, and change between versions. Captured-output tests
   make a change visible, and the *suspected limit* fallback keeps an unrecognised limit from turning
-  into a failure loop. It still costs one or two failed runs.
+  into a failure loop. It still costs one or two failed runs. Copilot's limit messages are matched
+  from its own help text, not from a captured run, and carry no reset time the manager reads, so a
+  limited Copilot account is probed with back-off.
 - **A local model is one resource.** One engine serves one request at a time, so more than one worker
   on it only queues; add its worker once.
 - **Quality is bounded by the repository's tests.** The manager verifies against what the repository
