@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
+from github_issue_worker.application.dry_run import would
 from github_issue_worker.application.poller import parse_comment, parse_issue
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.pull_request import ReviewActivity
@@ -43,6 +45,22 @@ mutation createLinkedBranch($input: CreateLinkedBranchInput!) {
   createLinkedBranch(input: $input) { linkedBranch { id ref { name } } }
 }
 """
+
+
+def _synthetic(sent: Any) -> dict[str, Any]:
+    """What a dry run answers a write with: the request's own fields and zero for every id."""
+    sent = sent if isinstance(sent, dict) else {}
+    return {
+        "id": 0,
+        "number": 0,
+        "sha": "",
+        "html_url": "",
+        "state": "open",
+        "title": sent.get("title", ""),
+        "body": sent.get("body", ""),
+        "head": {"sha": "", "ref": sent.get("head", "")},
+        "base": {"ref": sent.get("base", "")},
+    }
 
 
 def _pull(data: dict[str, Any]) -> PullRequest:
@@ -113,11 +131,17 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 class GitHubHost:
     def __init__(
-        self, api: GitHubApi, repository: str, before_write: Callable[[], None] = lambda: None
+        self,
+        api: GitHubApi,
+        repository: str,
+        before_write: Callable[[], None] = lambda: None,
+        *,
+        dry_run: bool = False,
     ) -> None:
         self.api = api
         self.repository = repository
         self.before_write = before_write
+        self.dry_run = dry_run
         self._roles: dict[str, str | None] = {}
 
     def _graphql(
@@ -154,6 +178,9 @@ class GitHubHost:
 
     def link_branch(self, issue: int, branch: str, oid: str) -> None:
         self.before_write()  # a suspended repository is not even asked for the ids
+        if self.dry_run:
+            would(f"link {branch} to {self.repository}#{issue} at {oid}")
+            return
         repository_id, issue_id, _ = self._issue_links(issue)
         data = self._graphql(
             _CREATE_LINKED_BRANCH,
@@ -174,8 +201,12 @@ class GitHubHost:
         return f"repos/{self.repository}/{tail}" if tail else f"repos/{self.repository}"
 
     def _write(self, method: str, path: str, *, body: Any = None) -> Response:
-        """Check suspension before each mutation, including multi-request operations."""
+        """Check suspension before each mutation, including multi-request operations. A dry run
+        sends nothing and answers like GitHub would, with what the request carried (F10.4)."""
         self.before_write()
+        if self.dry_run:
+            would(f"{method} {path}" + (f" {json.dumps(body, sort_keys=True)}" if body else ""))
+            return Response(200, {}, _synthetic(body))
         return self.api.request(method, path, body=body)
 
     def info(self) -> RepositoryInfo:

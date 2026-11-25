@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from github_issue_worker.adapters.home import tool_environment
+from github_issue_worker.application.dry_run import would
 from github_issue_worker.ports.agents import JOURNAL_FILE
 from github_issue_worker.ports.workspace import CommitInfo
 
@@ -48,10 +49,23 @@ class PushRejected(WorkspaceError):
 
 
 class Workspace:
-    def __init__(self, cache: Path, remote_url: Callable[[str], str], home: Path) -> None:
+    def __init__(
+        self,
+        cache: Path,
+        remote_url: Callable[[str], str],
+        home: Path,
+        *,
+        dry_run: bool = False,
+    ) -> None:
         self._cache = cache
         self._remote_url = remote_url
         self._home = home
+        self.dry_run = dry_run
+        """Push nothing and log each push instead (F10.4); the cache itself is still written."""
+
+    @property
+    def cache(self) -> Path:
+        return self._cache
 
     # --- layout ----------------------------------------------------------------------------------
 
@@ -222,6 +236,9 @@ class Workspace:
                 "-m",
                 f"* checkpoint issue #{issue}",
             ).strip()
+        if self.dry_run:
+            would(f"push {snapshot} to {repository} {ref}")
+            return snapshot
         self._git(
             path,
             "push",
@@ -275,6 +292,8 @@ class Workspace:
         return True
 
     def push_fast_forward(self, repository: str, worktree: Path, branch: str) -> str:
+        if self.dry_run:
+            return self._would_push(repository, worktree, branch)
         pushed = self._try(
             worktree,
             "push",
@@ -303,6 +322,8 @@ class Workspace:
 
     def push(self, repository: str, worktree: Path, branch: str, expected: str | None) -> str:
         """Push HEAD to ``branch`` only if the remote branch is still ``expected`` (None: none)."""
+        if self.dry_run:
+            return self._would_push(repository, worktree, branch)
         ref = f"refs/heads/{branch}"
         pushed = self._try(
             worktree,
@@ -319,6 +340,11 @@ class Workspace:
                 raise PushRejected(f"{branch} changed on the remote: {output.strip()}")
             raise WorkspaceError(f"pushing {branch} failed: {output.strip()}")
         return self.head(worktree)
+
+    def _would_push(self, repository: str, worktree: Path, branch: str) -> str:
+        head = self.head(worktree)
+        would(f"push {head} to {repository} refs/heads/{branch}")
+        return head
 
     def remote_head(self, repository: str, branch: str) -> str | None:
         out = self._git(

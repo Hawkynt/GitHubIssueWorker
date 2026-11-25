@@ -16,6 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
+from github_issue_worker.application.dry_run import would
 from github_issue_worker.domain.claim import Claim
 
 SplitBy = Literal["model", "agent", "repository"]
@@ -68,13 +69,21 @@ class RunRecord:
 
 class HistoryStore:
     def __init__(
-        self, path: Path, enrich: Callable[[list[RunRecord]], list[RunRecord]] | None = None
+        self,
+        path: Path,
+        enrich: Callable[[list[RunRecord]], list[RunRecord]] | None = None,
+        *,
+        dry_run: bool = False,
     ) -> None:
         self.path = path
         self._enrich = enrich
+        self._dry_run = dry_run
         self._lock = threading.Lock()
 
     def append(self, record: RunRecord) -> None:
+        if self._dry_run:
+            would(f"{self.path}: {record.repository}#{record.issue} {record.verdict}")
+            return
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as stream:

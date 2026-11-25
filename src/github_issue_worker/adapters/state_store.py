@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from github_issue_worker.application.dry_run import would
 from github_issue_worker.application.poller import PollState
 
 
@@ -66,8 +67,10 @@ class _Sessions(MutableMapping[tuple[int, str], str]):
 
 
 class JsonStateStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, dry_run: bool = False) -> None:
         self._path = path
+        self._dry_run = dry_run
+        """Keep changes in memory and log each write instead (F10.4)."""
         self._lock = threading.RLock()
         self._data: dict[str, Any] = (
             json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -134,6 +137,9 @@ class JsonStateStore:
             self._save()
 
     def _save(self) -> None:
+        if self._dry_run:
+            would(str(self._path))
+            return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         handle, temporary = tempfile.mkstemp(prefix=".state.", dir=self._path.parent)
         try:
