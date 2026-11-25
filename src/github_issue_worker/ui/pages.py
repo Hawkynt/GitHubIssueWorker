@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import json
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from html import escape
@@ -30,6 +31,7 @@ from github_issue_worker.configuration import (
     RepositorySettings,
     WorkerSettings,
 )
+from github_issue_worker.domain.agent_options import effort_levels, known_models
 from github_issue_worker.ui.charts import (
     FALLBACK,
     Span,
@@ -2164,8 +2166,16 @@ def worker_page(
             current[field.path] = display(getattr(worker, _attr(WorkerSettings, field.path)))
         for key in INSTALLATION_FIELDS:
             current[f"installation.{key}"] = display(getattr(worker.installation, key, None))
+    agent = current.get("agent") or _AGENT_KINDS[0]
+    local = current.get("installation.type") == "claudelocal"
     inputs = []
     for field in WORKER_FIELDS:
+        if field.path == "model":
+            inputs.append(_model_input(field, current.get("model", ""), agent))
+            continue
+        if field.path == "effort":
+            inputs.append(_effort_input(field, current.get("effort", ""), agent, local))
+            continue
         if field.path == "account":
             options = "".join(
                 f"<option{' selected' if name == current.get('account') else ''}>{e(name)}</option>"
@@ -2252,8 +2262,79 @@ def worker_page(
         f'<fieldset class="panel wide"><legend>Agent</legend>{"".join(inputs)}</fieldset>'
         f'<fieldset class="panel wide"><legend>Installation</legend>{"".join(install)}</fieldset>'
         f"<p><button class=primary>Save worker</button></p></form>{remove}</div>"
+        f"{AGENT_OPTIONS_SCRIPT}"
     )
     return page(title, "/", snapshot_id, body, paused=paused)
+
+
+def _per_agent(table: Callable[[str], tuple[str, ...]]) -> str:
+    """Every agent kind's entries of ``table``, as JSON escaped for an attribute."""
+    return e(json.dumps({kind: list(table(kind)) for kind in _AGENT_KINDS}))
+
+
+_AGENT_KINDS = next(f.choices for f in WORKER_FIELDS if f.path == "agent")
+
+
+def _model_input(field: FormField, value: str, agent: str) -> str:
+    """Any model name may be typed; the agent's known ones are offered (F14.21)."""
+    suggestions = "".join(f'<option value="{e(name)}">' for name in known_models(agent))
+    return (
+        f'<div class=field><label for="f-model">{e(field.label)}</label><div>'
+        f'<input type=text id="f-model" name="model" value="{e(value)}" '
+        f'placeholder="agent default" size=30 list="f-model-list" '
+        f'data-models="{_per_agent(known_models)}">'
+        f'<datalist id="f-model-list">{suggestions}</datalist></div>'
+        "<div class=help>Or any name the agent takes.</div></div>"
+    )
+
+
+def _effort_input(field: FormField, value: str, agent: str, local: bool) -> str:
+    """``default`` and exactly the levels the agent accepts; a saved other value stays (F14.21)."""
+    levels = () if local else effort_levels(agent)
+    choices = ["", *levels, *([value] if value and value not in levels else [])]
+    rendered = "".join(
+        f'<option value="{e(level)}"{" selected" if level == value else ""}>'
+        f"{e(level or 'default (the agent decides)')}</option>"
+        for level in choices
+    )
+    note = "How hard the agent thinks." if levels else "This agent ignores the effort."
+    return (
+        f'<div class=field><label for="f-effort">{e(field.label)}</label><div>'
+        f'<select id="f-effort" name="effort" data-levels="{_per_agent(effort_levels)}"'
+        f"{' data-local' if local else ''}>{rendered}</select></div>"
+        f'<div class=help id="f-effort-help">{e(note)}</div></div>'
+    )
+
+
+AGENT_OPTIONS_SCRIPT = """<script>
+(() => {
+  const agent = document.getElementById("f-agent");
+  const install = document.getElementById("f-installation-type");
+  const effort = document.getElementById("f-effort");
+  const model = document.getElementById("f-model");
+  if (!agent || !effort || !model) return;
+  const levels = JSON.parse(effort.dataset.levels);
+  const models = JSON.parse(model.dataset.models);
+  const follow = () => {
+    const local = install && install.value === "claudelocal";
+    const offered = local ? [] : (levels[agent.value] || []);
+    const kept = effort.value;
+    const choices = ["", ...offered];
+    if (kept && !choices.includes(kept)) choices.push(kept);
+    effort.replaceChildren(...choices.map((level) => {
+      const option = new Option(level || "default (the agent decides)", level);
+      option.selected = level === kept;
+      return option;
+    }));
+    document.getElementById("f-effort-help").textContent = offered.length
+      ? "How hard the agent thinks." : "This agent ignores the effort.";
+    document.getElementById("f-model-list").replaceChildren(
+      ...(models[agent.value] || []).map((name) => new Option("", name)));
+  };
+  agent.addEventListener("change", follow);
+  if (install) install.addEventListener("change", follow);
+})();
+</script>"""
 
 
 def _notice(text: str) -> str:

@@ -1532,7 +1532,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
   colours a chart would give them. The number fields stay and drive the wheel back, the unsaved
   marking (F14.12) and *Save* work as for typed values, and without JavaScript the fields alone
   remain. Mouse, touch and keyboard, phone width, light and dark; tested in a real browser.
-- [ ] 🟧 **F14.21** Model and effort per worker: `workers[].effort` is passed as `--effort` to
+- [x] 🟧 **F14.21** Model and effort per worker: `workers[].effort` is passed as `--effort` to
   `claude` and as `-c model_reasoning_effort=` to `codex`, refused when the agent does not know the
   level, and ignored by agents without such an option (and by ClaudeLocal). The worker page offers
   the agent's known models for `model` while still taking any typed name, and a selection of
