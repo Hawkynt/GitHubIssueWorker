@@ -592,7 +592,11 @@ and the presets exist for setups that keep agents out of the system:
 it finds, with the installation that found it. ClaudeCodePortable profiles are searched under
 `~/ClaudeCodePortable`, under every folder in `manager.portableRoots`, and under the root of the
 portable session the manager runs in (from its `CLAUDE_CONFIG_DIR` or `CODEX_HOME`); agents on
-`PATH` are listed as well, next to any portable profile of the same kind.
+`PATH` are listed as well, next to any portable profile of the same kind. A found worker's account
+is named after its login where the profile records one: a Claude profile logged in as
+`someone@example.com` (its `claude-config/.claude.json`) is proposed on account
+`claude-someone@example.com`, so two profiles on one login share one account and its limit. A
+profile without a readable login, and every other kind, is proposed on `<kind>-<profile>`.
 
 **An installation counts only once it answers.** Every found installation, and every worker described
 by hand, is asked `--version` (ClaudeLocal's launcher: `--status`) in the environment a run would
@@ -607,7 +611,8 @@ reason, and claims nothing. Each click on **Add** adds one more worker of that i
 
 Every worker has an **account**: an opaque name for what its agent bills against. Usage limits belong
 to accounts, not to workers or machines. Two workers on one account, on one machine or on two, share
-its limit (see [Usage limits](#-usage-limits)). Concurrency is the number of workers: each worker runs
+its limit (see [Usage limits](#-usage-limits)); detection names a Claude profile's account after the
+login inside it for that reason. Concurrency is the number of workers: each worker runs
 one issue at a time and holds at most one claim, so an agent added three times (`claude`,
 `claude-2`, `claude-3`, the same installation and account) runs three issues at once and pauses as one
 when their account hits its limit. A local model that serves one request at a time, as ClaudeLocal's
@@ -1564,7 +1569,9 @@ operational items, demonstrated on a real repository. Commits that implement an 
   `npm-global\{claude,codex}.cmd` and `AppData\Local\agy\bin\agy.exe`), without the interactive
   launchers. `~` in the root means the account home, not a relocated one. Detection searches
   `~/ClaudeCodePortable`, every `manager.portableRoots` folder and the current portable session's
-  root.
+  root. A Claude profile's proposed account comes from the login inside it
+  (`claude-config/.claude.json`, `oauthAccount.emailAddress`) as `claude-<email>`, else
+  `claude-<profile>`.
 - [ ] 🟥 **F15.4** `claudelocal` installation: `claude.sh --dir <worktree> --prompt - --output-format
   json` with optional `--model`; availability from `--status`; never `--stop` or `--tune`.
 - [ ] 🟥 **F15.5** Reference setup on the maintainer's hardware: one manager with four workers (Claude
