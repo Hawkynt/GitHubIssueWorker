@@ -1051,6 +1051,12 @@ operational items, demonstrated on a real repository. Commits that implement an 
   with the account's home from the OS user database (or `manager.home`), never a relocated `HOME`.
   One `GET user` through the adapter at start proves the login: when `gh` cannot answer it, the
   manager stops before polling with the command that fixes it (`gh auth login`).
+- [x] 🟥 **F0.7** GitHub outages cost a poll, never an issue. A read that gets a 500, 502, 503 or
+  504, or no answer because the connection failed, is repeated up to three times after 2, 4 and 8
+  seconds; a write (a comment, a label, a GraphQL mutation) is never repeated, since the first may
+  have arrived. A claim fetch that fails ("Empty reply from server", or another thread updating the
+  same mirror ref) is tried three times. What still fails is one warning line in the log, without a
+  traceback, and the issue stays queued for the next poll; a bug is still logged with its traceback.
 - [ ] 🟥 **F0.6** Start-up preflight: `git` and `gh` are found and runnable, every worker's
   installation answers a version probe (a worker that does not is *unavailable* with the reason, and
   the manager runs with the rest), and commit signing is configured when a watched repository's

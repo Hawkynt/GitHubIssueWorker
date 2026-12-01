@@ -20,7 +20,7 @@ from github_issue_worker.application.accounts import AccountUsage, account_usage
 from github_issue_worker.application.coordinator import ClaimHandle
 from github_issue_worker.application.github_host import GitHubHost
 from github_issue_worker.application.history import RunRecord, fleet_records, merged_history
-from github_issue_worker.application.manager import Manager, WorkerSlot
+from github_issue_worker.application.manager import Manager, WorkerSlot, first_line, transient
 from github_issue_worker.application.repository_suggestions import (
     PushableRepositories,
     pushable_repositories,
@@ -364,8 +364,13 @@ class RuntimeBackend:
                     name: watch.host.open_issues()
                     for name, watch in list(self._runtime.watches.items())
                 }
-            except Exception:
-                log.exception("could not read the claims")
+            except Exception as error:
+                if transient(error):
+                    log.warning(
+                        "could not read the claims, GitHub unreachable: %s", first_line(error)
+                    )
+                else:
+                    log.exception("could not read the claims")
             finally:
                 self._claims_at = time.monotonic()
                 self._refreshing.release()

@@ -271,3 +271,52 @@ def test_given_no_stdout_when_parsed_then_gh_is_unavailable() -> None:
     gh = FakeGh((1, None, "reader died"))  # type: ignore[arg-type]
     with pytest.raises(GhUnavailable, match="reader died"):
         api(gh)[0].request("GET", "repos/o/r")
+
+
+@pytest.mark.parametrize(
+    "status", ["500 Internal Server Error", "502 Bad Gateway", "503 x", "504 x"]
+)
+def test_given_a_server_error_when_reading_then_it_is_retried_with_backoff(status: str) -> None:
+    gh = FakeGh(
+        (0, http(status, {}), ""), (0, http(status, {}), ""), (0, http("200 OK", {}, "{}"), "")
+    )
+    sleeps: list[float] = []
+    assert api(gh, sleeps=sleeps)[0].request("GET", "repos/o/r").status == 200
+    assert sleeps == [2.0, 4.0]
+
+
+def test_given_server_errors_beyond_the_retries_when_reading_then_the_error_is_raised() -> None:
+    gh = FakeGh(*[(0, http("502 Bad Gateway", {}), "")] * 4)
+    with pytest.raises(GitHubError, match="502"):
+        api(gh)[0].request("GET", "repos/o/r")
+    assert len(gh.calls) == 4
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("POST", "repos/o/r/issues/1/comments", {"body": "hi"}),
+        ("PATCH", "repos/o/r/issues/1", {"state": "closed"}),
+        ("POST", "graphql", {"query": "mutation { resolveReviewThread }"}),
+    ],
+)
+def test_given_a_server_error_on_a_write_when_sent_then_it_is_not_repeated(
+    method: str, path: str, body: dict[str, str]
+) -> None:
+    # A comment that got a 502 may have been posted; sending it again could post it twice.
+    gh = FakeGh((0, http("502 Bad Gateway", {}), ""))
+    with pytest.raises(GitHubError, match="502"):
+        api(gh)[0].request(method, path, body=body)
+    assert len(gh.calls) == 1
+
+
+def test_given_a_server_error_on_a_graphql_query_when_sent_then_it_is_retried() -> None:
+    gh = FakeGh((0, http("504 x", {}), ""), (0, http("200 OK", {}, "{}"), ""))
+    response = api(gh)[0].request("POST", "graphql", body={"query": "query { viewer { login } }"})
+    assert response.status == 200
+
+
+def test_given_a_dropped_connection_when_reading_then_it_is_retried() -> None:
+    refused = (1, "", "error connecting to api.github.com\ncheck your internet connection\n")
+    gh = FakeGh(refused, (0, http("200 OK", {}, "{}"), ""))
+    assert api(gh)[0].request("GET", "repos/o/r").status == 200

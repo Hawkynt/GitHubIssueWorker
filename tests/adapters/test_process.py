@@ -61,21 +61,32 @@ def test_a_run_past_its_timeout_is_killed(tmp_path: Path) -> None:
 
 
 def test_output_is_streamed_to_the_log_while_the_agent_runs(tmp_path: Path) -> None:
+    # A handshake, not a sleep: under load (two workers running full suites) a fixed delay lost.
     log = tmp_path / "logs" / "run.ndjson"
-    code = "import sys, time; print('first', flush=True); time.sleep(0.3); print('second')"
+    go = tmp_path / "go"
+    code = (
+        "import pathlib, sys, time; print('first', flush=True)\n"
+        f"while not pathlib.Path({str(go)!r}).exists(): time.sleep(0.01)\n"
+        "print('second')"
+    )
     seen: list[str] = []
 
     import threading
+    import time
 
     def peek() -> None:
-        import time
-
-        time.sleep(0.15)
-        seen.append(log.read_text(encoding="utf-8") if log.exists() else "")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            text = log.read_text(encoding="utf-8") if log.exists() else ""
+            if text:
+                seen.append(text)
+                break
+            time.sleep(0.01)
+        go.touch()
 
     watcher = threading.Thread(target=peek)
     watcher.start()
-    result = run_invocation(Invocation(argv=[PY, "-c", code], cwd=tmp_path), timeout=10, log=log)
+    result = run_invocation(Invocation(argv=[PY, "-c", code], cwd=tmp_path), timeout=20, log=log)
     watcher.join()
     assert seen == ["first\n"]  # readable while the run is still going
     assert result.stdout == "first\nsecond\n"

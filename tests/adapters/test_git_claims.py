@@ -209,3 +209,40 @@ def test_the_claim_history_is_read_from_the_refs_commits(store: GitClaimStore) -
     assert store.history(42, 10) == [first, renewed, stepped]
     assert store.history(42, 2) == [renewed, stepped]
     assert store.history(7, 10) == []
+
+
+def test_given_a_fetch_that_fails_once_when_read_then_it_is_tried_again(
+    remote: Path, tmp_path: Path
+) -> None:
+    import subprocess
+
+    sleeps: list[float] = []
+    store = GitClaimStore(clone(remote, tmp_path / "flaky"), sleep=sleeps.append)
+    real = store._run
+    failures = ["fatal: unable to access 'https://github.com/o/r.git/': Empty reply from server"]
+
+    def run(*args: str, check: bool = True, **kw: object) -> subprocess.CompletedProcess[str]:
+        if args[0] == "fetch" and failures:
+            return subprocess.CompletedProcess(list(args), 128, "", failures.pop())
+        return real(*args, check=check, **kw)  # type: ignore[arg-type]
+
+    store._run = run  # type: ignore[method-assign]
+    assert store.read(42) is None
+    assert sleeps == [1.0]
+
+
+def test_given_a_fetch_that_keeps_failing_when_read_then_the_store_error_is_raised(
+    remote: Path, tmp_path: Path
+) -> None:
+    import subprocess
+
+    from github_issue_worker.ports.claims import ClaimStoreError
+
+    store = GitClaimStore(clone(remote, tmp_path / "down"), sleep=lambda _: None)
+
+    def run(*args: str, check: bool = True, **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(args), 128, "", "fatal: Empty reply from server")
+
+    store._run = run  # type: ignore[method-assign]
+    with pytest.raises(ClaimStoreError, match="Empty reply"):
+        store.read(42)
