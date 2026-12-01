@@ -733,6 +733,14 @@ when their manager is offline or their issue is absent from the current poll. Th
 claim validity and grace; released, done and abandoned claims do not count. Full repositories keep
 new candidates pending for later polls, while existing holders may continue or resume. Each manager
 uses its own effective default or repository override, including live configuration changes.
+
+**Sharing the workers across repositories** is a weighted round robin (`priority`, default 1). Each
+pass starts one repository further down the list. When a worker is free and several repositories
+have issues it could run, the one with the fewest running issues per priority goes first, and on a
+tie the one that started an issue longest ago. A repository with priority 2 gets about twice the
+workers of one with priority 1, yet every waiting repository gets its turn, and a repository whose
+issues the free worker cannot run holds nothing back. A repository alone with work takes every
+worker.
 Merges need no lock, because each one is guarded by its
 expected head `sha` and conflicts go back through rebase and re-verification.
 
@@ -895,6 +903,7 @@ first, and a moved UI listener reopens on its new address.
     "processBacklog": false,
     "createMissingLabels": false,
     "maxActiveIssuesPerRepository": 4,
+    "priority": 1,
     "runTimeout": "02:00:00",
     "checksTimeout": "02:00:00",
     "splitIssues": true
@@ -944,6 +953,7 @@ first, and a moved UI listener reopens on its new address.
 | `ciRepairAttempts` | 3 | Red-CI repair rounds before asking. |
 | `processBacklog` | `false` | Also queue issues that were already open before the repository was watched, including when switched on later: they are listed once per start and whenever it is switched on. Off, so adding a repository never starts a flood. |
 | `createMissingLabels` | `false` | Let triage create a label that does not exist yet. The `worker:*` labels are always created. |
+| `priority` | 1 | The repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
 | `maxActiveIssuesPerRepository` | 4 | Fleet-wide soft limit of live working and paused claims in one repository, including takeover grace. Defaults to 4; a repository override takes precedence. |
 | `runTimeout` | 2 h | Wall-clock limit of one agent run. A run that reaches it is stopped and the issue parked with what was finished and what was not (F6.7). |
 | `checksTimeout` | 2 h | How long a mergeable-looking pull request may wait for required checks or a review before it is labelled `worker:awaiting-review` and released. |
@@ -1113,6 +1123,10 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟧 **F3.7** `priority:high`/`priority:low` labels reorder the queue.
   Within a repository's pass: `priority:high`, then unlabelled, then `priority:low`, oldest pending
   event first within each. Matching ignores case; an issue with both counts as high.
+- [x] 🟧 **F3.9** Workers are shared across repositories by weighted round robin: each pass starts
+  one repository further, a free worker goes to the waiting repository with the fewest running
+  issues per `priority` (then the one served longest ago), a repository not yet seen since the start
+  counts as waiting, and one whose issues the free worker cannot run does not compete.
 
 ### F4 — Triage
 

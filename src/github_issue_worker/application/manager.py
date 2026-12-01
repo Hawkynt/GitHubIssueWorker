@@ -126,6 +126,9 @@ class RepositoryWatch:
     suspension_reason: str = ""
     """Empty while enabled; a denial or a failed access query blocks further work."""
     max_active_issues_per_repository: int = 4
+    priority: int = 1
+    """This repository's share of the workers while several repositories wait for one (F3.9):
+    priority 2 gets twice the running issues of priority 1."""
 
     def require_access(self) -> None:
         """Stop a running job before its next outward write, keeping its checkpoint."""
@@ -192,6 +195,14 @@ class Manager:
     on; listed once, so a watched repository costs no more than its conditional polls."""
 
     _jobs: dict[tuple[str, int], tuple[str, threading.Event]] = field(default_factory=dict)
+    _waiting: dict[str, set[str]] = field(default_factory=dict, init=False)
+    """Per repository, the workers its queued issues could have run on in its last pass (F3.9)."""
+    _served: dict[str, int] = field(default_factory=dict, init=False)
+    """Per repository, the serial number of the last issue it started; lower waited longer."""
+    _passed: set[str] = field(default_factory=set, init=False)
+    """Repositories that had a pass; one that had none yet may want work nobody has seen."""
+    _serial: int = field(default=0, init=False)
+    _rotation: int = field(default=0, init=False)
 
     def stop_repository(self, watch: RepositoryWatch) -> list[tuple[str, threading.Event]]:
         """Stop scheduling; the caller drains these jobs before checkpointing or releasing."""
@@ -255,7 +266,13 @@ class Manager:
             return
         if self.refresh_workers is not None:
             self.refresh_workers()
-        for watch in list(self.repositories):
+        watches = list(self.repositories)
+        if watches:
+            # Round robin: each pass starts one repository further, so none is always first.
+            start = self._rotation % len(watches)
+            watches = watches[start:] + watches[:start]
+            self._rotation += 1
+        for watch in watches:
             if self.stopping():
                 return
             try:
@@ -266,6 +283,9 @@ class Manager:
                 log.exception("%s: poll cycle failed", watch.name)
 
     def _tick(self, watch: RepositoryWatch) -> None:
+        # Recomputed by this pass; a repository whose pass fails waits for nobody.
+        self._waiting.pop(watch.name, None)
+        self._passed.add(watch.name)
         if not self.prepare(watch):
             return
         if watch.name not in self._adopted and not self.paused():
@@ -448,9 +468,11 @@ class Manager:
                 and self._idle(slot)
                 and not self._limited(slot, now)
             ]
+            if not free or not self._turn(watch, free):
+                self._wait(watch, number, eligible)
+                return
             if (
-                not free
-                or sum(
+                sum(
                     1
                     for number in watch.store.issues()
                     if (stored := watch.store.read(number)) is not None
@@ -464,6 +486,8 @@ class Manager:
             slot = min(free, key=lambda candidate: candidate.priority)
             if self.stopping():
                 return
+            self._serial += 1
+            self._served[watch.name] = self._serial
             branch = head_branch or (claim.branch if claim else branch_name(issue))
             handle = watch.coordinator.claim(
                 number, Holder(self.manager_id, slot.name), branch, model=_model_of(slot)
@@ -472,6 +496,41 @@ class Manager:
             if handle is None:
                 return
             self._start(watch, slot, handle, issue, new_input(context), kind)
+
+    def _wait(self, watch: RepositoryWatch, number: int, eligible: list[WorkerSlot]) -> None:
+        """Queue an issue that wants a worker, and let the scheduler know whom it could use."""
+        self._waiting.setdefault(watch.name, set()).update(slot.name for slot in eligible)
+        self._pending[watch.name].add(number)
+        self._label(watch, number, "worker:queued")
+
+    def _running(self, watch: RepositoryWatch) -> int:
+        return sum(1 for slot in self.workers if slot.current and slot.current[0] == watch.name)
+
+    def _turn(self, watch: RepositoryWatch, free: list[WorkerSlot]) -> bool:
+        """Weighted round robin across repositories (F3.9).
+
+        Of the repositories that wait for one of these free workers, the one with the fewest
+        running issues per priority goes first; on a tie, the one that started an issue longest
+        ago. A repository whose queued issues none of the free workers could take competes for
+        nothing, so a worker is never held back for an issue it could not run. One that had no
+        pass yet competes too: right after the start, the first repository would take them all.
+        """
+        names = {slot.name for slot in free}
+        contenders = [
+            other
+            for other in self.repositories
+            if other is watch
+            or other.name not in self._passed
+            or self._waiting.get(other.name, set()) & names
+        ]
+        first = min(
+            contenders,
+            key=lambda other: (
+                self._running(other) / max(other.priority, 1),
+                self._served.get(other.name, 0),
+            ),
+        )
+        return first is watch
 
     def _pull_request_branch(
         self,

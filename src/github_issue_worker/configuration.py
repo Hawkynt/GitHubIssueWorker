@@ -215,6 +215,8 @@ class DefaultsSettings(_Settings):
     process_backlog: bool = False
     create_missing_labels: bool = False
     max_active_issues_per_repository: int = Field(default=4, ge=1)
+    priority: int = Field(default=1, ge=1)
+    """Share of the workers while several repositories wait for one (F3.9)."""
     run_timeout: Duration = timedelta(hours=2)
     checks_timeout: Duration = timedelta(hours=2)
     build: str | None = None
@@ -237,6 +239,7 @@ class RepositorySettings(_Settings):
     process_backlog: bool | None = None
     create_missing_labels: bool | None = None
     max_active_issues_per_repository: int | None = Field(default=None, ge=1)
+    priority: int | None = Field(default=None, ge=1)
     run_timeout: Duration | None = None
     checks_timeout: Duration | None = None
     build: str | None = None
