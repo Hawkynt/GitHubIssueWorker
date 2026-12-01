@@ -64,6 +64,10 @@ HELP: dict[str, str] = {
     "defaults.maxActiveIssuesPerRepository": (
         "Soft limit of live working and paused claims across all machines, including grace."
     ),
+    "defaults.priority": (
+        "Share of the workers while several repositories wait: 2 gets twice the running issues "
+        "of 1. Every waiting repository still gets its turn."
+    ),
     "defaults.runTimeout": "Longest single agent run.",
     "defaults.checksTimeout": "How long a pull request may wait for checks or a review.",
     "defaults.build": "Build command. Default: detected from the repository.",

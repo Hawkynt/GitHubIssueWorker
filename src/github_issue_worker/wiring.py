@@ -329,6 +329,7 @@ class Runtime:
                     if settings.max_active_issues_per_repository is not None
                     else self.config.defaults.max_active_issues_per_repository
                 ),
+                priority=settings.priority or self.config.defaults.priority,
             )
             watch.coordinator = replace(coordinator, before_write=watch.require_access)
             host.before_write = watch.require_access
@@ -560,6 +561,7 @@ class Runtime:
                     if settings.max_active_issues_per_repository is not None
                     else config.defaults.max_active_issues_per_repository
                 )
+                watch.priority = settings.priority or config.defaults.priority
             else:
                 watch = self.watch(settings)
                 manager.repositories.append(watch)
