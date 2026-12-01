@@ -35,6 +35,22 @@ GhRunner = Callable[[list[str], str | None, dict[str, str]], tuple[int, str, str
 
 _STATUS = re.compile(r"^HTTP/[\d.]+ (\d{3})")
 _DEFAULT_WAIT = timedelta(minutes=1)
+TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+"""GitHub's own hiccups: the same request usually succeeds a few seconds later."""
+_NETWORK = re.compile(
+    r"error connecting|dial tcp|connect(?:ex)?:|timed? ?out|timeout|connection reset|EOF|"
+    r"no such host|temporary failure|network is unreachable",
+    re.IGNORECASE,
+)
+"""What gh says when the network, not the login or the request, failed."""
+
+
+def _repeatable(method: str, path: str, body: Any) -> bool:
+    """A read: sent twice, it changes nothing. A write that got a 502 may have happened."""
+    if method == "GET":
+        return True
+    query = body.get("query", "") if isinstance(body, dict) else ""
+    return path == "graphql" and not str(query).lstrip().startswith("mutation")
 
 
 def run_gh(argv: list[str], stdin: str | None, env: dict[str, str]) -> tuple[int, str, str]:
@@ -98,7 +114,8 @@ class GhApi:
             "LANGUAGE": "C",
             "GH_PROMPT_DISABLED": "1",
         }
-        attempt = 0
+        attempt = transient = 0
+        repeatable = _repeatable(method, path, body)
         while True:
             if self._reset_at is not None:
                 self._wait_until(self._reset_at)
@@ -107,6 +124,11 @@ class GhApi:
             _, stdout, stderr = self._run(argv, stdin, env)
             response = self._parse(stdout)
             if response is None:
+                network = bool(_NETWORK.search(stderr or ""))
+                if repeatable and network and transient < self._max_retries:
+                    transient += 1
+                    self._sleep(2.0**transient)
+                    continue
                 raise GhUnavailable((stderr or "").strip() or "gh produced no HTTP response")
 
             if "date" in response.headers:
@@ -116,6 +138,14 @@ class GhApi:
                 self._reset_at = self._exhausted_reset(response.headers)
                 return response
 
+            if (
+                response.status in TRANSIENT_STATUSES
+                and repeatable
+                and transient < self._max_retries
+            ):
+                transient += 1
+                self._sleep(2.0**transient)
+                continue
             until = self._rate_limited_until(response)
             if until is not None and attempt < self._max_retries:
                 attempt += 1

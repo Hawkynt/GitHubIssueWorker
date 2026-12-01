@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -35,7 +36,11 @@ class GitClaimStore:
         remote: str = "origin",
         home: Path | None = None,
         push_url: str | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        attempts: int = 3,
     ) -> None:
+        self._sleep = sleep
+        self._attempts = attempts
         self._clone = clone
         self._clone_lock = threading.Lock()
         self._remote = remote
@@ -63,15 +68,25 @@ class GitClaimStore:
     def _fetch(self, issue: int) -> str | None:
         """Fetch the claim ref of ``issue`` to its local mirror; None when there is none."""
         seen = f"{_SEEN}/{issue}"
-        fetched = self._run(
-            "fetch", "--quiet", "--no-tags", self._remote, f"+{_CLAIMS}/{issue}:{seen}", check=False
-        )
-        if fetched.returncode != 0:
+        for attempt in range(1, self._attempts + 1):
+            fetched = self._run(
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                self._remote,
+                f"+{_CLAIMS}/{issue}:{seen}",
+                check=False,
+            )
+            if fetched.returncode == 0:
+                return seen
             if "couldn't find remote ref" in fetched.stderr:
                 self._run("update-ref", "-d", seen, check=False)
                 return None
-            raise ClaimStoreError(f"reading the claim of issue {issue}: {fetched.stderr.strip()}")
-        return seen
+            # "Empty reply from server", a dropped connection, or another thread of this manager
+            # updating the same mirror ref ("incorrect old value provided"): worth another try.
+            if attempt < self._attempts:
+                self._sleep(float(attempt))
+        raise ClaimStoreError(f"reading the claim of issue {issue}: {fetched.stderr.strip()}")
 
     def read(self, issue: int) -> StoredClaim | None:
         seen = self._fetch(issue)
