@@ -47,11 +47,25 @@ from github_issue_worker.domain.work import (
     new_input,
     pending_run,
 )
-from github_issue_worker.ports.claims import ClaimStore
+from github_issue_worker.ports.claims import ClaimStore, ClaimStoreError
 from github_issue_worker.ports.clock import Clock
+from github_issue_worker.ports.github import GhUnavailable, GitHubError, RateLimited
 from github_issue_worker.ports.repository import Blocker, RepositoryHost, RepositorySuspended
 
 log = logging.getLogger(__name__)
+
+
+def transient(error: BaseException) -> bool:
+    """GitHub or the network failed for a while, not the manager: the next poll tries again."""
+    if isinstance(error, RateLimited):
+        return False
+    if isinstance(error, GitHubError):
+        return error.status >= 500
+    return isinstance(error, (GhUnavailable, ClaimStoreError))
+
+
+def first_line(error: BaseException) -> str:
+    return (str(error).strip().splitlines() or [type(error).__name__])[0]
 
 
 class Limits(Protocol):
@@ -279,8 +293,13 @@ class Manager:
                 with self._lock:
                     if not watch.stopping.is_set():
                         self._tick(watch)
-            except Exception:
-                log.exception("%s: poll cycle failed", watch.name)
+            except Exception as error:
+                if transient(error):
+                    log.warning(
+                        "%s: poll skipped, GitHub unreachable: %s", watch.name, first_line(error)
+                    )
+                else:
+                    log.exception("%s: poll cycle failed", watch.name)
 
     def _tick(self, watch: RepositoryWatch) -> None:
         # Recomputed by this pass; a repository whose pass fails waits for nobody.
@@ -324,8 +343,18 @@ class Manager:
                 return
             try:
                 self._consider(watch, number, since)
-            except Exception:
-                log.exception("%s#%d: could not be considered", watch.name, number)
+            except Exception as error:
+                if transient(error):
+                    # Kept for the next poll, which no longer reports the event that brought it.
+                    self._pending.setdefault(watch.name, set()).add(number)
+                    log.warning(
+                        "%s#%d: deferred to the next poll, GitHub unreachable: %s",
+                        watch.name,
+                        number,
+                        first_line(error),
+                    )
+                else:
+                    log.exception("%s#%d: could not be considered", watch.name, number)
         if not self.stopping():
             self._housekeeping(watch)
 
