@@ -4,10 +4,19 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
+from github_issue_worker.domain.claim import ClaimState, ConsumedThrough, Holder
 from github_issue_worker.domain.issue import Issue
+from github_issue_worker.domain.pull_request import ReviewActivity
 from github_issue_worker.domain.work import RunKind
-from github_issue_worker.ports.repository import Check, PullRequest, ReviewState, ReviewThread
-from tests.application.test_manager import OWNER, T0, Fixture, Recorded, slot
+from github_issue_worker.ports.repository import (
+    Check,
+    PullRequest,
+    ReviewState,
+    ReviewThread,
+)
+from tests.application.test_manager import ME, OWNER, POLICY, T0, Fixture, Recorded, slot
 
 REPO = "Hawkynt/ShiftDiff"
 
@@ -142,5 +151,88 @@ def test_given_labeled_mode_when_the_pull_request_lacks_the_label_then_it_is_lef
     f.watch.pull_requests = True
     f.watch.mode = "labeled"
     opened(f, checks=red())
+    f.manager.tick()
+    assert not f.runs
+
+
+# --- F16.2: a pull request waiting for a person wakes on what a person does ---------------------
+
+
+def waiting(f: Fixture, step: str = "awaiting-review", *, review: int | None = 500) -> None:
+    """Pull request #7, left by a run that saw review activity up to ``review`` on head-1."""
+    claim = POLICY.new_claim(7, Holder(ME, "claude"), T0, "retry-uploads")
+    seen = ConsumedThrough(review=review, head="head-1")
+    f.store.force_create(claim.replace(state=ClaimState.RELEASED, step=step, consumed_through=seen))
+
+
+def reviewed(*activity: ReviewActivity, decision: str = "") -> ReviewState:
+    return ReviewState(decision, (), activity)
+
+
+@pytest.mark.parametrize("step", ["awaiting-review", "needs-input", "failed"])
+def test_given_a_new_trusted_review_when_the_pull_request_waits_then_it_is_worked_again(
+    step: str,
+) -> None:
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    waiting(f, step)
+    opened(f, review=reviewed(ReviewActivity(501, "Hawkynt"), decision="CHANGES_REQUESTED"))
+    f.manager.tick()
+    assert f.runs == [Recorded("claude", 7, RunKind.PULL_REQUEST)]
+
+
+def test_given_only_review_activity_the_last_run_saw_when_polled_then_it_keeps_waiting() -> None:
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    waiting(f)
+    opened(f, checks=red(), review=reviewed(ReviewActivity(500, "Hawkynt")))
+    f.manager.tick()
+    assert not f.runs
+
+
+def test_given_an_untrusted_review_when_the_pull_request_waits_then_it_keeps_waiting() -> None:
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    f.host.role = lambda login: "admin" if login == "Hawkynt" else None  # type: ignore[method-assign]
+    waiting(f)
+    opened(f, review=reviewed(ReviewActivity(501, "drive-by")))
+    f.manager.tick()
+    assert not f.runs
+
+
+def test_given_a_managers_own_thread_reply_when_the_pull_request_waits_then_it_keeps_waiting() -> (
+    None
+):
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    waiting(f)
+    opened(f, review=reviewed(ReviewActivity(501, "Hawkynt", own=True)))
+    f.manager.tick()
+    assert not f.runs
+
+
+def test_given_a_push_whose_checks_fail_when_the_pull_request_waits_then_it_is_worked_again() -> (
+    None
+):
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    waiting(f, "needs-input")
+    opened(f, checks=[Check("tests", "in_progress", None)])
+    f.host.head_of["retry-uploads"] = "head-2"
+    f.manager.tick()
+    assert not f.runs  # its checks still run
+
+    f.host.check_results = [red()]
+    f.manager.tick()  # nothing new is polled: the pull request stayed pending
+    assert f.runs == [Recorded("claude", 7, RunKind.PULL_REQUEST)]
+
+
+def test_given_a_push_whose_checks_pass_when_the_pull_request_waits_then_it_keeps_waiting() -> None:
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    waiting(f, "needs-input")
+    opened(f, checks=[Check("tests", "completed", "success")])
+    f.host.head_of["retry-uploads"] = "head-2"
+    f.manager.tick()
     f.manager.tick()
     assert not f.runs

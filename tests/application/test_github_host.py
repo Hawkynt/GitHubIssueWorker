@@ -521,6 +521,71 @@ def test_the_review_state_names_the_decision_and_only_unresolved_threads() -> No
     assert variables == {"owner": "Hawkynt", "name": "ShiftDiff", "number": 7}
 
 
+def test_the_review_state_lists_every_review_and_the_latest_comment_of_each_open_thread() -> None:
+    marker = "<!-- ghiw:comment -->"
+    gh, _ = host(
+        {
+            ("POST", "graphql"): {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewDecision": "APPROVED",
+                            "reviews": {
+                                "nodes": [
+                                    {
+                                        "databaseId": 11,
+                                        "author": {"login": "rev"},
+                                        "state": "CHANGES_REQUESTED",
+                                        "body": "Split it.",
+                                    },
+                                    {"databaseId": 12, "author": None, "body": "ok"},
+                                ]
+                            },
+                            "reviewThreads": {
+                                "nodes": [
+                                    {
+                                        "id": "T1",
+                                        "isResolved": False,
+                                        "path": "a.py",
+                                        "line": 1,
+                                        "comments": {
+                                            "nodes": [{"author": {"login": "rev"}, "body": "?"}]
+                                        },
+                                        "latest": {
+                                            "nodes": [
+                                                {
+                                                    "databaseId": 30,
+                                                    "author": {"login": "Hawkynt"},
+                                                    "body": f"Done. {marker}",
+                                                }
+                                            ]
+                                        },
+                                    },
+                                    {
+                                        "id": "T2",
+                                        "isResolved": True,
+                                        "path": "b.py",
+                                        "line": 2,
+                                        "latest": {"nodes": [{"databaseId": 40, "body": ""}]},
+                                    },
+                                ]
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    )
+    review = gh.review_state(7)
+    assert [(a.id, a.author, a.own) for a in review.activity] == [
+        (11, "rev", False),
+        (12, "ghost", False),
+        (30, "Hawkynt", True),
+    ]
+    assert (review.activity[0].state, review.activity[0].body) == ("CHANGES_REQUESTED", "Split it.")
+    assert review.newest == 30
+
+
 def test_no_review_decision_reads_as_empty() -> None:
     gh, _ = host(
         {

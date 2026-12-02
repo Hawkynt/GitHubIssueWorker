@@ -10,6 +10,7 @@ from github_issue_worker.domain.pull_request import (
     PullRequestFacts,
     ReviewFacts,
     eligibility,
+    wake,
     wanted_work,
 )
 
@@ -110,3 +111,45 @@ def test_given_unresolved_threads_only_when_asked_then_they_are_the_work() -> No
 
 def test_given_no_checks_at_all_when_asked_then_it_is_ready_to_merge() -> None:
     assert wanted_work((), NO_REVIEW, new_input=False) == ("ready-to-merge",)
+
+
+# --- F16.2: a waiting pull request wakes on review activity or a new head that fails -------------
+
+GREEN = ("success",)
+
+
+def test_given_nothing_new_when_a_waiting_pull_request_is_looked_at_then_it_sleeps() -> None:
+    assert wake("head-1", 500, "head-1", (400, 500), ("failure",)) is None
+
+
+def test_given_a_review_newer_than_the_last_run_saw_when_looked_at_then_it_wakes() -> None:
+    assert wake("head-1", 500, "head-1", (400, 501), GREEN) == "reviewed"
+
+
+def test_given_review_activity_and_no_run_that_saw_any_when_looked_at_then_it_wakes() -> None:
+    assert wake("head-1", None, "head-1", (1,), GREEN) == "reviewed"
+
+
+def test_given_a_new_head_whose_checks_fail_when_looked_at_then_it_wakes() -> None:
+    assert wake("head-1", 500, "head-2", (500,), ("success", "failure")) == "checks-failed"
+
+
+def test_given_a_new_head_whose_checks_still_run_when_looked_at_then_it_waits_for_them() -> None:
+    assert wake("head-1", 500, "head-2", (), ("success", None)) == "checks-running"
+
+
+@pytest.mark.parametrize("conclusions", [GREEN, ()], ids=["green", "no-checks"])
+def test_given_a_new_head_that_passes_when_looked_at_then_it_sleeps(
+    conclusions: tuple[str, ...],
+) -> None:
+    # A push alone asks for nothing: the author fixed it, or asks with a comment or a review.
+    assert wake("head-1", 500, "head-2", (), conclusions) is None
+
+
+def test_given_the_same_head_still_failing_when_looked_at_then_it_sleeps() -> None:
+    # The run that left it already tried; only something new brings it back.
+    assert wake("head-1", None, "head-1", (), ("failure",)) is None
+
+
+def test_given_a_claim_from_before_heads_were_recorded_when_its_checks_fail_then_it_wakes() -> None:
+    assert wake(None, None, "head-1", (), ("failure",)) == "checks-failed"

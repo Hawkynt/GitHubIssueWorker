@@ -7,6 +7,7 @@ on the answer. A pull request is *worked*, *ignored* (silently: not ours to touc
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -36,6 +37,35 @@ class PullRequestFacts:
     """A fork's author allows maintainers to push to the branch."""
     opened_by_manager: bool
     """The manager opened it for an issue: it is worked through that issue, never here."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewActivity:
+    """A review, or the latest comment of an unresolved review thread, by its database id."""
+
+    id: int
+    author: str
+    own: bool = False
+    """Written by a manager: it carries the hidden marker (F2.3)."""
+    state: str = ""
+    """A review's ``APPROVED``, ``CHANGES_REQUESTED`` or ``COMMENTED``; empty for a comment."""
+    body: str = ""
+
+    @property
+    def asks(self) -> bool:
+        """It says something to act on: a text that is not merely an approval."""
+        return bool(self.body.strip()) and self.state != "APPROVED"
+
+
+def fresh_reviews(
+    activity: tuple[ReviewActivity, ...], seen: int | None, trusted: Callable[[str], bool]
+) -> tuple[ReviewActivity, ...]:
+    """Trusted reviews and review comments newer than the last run saw, never a manager's own."""
+    return tuple(
+        item
+        for item in activity
+        if not item.own and (seen is None or item.id > seen) and trusted(item.author)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,3 +124,30 @@ def wanted_work(
     if not wanted and all(conclusion is not None for conclusion in conclusions):
         wanted.append("ready-to-merge")
     return tuple(wanted)
+
+
+Wake = Literal["reviewed", "checks-failed", "checks-running"]
+
+
+def wake(
+    seen_head: str | None,
+    seen_review: int | None,
+    head: str,
+    activity: tuple[int, ...],
+    conclusions: tuple[str | None, ...],
+) -> Wake | None:
+    """Why a pull request that waits for a person is worked again (F16.2), or None.
+
+    ``activity`` holds the ids of the trusted reviews and review comments that are not a manager's
+    own. A review newer than the last run saw wakes it, and so does a new head whose checks fail;
+    ``checks-running`` is a new head whose checks have not finished yet. The head the last run left
+    failing does not: that run already tried, so only something new brings it back."""
+    if any(seen_review is None or item > seen_review for item in activity):
+        return "reviewed"
+    if head == seen_head:
+        return None
+    if any(conclusion in FAILED_CONCLUSIONS for conclusion in conclusions):
+        return "checks-failed"
+    if any(conclusion is None for conclusion in conclusions):
+        return "checks-running"
+    return None

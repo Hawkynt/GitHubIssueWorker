@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from github_issue_worker.application.coordinator import ClaimHandle, ClaimLost, Coordinator
 from github_issue_worker.application.prompt import build_prompt
@@ -19,7 +19,7 @@ from github_issue_worker.domain.commit_message import CommitGate, change_lines
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.model_name import display_model
 from github_issue_worker.domain.outcome import Outcome
-from github_issue_worker.domain.pull_request import FAILED_CONCLUSIONS
+from github_issue_worker.domain.pull_request import FAILED_CONCLUSIONS, fresh_reviews
 from github_issue_worker.domain.run_limit import park_comment
 from github_issue_worker.domain.split import (
     SPLIT_LABEL,
@@ -181,6 +181,8 @@ class IssueRun:
 
     conflict_changed: Callable[[bool], None] = lambda conflict: None
     cancelled: Callable[[], bool] = lambda: False
+    trusted: Callable[[str], bool] = lambda login: False
+    """Whether a login's reviews on a pull request are input to act on (F2.4, F16.2)."""
 
     def run(
         self, handle: ClaimHandle, issue: Issue, comments: tuple[Comment, ...], kind: RunKind
@@ -189,6 +191,8 @@ class IssueRun:
         self._issue = issue
         self.conflict_changed(handle.claim.merge_conflict)
         self._consumed = max((comment.id for comment in comments), default=None)
+        self._seen: dict[str, Any] = {}
+        """A pull request's newest review and head this run saw; the claim keeps them (F16.2)."""
         self._understanding: str | None = None
         self._linked = False
         try:
@@ -254,6 +258,8 @@ class IssueRun:
         pushed = self.workspace.remote_head(repo, branch)
         # A pull request's own commits are its author's: the gate checks only what this run adds.
         self._gate_from = pushed if pr_mode else None
+        if pr_mode:
+            self._seen["head"] = pushed
         feedback: str | None = self._pull_brief(opened, comments) if opened else None
         corrections = errors = repairs = 0
         outcome: Outcome | None = None
@@ -536,12 +542,15 @@ class IssueRun:
         """Push a pull request's branch fast-forward only, on top of its author's commits."""
         self._checkpoint()
         self._handle = self.coordinator.fence(self._handle)
-        return self.workspace.push_fast_forward(self.host.repository, tree, branch)
+        head = self.workspace.push_fast_forward(self.host.repository, tree, branch)
+        self._seen["head"] = head
+        return head
 
     def _pull_brief(self, pull: PullRequest, comments: tuple[Comment, ...]) -> str | None:
         """What the pull request asks for, as the run's first instructions; None when nothing but
         merging is left (F16.5)."""
         review = self.host.review_state(pull.number)
+        self._seen["review"] = review.newest
         failed = [c for c in self.host.checks(pull.head_sha) if c.conclusion in FAILED_CONCLUSIONS]
         parts = []
         if failed:
@@ -563,6 +572,13 @@ class IssueRun:
                     for thread in review.threads
                 )
             )
+        seen = self._handle.claim.consumed_through.review
+        asked = [r for r in fresh_reviews(review.activity, seen, self.trusted) if r.asks]
+        if asked:
+            parts.append(
+                "New reviews and review comments; address each one:\n"
+                + "\n".join(f"- by {item.author}: {item.body.strip()}" for item in asked)
+            )
         if comments:
             parts.append("Address the new comments on the pull request below.")
         if not parts:
@@ -579,7 +595,7 @@ class IssueRun:
         if not current.merged:
             self.host.merge(pull.number, self.settings.merge_method, current.head_sha)
         self.host.set_worker_label(issue.number, None)
-        self.coordinator.complete(self._handle, consumed=self._consumed)
+        self.coordinator.complete(self._handle, consumed=self._consumed, **self._seen)
         self.workspace.remove(self.host.repository, issue.number, branch)
         return Verdict("merged", detail=current.url)
 
@@ -710,7 +726,7 @@ class IssueRun:
             issue.number, f"Merged in {current.url} ({merge_sha or 'already merged'}).\n\n{changes}"
         )
         self.host.set_worker_label(issue.number, None)
-        self.coordinator.complete(self._handle, consumed=self._consumed)
+        self.coordinator.complete(self._handle, consumed=self._consumed, **self._seen)
         self.workspace.remove(self.host.repository, issue.number, branch)
         return Verdict("merged", detail=current.url)
 
@@ -725,7 +741,9 @@ class IssueRun:
         lines.append("Answer in a comment and the work continues.")
         self._fenced(lambda: self.host.comment(issue.number, "\n".join(lines)))
         self.host.set_worker_label(issue.number, "worker:needs-input")
-        self.coordinator.release(self._handle, step="needs-input", consumed=self._consumed)
+        self.coordinator.release(
+            self._handle, step="needs-input", consumed=self._consumed, **self._seen
+        )
         return Verdict(
             outcome.kind if outcome.kind == "needs-input" else "needs-input", detail=outcome.summary
         )
@@ -746,7 +764,9 @@ class IssueRun:
         )
         self._fenced(lambda: self.host.comment(issue.number, body))
         self.host.set_worker_label(issue.number, "worker:needs-input")
-        self.coordinator.release(self._handle, step="needs-input", consumed=self._consumed)
+        self.coordinator.release(
+            self._handle, step="needs-input", consumed=self._consumed, **self._seen
+        )
         return Verdict("needs-input", detail=body.splitlines()[0])
 
     def _create_sub_issues(self, issue: Issue, outcome: Outcome) -> None:
@@ -767,7 +787,9 @@ class IssueRun:
         lines += [f"- #{child.number} {child.title}" for child in children]
         self._fenced(partial(self.host.comment, issue.number, "\n".join(lines)))
         self.host.set_worker_label(issue.number, SPLIT_LABEL)
-        self.coordinator.release(self._handle, step=SPLIT_STEP, consumed=self._consumed)
+        self.coordinator.release(
+            self._handle, step=SPLIT_STEP, consumed=self._consumed, **self._seen
+        )
         self.workspace.remove(self.host.repository, issue.number, branch)
         return Verdict("split", detail=", ".join(f"#{child.number}" for child in children))
 
@@ -803,13 +825,15 @@ class IssueRun:
             )
         self._fenced(lambda: self.host.comment(issue.number, text))
         self.host.set_worker_label(issue.number, "worker:awaiting-review")
-        self.coordinator.release(self._handle, step="awaiting-review", consumed=self._consumed)
+        self.coordinator.release(
+            self._handle, step="awaiting-review", consumed=self._consumed, **self._seen
+        )
         return Verdict("awaiting-review", detail=pull.url)
 
     def _fail(self, issue: Issue, reason: str) -> Verdict:
         self._fenced(lambda: self.host.comment(issue.number, f"I gave up on this issue: {reason}"))
         self.host.set_worker_label(issue.number, "worker:failed")
-        self.coordinator.release(self._handle, step="failed", consumed=self._consumed)
+        self.coordinator.release(self._handle, step="failed", consumed=self._consumed, **self._seen)
         return Verdict("failed", detail=reason)
 
     def _checkpoint(self, step: str | None = None) -> None:

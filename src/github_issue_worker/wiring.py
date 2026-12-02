@@ -48,9 +48,10 @@ from github_issue_worker.configuration import (
 )
 from github_issue_worker.domain.claim import ClaimPolicy, RunEntry
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate
-from github_issue_worker.domain.issue import Comment, Issue
+from github_issue_worker.domain.issue import Actor, Comment, Issue
 from github_issue_worker.domain.model_name import display_model
 from github_issue_worker.domain.run_limit import RunCutOff, duration_text
+from github_issue_worker.domain.trust import is_trusted
 from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import (
     AgentAdapter,
@@ -359,7 +360,11 @@ class Runtime:
         def wait(seconds: float) -> None:
             watch.stopping.wait(seconds)
 
+        def trusted(login: str) -> bool:
+            return is_trusted(Actor(login), watch.host.role(login), self.config.trusted_users)
+
         return IssueRun(
+            trusted=trusted,
             host=watch.host,
             workspace=self.workspace,
             coordinator=watch.coordinator,

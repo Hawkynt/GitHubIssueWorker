@@ -11,7 +11,6 @@ from github_issue_worker.domain.claim import (
     Claim,
     ClaimPolicy,
     ClaimState,
-    ConsumedThrough,
     Holder,
     RunEntry,
 )
@@ -170,25 +169,49 @@ class Coordinator:
         return self._write(handle, taken)
 
     def release(
-        self, handle: ClaimHandle, step: str | None = None, consumed: int | None = None
+        self,
+        handle: ClaimHandle,
+        step: str | None = None,
+        consumed: int | None = None,
+        *,
+        review: int | None = None,
+        head: str | None = None,
     ) -> ClaimHandle:
         """Free the issue at once. ``step`` says what it waits for (e.g. ``needs-input``)."""
-        return self._finish(handle, ClaimState.RELEASED, step, consumed)
+        return self._finish(handle, ClaimState.RELEASED, step, consumed, review, head)
 
-    def complete(self, handle: ClaimHandle, consumed: int | None = None) -> ClaimHandle:
-        return self._finish(handle, ClaimState.DONE, "done", consumed)
+    def complete(
+        self,
+        handle: ClaimHandle,
+        consumed: int | None = None,
+        *,
+        review: int | None = None,
+        head: str | None = None,
+    ) -> ClaimHandle:
+        return self._finish(handle, ClaimState.DONE, "done", consumed, review, head)
 
     def _finish(
-        self, handle: ClaimHandle, state: ClaimState, step: str | None, consumed: int | None
+        self,
+        handle: ClaimHandle,
+        state: ClaimState,
+        step: str | None,
+        consumed: int | None,
+        review: int | None = None,
+        head: str | None = None,
     ) -> ClaimHandle:
-        """``consumed`` advances consumedThrough in the same write that ends the run (F11.7).
+        """``consumed`` advances consumedThrough in the same write that ends the run (F11.7), and
+        so do a pull request's newest review and its head (F16.2).
 
         A run that ends is progress, so the count of takeovers without progress restarts.
         """
         claim = handle.claim
         through = claim.consumed_through
         if consumed is not None and (through.comment is None or consumed > through.comment):
-            through = ConsumedThrough(comment=consumed, review=through.review)
+            through = replace(through, comment=consumed)
+        if review is not None and (through.review is None or review > through.review):
+            through = replace(through, review=review)
+        if head is not None:
+            through = replace(through, head=head)
         finished = claim.replace(
             state=state,
             step=step or claim.step,

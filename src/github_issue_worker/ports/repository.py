@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from github_issue_worker.domain.issue import Comment, Issue
+from github_issue_worker.domain.pull_request import ReviewActivity
 
 WORKER_LABELS = {
     "worker:queued": ("ededed", "Waiting for an idle worker"),
@@ -76,6 +77,12 @@ class ReviewState:
     """``APPROVED``, ``CHANGES_REQUESTED``, ``REVIEW_REQUIRED``, or empty when none is required."""
     threads: tuple[ReviewThread, ...] = ()
     """Only the unresolved ones."""
+    activity: tuple[ReviewActivity, ...] = ()
+    """Every review, and the latest comment of each unresolved thread (F16.2)."""
+
+    @property
+    def newest(self) -> int | None:
+        return max((item.id for item in self.activity), default=None)
 
 
 @dataclass(frozen=True, slots=True)

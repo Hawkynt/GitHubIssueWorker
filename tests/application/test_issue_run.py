@@ -83,6 +83,7 @@ class Harness:
         self, kind: RunKind = RunKind.FIRST, comments: tuple[Comment, ...] = (), **settings: object
     ) -> Verdict:
         blocked = settings.pop("blocked", lambda blocker: None)
+        trusted = settings.pop("trusted", lambda login: True)
         return IssueRun(
             host=self.host,
             workspace=self.workspace,
@@ -95,6 +96,7 @@ class Harness:
             # The understanding run has its own tests; here it is off unless a test asks for it.
             settings=RunSettings(**{"understand_first": False, **settings}),  # type: ignore[arg-type]
             blocked=blocked,  # type: ignore[arg-type]
+            trusted=trusted,  # type: ignore[arg-type]
         ).run(self.handle, self.issue, comments, kind)
 
 
