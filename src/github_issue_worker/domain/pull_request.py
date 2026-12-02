@@ -149,3 +149,17 @@ def wake(
     if any(conclusion is None for conclusion in conclusions):
         return "checks-running"
     return None
+
+
+VERDICTS = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+"""Review states that change a reviewer's verdict; a ``COMMENTED`` review leaves it as it was."""
+
+
+def changes_requested_by(activity: tuple[ReviewActivity, ...]) -> tuple[str, ...]:
+    """The reviewers whose latest verdict requests changes: they are asked to review again once
+    the changes are pushed (F16.8)."""
+    latest: dict[str, str] = {}
+    for item in sorted(activity, key=lambda entry: entry.id):
+        if item.state in VERDICTS:
+            latest[item.author] = item.state
+    return tuple(author for author, state in latest.items() if state == "CHANGES_REQUESTED")

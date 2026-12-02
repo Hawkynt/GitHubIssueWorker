@@ -69,6 +69,8 @@ class ReviewThread:
     line: int | None
     author: str
     body: str
+    answered: bool = False
+    """Its latest comment is a manager's reply: it waits for the reviewer, not for a worker."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +141,15 @@ class RepositoryHost(Protocol):
     def pull_request(self, number: int) -> PullRequest: ...
     def review_state(self, number: int) -> ReviewState: ...
     def checks(self, sha: str) -> list[Check]: ...
+    def reply_to_thread(self, thread: str, body: str) -> None:
+        """Answer a review thread, with the marker that makes it the manager's own (F16.8)."""
+        ...
+
+    def resolve_thread(self, thread: str) -> None: ...
+    def request_reviewers(self, number: int, reviewers: tuple[str, ...]) -> None:
+        """Ask ``reviewers`` to review the pull request again (F16.8)."""
+        ...
+
     def job_log(self, job: int) -> str:
         """A GitHub Actions job's log; empty when the check is no Actions job (F16.5)."""
         ...

@@ -35,6 +35,9 @@ class FakeHost:
     pulls: dict[int, PullRequest] = field(default_factory=dict)
     reviews: dict[int, ReviewState] = field(default_factory=dict)
     job_logs: dict[int, str] = field(default_factory=dict)
+    thread_replies: list[tuple[str, str]] = field(default_factory=list)
+    resolved_threads: list[str] = field(default_factory=list)
+    review_requests: list[tuple[int, tuple[str, ...]]] = field(default_factory=list)
     pull_bodies: dict[int, tuple[str, str]] = field(default_factory=dict)
     states: list[str] = field(default_factory=lambda: ["clean"])
     """mergeable_state returned by successive pull_request() calls; the last one repeats."""
@@ -117,6 +120,15 @@ class FakeHost:
 
     def review_state(self, number: int) -> ReviewState:
         return self.reviews.get(number, ReviewState(""))
+
+    def reply_to_thread(self, thread: str, body: str) -> None:
+        self.thread_replies.append((thread, body))
+
+    def resolve_thread(self, thread: str) -> None:
+        self.resolved_threads.append(thread)
+
+    def request_reviewers(self, number: int, reviewers: tuple[str, ...]) -> None:
+        self.review_requests.append((number, reviewers))
 
     def job_log(self, job: int) -> str:
         return self.job_logs.get(job, "")

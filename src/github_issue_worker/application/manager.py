@@ -629,7 +629,7 @@ class Manager:
                 return None
         wanted = wanted_work(
             conclusions,
-            ReviewFacts(review.decision, len(review.threads)),
+            ReviewFacts(review.decision, sum(not t.answered for t in review.threads)),
             new_input=bool(new_input(context)) or any(item.asks for item in fresh),
         )
         if not wanted:

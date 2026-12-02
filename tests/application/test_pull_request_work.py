@@ -253,3 +253,13 @@ def test_given_a_push_whose_checks_pass_when_the_pull_request_waits_then_it_keep
     f.manager.tick()
     f.manager.tick()
     assert not f.runs
+
+
+def test_given_only_threads_the_manager_answered_when_polled_then_they_ask_for_no_work() -> None:
+    # F16.8: an answered thread waits for its reviewer; it is no work until they reply.
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    answered = ReviewThread("T1", "a.py", 1, "rev", "?", answered=True)
+    opened(f, checks=[Check("tests", "in_progress", None)], review=ReviewState("", (answered,)))
+    f.manager.tick()
+    assert not f.runs

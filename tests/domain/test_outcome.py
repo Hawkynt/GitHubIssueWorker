@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from github_issue_worker.domain.outcome import OUTCOME_SCHEMA, Outcome, OutcomeError
@@ -87,3 +89,47 @@ def test_given_a_blocked_outcome_when_parsed_then_it_needs_no_questions() -> Non
         ' "questions": [], "labels": [], "restatement": "", "subIssues": []}'
     )
     assert Outcome.parse(text).kind == "blocked"
+
+
+# --- F16.8: the answer to each review thread -----------------------------------------------------
+
+
+def test_given_thread_answers_when_parsed_then_each_keeps_its_reply_and_resolution() -> None:
+    from github_issue_worker.domain.outcome import ThreadAnswer
+
+    text = json.dumps(
+        {
+            "outcome": "done",
+            "summary": "Retries only on 5xx now.",
+            "threads": [
+                {"id": "T1", "reply": "Done: only 5xx retries.", "resolved": True},
+                {"id": "T2", "reply": "Kept 3: the spec says so.", "resolved": False},
+            ],
+        }
+    )
+    assert Outcome.parse(text).threads == (
+        ThreadAnswer("T1", "Done: only 5xx retries.", True),
+        ThreadAnswer("T2", "Kept 3: the spec says so.", False),
+    )
+
+
+def test_given_no_thread_answers_when_parsed_then_there_are_none() -> None:
+    assert Outcome.parse('{"outcome": "done", "summary": "ok"}').threads == ()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [{"reply": "x", "resolved": True}, {"id": "T1", "reply": " ", "resolved": True}],
+    ids=["no-id", "empty-reply"],
+)
+def test_given_a_thread_answer_without_id_or_reply_when_parsed_then_it_is_rejected(
+    entry: dict[str, object],
+) -> None:
+    with pytest.raises(OutcomeError):
+        Outcome.parse(json.dumps({"outcome": "done", "summary": "ok", "threads": [entry]}))
+
+
+def test_the_schema_asks_for_thread_answers() -> None:
+    assert "threads" in OUTCOME_SCHEMA["required"]
+    item = OUTCOME_SCHEMA["properties"]["threads"]["items"]
+    assert item["required"] == ["id", "reply", "resolved"]

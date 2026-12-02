@@ -22,6 +22,7 @@ OUTCOME_SCHEMA: dict[str, Any] = {
         "labels",
         "restatement",
         "subIssues",
+        "threads",
     ],
     "properties": {
         "outcome": {"type": "string", "enum": list(_KINDS)},
@@ -39,6 +40,19 @@ OUTCOME_SCHEMA: dict[str, Any] = {
                     "text": {"type": "string"},
                     "options": {"type": "array", "items": {"type": "string"}},
                     "recommendation": {"type": "string"},
+                },
+            },
+        },
+        "threads": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "reply", "resolved"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "reply": {"type": "string"},
+                    "resolved": {"type": "boolean"},
                 },
             },
         },
@@ -81,6 +95,16 @@ class SubIssue:
 
 
 @dataclass(frozen=True, slots=True)
+class ThreadAnswer:
+    """The reply to one unresolved review thread of a pull request, and whether the change
+    settles it (F16.8)."""
+
+    id: str
+    reply: str
+    resolved: bool
+
+
+@dataclass(frozen=True, slots=True)
 class Outcome:
     kind: OutcomeKind
     summary: str
@@ -92,6 +116,8 @@ class Outcome:
     """The issue in the agent's own words, measurable (F4.5); asked for by the understanding run."""
     sub_issues: tuple[SubIssue, ...] = ()
     """Independent parts the understanding run split a large issue into (F4.6); empty: no split."""
+    threads: tuple[ThreadAnswer, ...] = ()
+    """On a pull request, the answer to each unresolved review thread it was given (F16.8)."""
 
     @staticmethod
     def parse(text: str) -> Outcome:
@@ -132,6 +158,16 @@ class Outcome:
         )
         if any(not sub.title for sub in sub_issues):
             raise OutcomeError("every sub-issue needs a title")
+        threads = tuple(
+            ThreadAnswer(
+                id=str(entry.get("id") or "").strip(),
+                reply=str(entry.get("reply") or "").strip(),
+                resolved=bool(entry.get("resolved")),
+            )
+            for entry in data.get("threads") or []
+        )
+        if any(not answer.id or not answer.reply for answer in threads):
+            raise OutcomeError("every thread answer needs the thread's id and a reply")
         return Outcome(
             kind=kind,
             summary=summary,
@@ -140,4 +176,5 @@ class Outcome:
             labels=labels,
             restatement=str(data.get("restatement") or "").strip(),
             sub_issues=sub_issues,
+            threads=threads,
         )

@@ -612,3 +612,61 @@ def test_a_jobs_log_is_read_as_text() -> None:
 def test_a_check_run_that_is_no_actions_job_has_no_log() -> None:
     gh, _ = host({("GET", f"repos/{REPO}/actions/jobs/901/logs"): GitHubError(404, "Not Found")})
     assert gh.job_log(901) == ""
+
+
+# --- F16.8: answering and resolving review threads, asking for a review again --------------------
+
+
+def test_a_thread_whose_latest_comment_is_a_managers_reply_reads_as_answered() -> None:
+    marker = "<!-- ghiw:comment -->"
+
+    def thread(tid: str, latest: str) -> dict[str, object]:
+        return {
+            "id": tid,
+            "isResolved": False,
+            "path": "a.py",
+            "line": 1,
+            "comments": {"nodes": [{"author": {"login": "rev"}, "body": "?"}]},
+            "latest": {"nodes": [{"databaseId": 1, "author": {"login": "x"}, "body": latest}]},
+        }
+
+    data = {"reviewDecision": "", "reviewThreads": {"nodes": [thread("T1", f"Done. {marker}")]}}
+    data["reviewThreads"]["nodes"].append(thread("T2", "Still wrong."))  # type: ignore[index]
+    gh, _ = host({("POST", "graphql"): {"data": {"repository": {"pullRequest": data}}}})
+    assert [(t.id, t.answered) for t in gh.review_state(7).threads] == [
+        ("T1", True),
+        ("T2", False),
+    ]
+
+
+def test_a_reply_to_a_thread_carries_the_marker_and_a_resolve_names_the_thread() -> None:
+    gh, api = host({("POST", "graphql"): {"data": {}}})
+    gh.reply_to_thread("T1", "Done: only 5xx retries.")
+    gh.resolve_thread("T1")
+    reply, resolve = (call[2] for call in api.calls)
+    assert "addPullRequestReviewThreadReply" in reply["query"]
+    assert reply["variables"]["thread"] == "T1"
+    assert reply["variables"]["body"].startswith("Done: only 5xx retries.")
+    assert "<!-- ghiw:" in reply["variables"]["body"]
+    assert "resolveReviewThread" in resolve["query"]
+    assert resolve["variables"] == {"thread": "T1"}
+
+
+def test_a_review_is_requested_again_from_the_named_reviewers() -> None:
+    gh, api = host({("POST", f"repos/{REPO}/pulls/7/requested_reviewers"): {}})
+    gh.request_reviewers(7, ("ann", "bob"))
+    assert api.calls == [
+        ("POST", f"repos/{REPO}/pulls/7/requested_reviewers", {"reviewers": ["ann", "bob"]})
+    ]
+
+
+def test_a_review_request_github_refuses_leaves_the_pull_request_as_it_was() -> None:
+    refused = GitHubError(422, "Review cannot be requested from pull request author.")
+    gh, _ = host({("POST", f"repos/{REPO}/pulls/7/requested_reviewers"): refused})
+    gh.request_reviewers(7, ("Hawkynt",))  # no error
+
+
+def test_a_review_request_that_fails_otherwise_is_raised() -> None:
+    gh, _ = host({("POST", f"repos/{REPO}/pulls/7/requested_reviewers"): GitHubError(502, "x")})
+    with pytest.raises(GitHubError):
+        gh.request_reviewers(7, ("ann",))
