@@ -479,11 +479,12 @@ keywords. Otherwise it ends as an issue would: a question on the pull request (`
 or `worker:awaiting-review` when only a review is missing. Pull requests and issues share one number
 space, so claims, labels and the queue treat both alike.
 
-For now a worker pushes only to branches of the watched repository itself: a pull request from a
-fork is labelled `worker:unserved`, with a comment saying so, until pushing to forks (F16.5) is
-built. A waiting pull request (`worker:needs-input`, `worker:awaiting-review`) goes on when a
-trusted comment arrives; answering and resolving review threads (F16.8) is still to come, so the
-threads are given to the worker as work, but not replied to.
+A pull request from a fork is checked out from `refs/pull/<n>/head` and pushed back to the fork's
+own branch, which its author allowed by ticking *Allow edits by maintainers*; one whose fork was
+deleted is labelled `worker:unserved`. The brief carries the change against the base (the files,
+then the diff, cut at 20 000 characters) and, for each failing GitHub Actions job, the last 120 lines
+of its log. Answering and resolving review threads (F16.8) is still to come, so the threads are
+given to the worker as work, but not replied to.
 
 ## 🤹 Workers
 
@@ -1577,7 +1578,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
   one comment naming the reason.
 - [x] 🟥 **F16.4** Claims, labels, queue order, takeovers and usage limits work for pull requests
   exactly as for issues, keyed by the pull request number.
-- [ ] 🟥 **F16.5** The worktree is the pull request's head branch (a fork's through
+- [x] 🟥 **F16.5** The worktree is the pull request's head branch (a fork's through
   `refs/pull/<n>/head`, pushed back to the fork's branch). The run gets the title, the description,
   the change against the base, the failing jobs' logs, the unresolved review threads and the trusted
   comments.
