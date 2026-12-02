@@ -476,8 +476,11 @@ rebased onto, so the author's history stays.
 When the checks are green, no review requests changes and the repository's rules allow it, the pull
 request is merged with `mergeMethod`, and the issues it closes are closed by its own closing
 keywords. Otherwise it ends as an issue would: a question on the pull request (`worker:needs-input`),
-or `worker:awaiting-review` when only a review is missing. Pull requests and issues share one number
-space, so claims, labels and the queue treat both alike.
+or `worker:awaiting-review` when only a review is missing. A review that still requests changes holds
+the merge even where the branch rules would allow it, until its reviewer approves or it is dismissed,
+and a pull request that was made a draft again is never merged; both wait as `worker:awaiting-review`
+with a comment saying which. Pull requests and issues share one number space, so claims, labels and
+the queue treat both alike.
 
 A pull request from a fork is checked out from `refs/pull/<n>/head` and pushed back to the fork's
 own branch, which its author allowed by ticking *Allow edits by maintainers*; one whose fork was
@@ -1595,7 +1598,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟥 **F16.7** Red checks are repaired up to `ciRepairAttempts` rounds, then the worker asks.
 - [x] 🟥 **F16.8** Every unresolved review thread is answered; one the change addresses is resolved;
   a review that requested changes is re-requested once they are made.
-- [ ] 🟥 **F16.9** Merged with `mergeMethod` and the expected head `sha` when the checks are green,
+- [x] 🟥 **F16.9** Merged with `mergeMethod` and the expected head `sha` when the checks are green,
   no review requests changes and the branch rules allow it; `worker:awaiting-review` when only a
   review is missing. A draft is never merged.
 - [ ] 🟧 **F16.10** The Issues page lists worked pull requests beside issues, marked as pull
