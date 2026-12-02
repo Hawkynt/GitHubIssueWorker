@@ -587,6 +587,7 @@ class Manager:
             same_repository=same,
             maintainer_can_modify=pull.maintainer_can_modify,
             opened_by_manager=same and pull.head_ref.startswith(MANAGER_BRANCH_PREFIX),
+            fork_gone=not pull.head_repository,
         )
         verdict, reason = eligibility(facts, watch.mode, trusted(issue.author))
         if verdict != "work":

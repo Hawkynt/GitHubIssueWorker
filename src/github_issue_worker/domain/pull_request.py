@@ -37,6 +37,8 @@ class PullRequestFacts:
     """A fork's author allows maintainers to push to the branch."""
     opened_by_manager: bool
     """The manager opened it for an issue: it is worked through that issue, never here."""
+    fork_gone: bool = False
+    """Its branch was in a fork that has since been deleted."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,17 +94,13 @@ def eligibility(
         return "ignore", f"it does not carry {OPT_IN_LABEL}"
     if not trusted:
         return "ignore", "its author is not trusted"
+    if facts.fork_gone:
+        return "unserved", "its fork was deleted, so its branch is gone"
     if not facts.same_repository and not facts.maintainer_can_modify:
         return (
             "unserved",
             "its branch is in a fork that does not allow edits by maintainers, so no worker can "
             "push to it; allow edits by maintainers on the pull request to have it worked",
-        )
-    if not facts.same_repository:
-        return (
-            "unserved",
-            "its branch is in a fork, and workers push only to branches of this repository so "
-            "far; push the branch here to have it worked",
         )
     return "work", ""
 

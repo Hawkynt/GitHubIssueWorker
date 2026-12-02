@@ -84,6 +84,8 @@ class RunStopped(Exception):
     """The maintainer stopped the agent (UI: stop & release). Not a failure to retry."""
 
 
+LOG_TAIL_LINES = 120
+"""How much of a failed job's log reaches the run: its end, where the failure usually is."""
 _MERGEABLE = frozenset({"clean", "unstable", "has_hooks"})
 UNDERSTANDING_MARKER = f"{MARKER_PREFIX}understanding -->"
 _UNDERSTANDING_HEADER = "**How I understand this issue**"
@@ -234,9 +236,17 @@ class IssueRun:
             or self.settings.base_branch
             or self.host.info().default_branch
         )
-        tree = self.workspace.worktree(
-            repo, issue.number, branch, base, resume=kind not in (RunKind.FIRST, RunKind.REOPEN)
+        fork = opened is not None and not opened.same_repository(repo)
+        # A fork's pull request is pushed back to the fork's own branch (F16.5).
+        self._target = (
+            (opened.head_repository, opened.head_ref) if opened and fork else (repo, branch)
         )
+        if fork:
+            tree = self.workspace.fork_worktree(repo, issue.number, base)
+        else:
+            tree = self.workspace.worktree(
+                repo, issue.number, branch, base, resume=kind not in (RunKind.FIRST, RunKind.REOPEN)
+            )
         label_choices = None
         if not pr_mode and not {name for name in issue.labels if not name.startswith("worker")}:
             label_choices = self.host.label_names() - {
@@ -255,12 +265,12 @@ class IssueRun:
                 return verdict
             label_choices = None
 
-        pushed = self.workspace.remote_head(repo, branch)
+        pushed = self.workspace.remote_head(*self._target)
         # A pull request's own commits are its author's: the gate checks only what this run adds.
         self._gate_from = pushed if pr_mode else None
         if pr_mode:
             self._seen["head"] = pushed
-        feedback: str | None = self._pull_brief(opened, comments) if opened else None
+        feedback: str | None = self._pull_brief(opened, comments, tree, base) if opened else None
         corrections = errors = repairs = 0
         outcome: Outcome | None = None
         pull: PullRequest | None = opened
@@ -299,7 +309,7 @@ class IssueRun:
 
                 self._checkpoint("push")
                 if pr_mode:
-                    pushed = self._push_on_top(tree, branch)
+                    pushed = self._push_on_top(tree)
                 else:
                     if not self._linked:
                         pushed = self._link(issue, tree, branch, base, pushed)
@@ -322,7 +332,7 @@ class IssueRun:
                 if self.workspace.merge_in(tree, base, _merge_message(base)):
                     problem = self._check(tree, base)
                     if not problem:
-                        pushed = self._push_on_top(tree, branch)
+                        pushed = self._push_on_top(tree)
                         continue
                     detail = problem
                 else:
@@ -538,15 +548,19 @@ class IssueRun:
         self._linked = True
         return pushed
 
-    def _push_on_top(self, tree: Path, branch: str) -> str:
-        """Push a pull request's branch fast-forward only, on top of its author's commits."""
+    def _push_on_top(self, tree: Path) -> str:
+        """Push a pull request's branch fast-forward only, on top of its author's commits, to the
+        repository its branch lives in: this one, or the fork it came from (F16.5)."""
         self._checkpoint()
         self._handle = self.coordinator.fence(self._handle)
-        head = self.workspace.push_fast_forward(self.host.repository, tree, branch)
+        repository, branch = self._target
+        head = self.workspace.push_fast_forward(repository, tree, branch)
         self._seen["head"] = head
         return head
 
-    def _pull_brief(self, pull: PullRequest, comments: tuple[Comment, ...]) -> str | None:
+    def _pull_brief(
+        self, pull: PullRequest, comments: tuple[Comment, ...], tree: Path, base: str
+    ) -> str | None:
         """What the pull request asks for, as the run's first instructions; None when nothing but
         merging is left (F16.5)."""
         review = self.host.review_state(pull.number)
@@ -559,6 +573,7 @@ class IssueRun:
                 + "\n".join(
                     f"- {check.name}: {check.summary or check.conclusion}"
                     + "".join(f"\n  {note}" for note in check.annotations)
+                    + self._log_tail(check)
                     for check in failed
                 )
             )
@@ -584,7 +599,20 @@ class IssueRun:
         if not parts:
             return None
         head = f"Pull request #{pull.number}: {pull.title} ({pull.head_ref} into {pull.base_ref})"
-        return "\n\n".join([head, pull.body, *parts]).strip()
+        change = f"The change against {base}:\n```diff\n{self.workspace.change(tree, base)}\n```"
+        return "\n\n".join([head, pull.body, change, *parts]).strip()
+
+    def _log_tail(self, check: Check) -> str:
+        """The end of a failed Actions job's log, where the failure usually is (F16.5)."""
+        log = self.host.job_log(check.id) if check.id else ""
+        lines = log.replace("\r\n", "\n").rstrip().splitlines()[-LOG_TAIL_LINES:]
+        if not lines:
+            return ""
+        return (
+            "\n  The end of its log:\n  ```\n"
+            + "\n".join(f"  {line}" for line in lines)
+            + "\n  ```"
+        )
 
     def _merge_pull(self, issue: Issue, pull: PullRequest, branch: str) -> Verdict:
         """Merge a pull request somebody else opened; its own closing keywords close its issues,
