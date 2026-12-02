@@ -39,6 +39,7 @@ from github_issue_worker.domain.work import SKIP_LABEL
 from github_issue_worker.ports.agents import JOURNAL_FILE, OUTCOME_FILE
 from github_issue_worker.ports.claims import ClaimStoreError
 from github_issue_worker.ports.github import GhUnavailable, GitHubError
+from github_issue_worker.ports.repository import RepositoryHost
 from github_issue_worker.ui.model import (
     ActionError,
     ClaimView,
@@ -79,6 +80,20 @@ _LABEL_STATES = (
     ("worker:split", "split; waiting for its sub-issues"),
     ("worker:queued", "waiting for a worker"),
 )
+
+
+def open_work(host: RepositoryHost, pull_requests: bool, claimed: set[int]) -> list[Issue]:
+    """The open issues of a repository and, when it works pull requests, the open ones a worker
+    took up: claimed, or carrying a ``worker:`` label (F16.10)."""
+    if not pull_requests:
+        return host.open_issues()
+    return [
+        item
+        for item in host.open_issues(pull_requests=True)
+        if not item.is_pull_request
+        or item.number in claimed
+        or any(label.startswith("worker:") for label in item.labels)
+    ]
 
 
 def issue_state(labels: frozenset[str], claim_state: str | None, local: bool) -> str:
@@ -245,6 +260,7 @@ class RuntimeBackend:
                         wait_reason=claim.wait_reason if claim and not slot else "",
                         paused_until=claim.paused_until if claim and not slot else None,
                         body=issue.body,
+                        pull_request=issue.is_pull_request,
                     )
                 )
         return tuple(found)
@@ -360,8 +376,13 @@ class RuntimeBackend:
                 self._fleet = fleet
                 self._checkpoints = checkpoints
                 self._claims = tuple(found)
+                worked = {(claim.repository, claim.issue) for claim in checkpoints.values()}
                 self._open = {
-                    name: watch.host.open_issues()
+                    name: open_work(
+                        watch.host,
+                        watch.pull_requests,
+                        {number for repository, number in worked if repository == name},
+                    )
                     for name, watch in list(self._runtime.watches.items())
                 }
             except Exception as error:

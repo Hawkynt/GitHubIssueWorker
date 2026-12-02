@@ -944,3 +944,22 @@ def test_given_the_folder_browser_when_it_asks_then_folders_come_as_json(
 def test_given_the_add_page_when_shown_then_it_offers_a_folder_browser(client: TestClient) -> None:
     html = client.get("/workers/new").text
     assert 'name="root"' in html and "data-browse" in html and "/browse" in html
+
+
+def test_a_worked_pull_request_is_marked_and_links_to_the_pull_request() -> None:
+    # F16.10
+    from datetime import UTC, datetime
+
+    from github_issue_worker.ui.model import IssueView
+    from github_issue_worker.ui.pages import _issue_row
+
+    now = datetime(2026, 10, 30, tzinfo=UTC)
+    pull = IssueView("acme/api", 97, "Accept lower-case codes", "worked here", pull_request=True)
+    issue = IssueView("acme/api", 96, "Round VAT per total", "worked here")
+    pull_row, issue_row = _issue_row(pull, {}, now), _issue_row(issue, {}, now)
+    assert "https://github.com/acme/api/pull/97" in pull_row and ">PR<" in pull_row
+    assert "https://github.com/acme/api/issues/96" in issue_row and ">PR<" not in issue_row
+
+
+def test_the_issues_page_demo_shows_a_pull_request(client: TestClient) -> None:
+    assert ">PR<" in client.get("/").text

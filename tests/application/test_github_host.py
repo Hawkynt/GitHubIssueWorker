@@ -670,3 +670,33 @@ def test_a_review_request_that_fails_otherwise_is_raised() -> None:
     gh, _ = host({("POST", f"repos/{REPO}/pulls/7/requested_reviewers"): GitHubError(502, "x")})
     with pytest.raises(GitHubError):
         gh.request_reviewers(7, ("ann",))
+
+
+def test_open_pull_requests_come_with_the_issues_when_asked_for() -> None:
+    items = [
+        {
+            "number": 3,
+            "title": "Bug",
+            "state": "open",
+            "created_at": "2026-10-30T10:00:00Z",
+            "updated_at": "2026-10-30T10:00:00Z",
+            "labels": [],
+            "user": {"login": "a"},
+        },
+        {
+            "number": 4,
+            "title": "PR",
+            "state": "open",
+            "created_at": "2026-10-30T10:00:00Z",
+            "updated_at": "2026-10-30T10:00:00Z",
+            "labels": [],
+            "user": {"login": "a"},
+            "pull_request": {},
+        },
+    ]
+    gh, _ = host({("GET", f"repos/{REPO}/issues"): items})
+    assert [(i.number, i.is_pull_request) for i in gh.open_issues(pull_requests=True)] == [
+        (3, False),
+        (4, True),
+    ]
+    assert [i.number for i in gh.open_issues()] == [3]

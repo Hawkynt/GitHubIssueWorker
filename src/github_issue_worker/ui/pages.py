@@ -125,6 +125,7 @@ h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
 .flag.feedback { background: var(--amber-soft); color: var(--amber); }
 .flag.limited, .flag.paused { background: var(--wait-soft); color: var(--wait); }
 .flag.idle { background: var(--steel-soft); color: var(--steel); }
+.flag.pr { background: var(--steel-soft); color: var(--steel); font-weight: 600; }
 .flag.conflict { background: var(--brick-soft); color: var(--brick); }
 .track span.conflict { border-top-color: var(--brick); color: var(--brick); }
 .track span.waiting { border-top-color: var(--wait); color: var(--wait); }
@@ -2271,12 +2272,15 @@ def _problems(problems: Iterable[str]) -> str:
 
 
 def _issue_row(issue: IssueView, workers: Mapping[str, WorkerView], now: datetime) -> str:
+    kind = "pull" if issue.pull_request else "issues"
+    marked = ' <span class="flag pr" title="A pull request">PR</span>' if issue.pull_request else ""
     link = (
         f"<span class=quiet>{e(issue.repository)}</span><br>"
         + _out(
-            f"https://github.com/{issue.repository}/issues/{issue.number}",
+            f"https://github.com/{issue.repository}/{kind}/{issue.number}",
             f"#{issue.number} {e(issue.title)}",
         )
+        + marked
         + f"<br><small>{_page_link(issue.repository, issue.number)}</small>"
     )
     if issue.worker:
@@ -2363,8 +2367,9 @@ def issues_fragment(snapshot: Snapshot) -> str:
 def issues_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = ()) -> str:
     body = (
         "<h1>Issues</h1>"
-        "<p class=lede>Every open issue in the watched repositories, what is happening with it "
-        "and who works it. Workers on this machine can be paused, stopped or watched.</p>"
+        "<p class=lede>Every open issue in the watched repositories, and every pull request a "
+        "worker took up, marked PR: what is happening with it and who works it. Workers on this "
+        "machine can be paused, stopped or watched.</p>"
         f"{_notice(notice)}{_problems(problems)}<div id=live>{issues_fragment(snapshot)}</div>"
     )
     return page("Issues", "/", snapshot.manager_id, body, live=True, paused=snapshot.paused)

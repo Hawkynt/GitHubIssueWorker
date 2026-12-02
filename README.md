@@ -253,7 +253,8 @@ always show the current UI with the same believable sample fleet.
 **Issues**, the start page. Readouts on top (open, worked here, worked elsewhere, waiting), then
 every open issue in the watched repositories, what is happening with it in words, and who works it: a worker of this machine with its model and step, which you can
 pause, stop & release (the agent is killed and the issue freed) or watch, or a worker of another
-manager, marked remote.
+manager, marked remote. Where a repository works pull requests, each one a worker took up (claimed,
+or carrying a `worker:` label) is listed beside the issues, marked PR and linked to the pull request.
 
 ![Issues page with local and remote workers and waiting issues](docs/screenshots/issues.png)
 
@@ -1601,7 +1602,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟥 **F16.9** Merged with `mergeMethod` and the expected head `sha` when the checks are green,
   no review requests changes and the branch rules allow it; `worker:awaiting-review` when only a
   review is missing. A draft is never merged.
-- [ ] 🟧 **F16.10** The Issues page lists worked pull requests beside issues, marked as pull
+- [x] 🟧 **F16.10** The Issues page lists worked pull requests beside issues, marked as pull
   requests, and the Repositories page edits both switches.
 
 ## 🏗️ Architecture

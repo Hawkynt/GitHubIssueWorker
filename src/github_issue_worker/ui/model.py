@@ -106,6 +106,8 @@ class IssueView:
     merge_conflict: bool = False
     wait_reason: str = ""
     paused_until: datetime | None = None
+    pull_request: bool = False
+    """An open pull request somebody else opened, worked like an issue (F16.10)."""
 
 
 @dataclass(frozen=True, slots=True)
