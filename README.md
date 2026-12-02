@@ -1584,7 +1584,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
   *review-commented* or *commented*. One waiting for a person wakes only on a trusted review newer
   than its last run saw, or a new head whose checks fail; a new head whose checks still run is looked
   at again each poll until they finish.
-- [ ] 🟥 **F16.3** Eligibility: open, not a draft, trusted author, not opened by the manager, no
+- [x] 🟥 **F16.3** Eligibility: open, not a draft, trusted author, not opened by the manager, no
   `worker:skip`, `worker` when `mode: labeled`, and pushable (same repository, or
   `maintainer_can_modify`). Anything else that would be worked is labelled `worker:unserved` with
   one comment naming the reason.
