@@ -500,7 +500,7 @@ class StatusRuntime:
         self._store = Store(claims)
 
     def watch(self, settings: object) -> SimpleNamespace:
-        return SimpleNamespace(store=self._store)
+        return SimpleNamespace(store=self._store, host=SimpleNamespace(open_issues=lambda: []))
 
 
 def run_status(config: Path, runtime: StatusRuntime) -> int:
@@ -598,6 +598,24 @@ def test_given_claims_and_unserved_issues_when_status_runs_then_it_prints_fleet_
     assert "paused until 2026-10-30 13:00 UTC (in 3h 0m)" in out
     assert "  Unserved issues" in out
     assert "#25" in out and "needs:gpu" in out and "Needs GPU worker" in out
+
+
+def test_given_github_unreachable_when_status_runs_then_claims_still_print_with_a_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from github_issue_worker.ports.github import GhUnavailable
+
+    def unreachable() -> list[object]:
+        raise GhUnavailable("error connecting to api.github.com")
+
+    runtime = StatusRuntime([])
+    runtime.watch = lambda settings: SimpleNamespace(  # type: ignore[method-assign]
+        store=runtime._store, host=SimpleNamespace(open_issues=unreachable)
+    )
+    assert run_status(watched_config(tmp_path), runtime) == 0
+    captured = capsys.readouterr()
+    assert "no active claims" in captured.out
+    assert "unserved issues unknown: error connecting" in captured.err
 
 
 def test_watch_explains_a_missing_git_identity_instead_of_crashing(

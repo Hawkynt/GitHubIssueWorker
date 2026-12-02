@@ -382,6 +382,8 @@ def _status(
         render_status,
     )
     from github_issue_worker.domain.claim import ClaimPolicy
+    from github_issue_worker.domain.issue import Issue
+    from github_issue_worker.ports.github import GhUnavailable, GitHubError
 
     runtime = runtime_factory(config, home, *_dirs(args))
     repositories = []
@@ -390,13 +392,13 @@ def _status(
         store = watch.store
         stored = (store.read(number) for number in store.issues())
         claims = tuple(entry.claim for entry in stored if entry)
-        unserved = ()
-        host = getattr(watch, "host", None)
-        if host is not None:
-            with contextlib.suppress(Exception):
-                unserved = tuple(
-                    issue for issue in host.open_issues() if "worker:unserved" in issue.labels
-                )
+        unserved: tuple[Issue, ...] = ()
+        try:
+            unserved = tuple(
+                issue for issue in watch.host.open_issues() if "worker:unserved" in issue.labels
+            )
+        except (GitHubError, GhUnavailable) as error:
+            print(f"{settings.repository}: unserved issues unknown: {error}", file=sys.stderr)
         managers = known_managers(claims, runtime.manager_id)
         repositories.append(
             RepositoryClaims(settings.repository, claims, managers=managers, unserved=unserved)
