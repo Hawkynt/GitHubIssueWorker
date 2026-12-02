@@ -49,9 +49,11 @@ class CodexAdapter:
         timezone: tzinfo | None = None,
         now: Callable[[], datetime] | None = None,
         env: dict[str, str] | None = None,
+        effort: str | None = None,
     ) -> None:
         self._executable = executable
         self._env = env or {}
+        self._effort = effort
         self._now = now or (lambda: datetime.now(timezone).astimezone())
         self._timezone = timezone
 
@@ -71,6 +73,8 @@ class CodexAdapter:
         ]
         if run.model:
             argv += ["-m", run.model]
+        if self._effort:
+            argv += ["-c", f"model_reasoning_effort={self._effort}"]
         argv.append("-")
         return Invocation(argv=argv, cwd=run.worktree, stdin=run.prompt, env=self._env)
 

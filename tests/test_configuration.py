@@ -391,3 +391,58 @@ def test_given_no_switches_when_parsed_then_issues_are_worked_and_pull_requests_
     )
     assert switched.defaults.pull_requests is True
     assert switched.repositories[0].issues is False
+
+
+def _agent_worker(agent: str, **extra: object) -> str:
+    worker = {"name": "a", "agent": agent, "account": "x", **extra}
+    if agent == "command":
+        worker.setdefault("command", ["cli", "{prompt}"])
+    return json.dumps({"accounts": {"x": {}}, "workers": [worker]})
+
+
+def test_given_no_effort_when_parsed_then_the_agent_default_applies_and_nothing_is_saved(
+    tmp_path: Path,
+) -> None:
+    config = parse(_agent_worker("claude"))
+    assert config.workers[0].effort is None
+    path = tmp_path / "config.json"
+    save(config, path)
+    assert "effort" not in json.loads(path.read_text(encoding="utf-8"))["workers"][0]
+
+
+@pytest.mark.parametrize(
+    ("agent", "effort"),
+    [("claude", "low"), ("claude", "max"), ("codex", "minimal"), ("codex", "ultra")],
+)
+def test_given_an_effort_the_agent_knows_when_parsed_then_it_round_trips(
+    agent: str, effort: str, tmp_path: Path
+) -> None:
+    config = parse(_agent_worker(agent, effort=effort))
+    assert config.workers[0].effort == effort
+    path = tmp_path / "config.json"
+    save(config, path)
+    assert json.loads(path.read_text(encoding="utf-8"))["workers"][0]["effort"] == effort
+
+
+@pytest.mark.parametrize(
+    ("agent", "effort"),
+    [("claude", "minimal"), ("claude", "ultra"), ("codex", "extreme"), ("claude", "HIGH")],
+)
+def test_given_an_effort_the_agent_does_not_know_when_parsed_then_it_is_refused(
+    agent: str, effort: str
+) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        parse(_agent_worker(agent, effort=effort))
+    problem = next(p for p in caught.value.problems if p.path == "workers[0].effort")
+    assert agent in problem.message and "high" in problem.message
+
+
+@pytest.mark.parametrize("agent", ["antigravity", "opencode", "command"])
+def test_given_an_agent_without_an_effort_option_when_an_effort_is_set_then_it_is_kept(
+    agent: str,
+) -> None:
+    assert parse(_agent_worker(agent, effort="high")).workers[0].effort == "high"
+
+
+def test_given_an_empty_effort_when_parsed_then_it_is_refused() -> None:
+    assert "workers[0].effort" in error_paths(_agent_worker("claude", effort=""))

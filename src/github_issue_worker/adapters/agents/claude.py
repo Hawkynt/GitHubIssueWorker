@@ -250,11 +250,16 @@ class ClaudeAdapter:
         return AuthenticationStatus(None, "Could not determine Claude login status")
 
     def __init__(
-        self, executable: str, env: dict[str, str] | None = None, budget_usd: float | None = None
+        self,
+        executable: str,
+        env: dict[str, str] | None = None,
+        budget_usd: float | None = None,
+        effort: str | None = None,
     ) -> None:
         self._executable = executable
         self._env = env or {}
         self._budget_usd = budget_usd
+        self._effort = effort
 
     def invocation(self, run: AgentRun) -> Invocation:
         prepare(run)
@@ -273,6 +278,8 @@ class ClaudeAdapter:
         argv += ["--resume", run.session] if run.session else ["--session-id", str(uuid.uuid4())]
         if run.model:
             argv += ["--model", run.model]
+        if self._effort:
+            argv += ["--effort", self._effort]
         if self._budget_usd is not None:
             argv += ["--max-budget-usd", str(self._budget_usd)]
         return Invocation(argv=argv, cwd=run.worktree, stdin=run.prompt, env=self._env)

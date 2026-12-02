@@ -60,6 +60,7 @@ CONFIG = {
             "account": "anthropic-max",
             "priority": 1,
             "model": "opus",
+            "effort": "high",
             "maxBudgetUsdPerRun": 10,
             "installation": {"type": "claudecodeportable", "profile": "default"},
         },

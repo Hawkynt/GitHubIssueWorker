@@ -76,6 +76,49 @@ def test_a_claudelocal_worker_gets_no_budget_flag(tmp_path: Path) -> None:
     assert "--max-budget-usd" not in argv(worker, tmp_path)
 
 
+def effort_worker(agent: str, installation: dict[str, str], effort: str) -> WorkerSettings:
+    body = {"name": "w", "agent": agent, "account": "a", "installation": installation}
+    body["effort"] = effort
+    return parse(json.dumps({"accounts": {"a": {}}, "workers": [body]})).workers[0]
+
+
+def test_given_a_claude_worker_with_an_effort_when_it_runs_then_claude_gets_it(
+    tmp_path: Path,
+) -> None:
+    claude = executable(tmp_path / "bin" / "claude")
+    worker = effort_worker("claude", {"type": "executable", "path": str(claude)}, "xhigh")
+    args = argv(worker, tmp_path)
+    assert args[args.index("--effort") + 1] == "xhigh"
+
+
+def test_given_a_codex_worker_with_an_effort_when_it_runs_then_codex_gets_it(
+    tmp_path: Path,
+) -> None:
+    codex = executable(tmp_path / "bin" / "codex")
+    worker = effort_worker("codex", {"type": "executable", "path": str(codex)}, "minimal")
+    assert "model_reasoning_effort=minimal" in argv(worker, tmp_path)
+
+
+def test_given_a_claudelocal_worker_with_an_effort_when_it_runs_then_it_is_ignored(
+    tmp_path: Path,
+) -> None:
+    executable(tmp_path / "ClaudeLocal" / "claude.sh")
+    executable(tmp_path / "ClaudeLocal" / "Claude.bat")
+    worker = effort_worker(
+        "claude", {"type": "claudelocal", "root": str(tmp_path / "ClaudeLocal")}, "high"
+    )
+    assert "--effort" not in argv(worker, tmp_path)
+
+
+def test_given_an_antigravity_worker_with_an_effort_when_it_runs_then_it_is_ignored(
+    tmp_path: Path,
+) -> None:
+    agy = executable(tmp_path / "bin" / "agy")
+    worker = effort_worker("antigravity", {"type": "executable", "path": str(agy)}, "high")
+    args = argv(worker, tmp_path)
+    assert "--effort" not in args and not any("effort" in arg for arg in args)
+
+
 def command_worker(
     installation: dict[str, object] | None = None, **extra: object
 ) -> WorkerSettings:
@@ -1017,3 +1060,32 @@ def test_given_process_backlog_changed_when_applied_then_the_watch_follows(tmp_p
     on = parse(json.dumps({"repositories": [{"repository": "o/r", "processBacklog": True}]}))
     runtime.apply(on, f.manager)
     assert runtime.watches["o/r"].process_backlog is True
+
+
+def test_given_an_effort_edited_live_when_the_worker_runs_next_then_it_uses_the_new_one(
+    tmp_path: Path,
+) -> None:
+    # F14.21: a saved change rebuilds the worker's adapter; a running run keeps its own process.
+    claude = executable(tmp_path / "bin" / "claude")
+    config = _instances_config(claude, 1)
+    runtime = Runtime(
+        config=config,
+        home=tmp_path,
+        api=None,  # type: ignore[arg-type]
+        state=JsonStateStore(tmp_path / "state.json"),
+        manager_id="m",
+        workspace=FakeWorkspace(tmp_path),  # type: ignore[arg-type]
+        probe=lambda worker, home: "2.1.332 (Claude Code)",
+    )
+    runtime.sync_slots()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    run = AgentRun(worktree=worktree, prompt="Fix issue 5.")
+    assert "--effort" not in runtime.adapters["claude"].invocation(run).argv
+
+    edited = _instances_config(claude, 1)
+    edited.workers[0].effort = "low"
+    runtime.config = edited
+    runtime.sync_slots()
+    args = runtime.adapters["claude"].invocation(run).argv
+    assert args[args.index("--effort") + 1] == "low"

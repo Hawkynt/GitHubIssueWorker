@@ -56,6 +56,16 @@ def test_claude_runs_without_a_budget_flag_when_none_is_set(tmp_path: Path) -> N
     assert "--max-budget-usd" not in ClaudeAdapter("claude").invocation(run(tmp_path)).argv
 
 
+@pytest.mark.parametrize("effort", ["low", "max"])
+def test_claude_runs_at_the_configured_effort(tmp_path: Path, effort: str) -> None:
+    argv = ClaudeAdapter("claude", effort=effort).invocation(run(tmp_path)).argv
+    assert argv[argv.index("--effort") + 1] == effort
+
+
+def test_claude_runs_at_its_own_default_effort_when_none_is_set(tmp_path: Path) -> None:
+    assert "--effort" not in ClaudeAdapter("claude").invocation(run(tmp_path)).argv
+
+
 def test_claude_structured_output_becomes_the_outcome(tmp_path: Path) -> None:
     adapter = ClaudeAdapter("claude")
     adapter.invocation(run(tmp_path))

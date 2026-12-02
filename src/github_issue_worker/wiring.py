@@ -137,9 +137,14 @@ def make_adapter(
     if resolved.local:
         return ClaudeLocalAdapter(resolved.executable, env=resolved.env)
     if worker.agent == "claude":
-        return ClaudeAdapter(executable, env=resolved.env, budget_usd=worker.max_budget_usd_per_run)
+        return ClaudeAdapter(
+            executable,
+            env=resolved.env,
+            budget_usd=worker.max_budget_usd_per_run,
+            effort=worker.effort,
+        )
     if worker.agent == "codex":
-        return CodexAdapter(executable, env=resolved.env)
+        return CodexAdapter(executable, env=resolved.env, effort=worker.effort)
     if worker.agent == "antigravity":
         return AntigravityAdapter(executable, env=resolved.env, now=now)
     if worker.agent == "command" and worker.command:
