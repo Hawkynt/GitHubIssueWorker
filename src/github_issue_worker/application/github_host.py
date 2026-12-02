@@ -211,15 +211,17 @@ class GitHubHost:
     def issue(self, number: int) -> Issue:
         return parse_issue(self.api.request("GET", self._path(f"issues/{number}")).body)
 
-    def open_issues(self) -> list[Issue]:
-        """Every open issue, pull requests left out."""
+    def open_issues(self, *, pull_requests: bool = False) -> list[Issue]:
+        """Every open issue; pull requests only when asked for, from the same listing."""
         found: list[Issue] = []
         response = self.api.request(
             "GET", self._path("issues"), params={"state": "open", "per_page": "100"}
         )
         while True:
             found += [
-                parse_issue(item) for item in response.body or [] if "pull_request" not in item
+                parse_issue(item)
+                for item in response.body or []
+                if pull_requests or "pull_request" not in item
             ]
             page = next_link(response.headers)
             if page is None:

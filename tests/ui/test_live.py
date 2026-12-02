@@ -452,3 +452,39 @@ def test_given_the_live_backend_when_paused_then_the_runtime_state_holds_it() ->
     assert backend.paused() is False
     backend.set_paused(True)
     assert held["paused"] is True and backend.paused() is True
+
+
+# --- F16.10: worked pull requests are listed beside the issues ----------------------------------
+
+
+def _open_work_host():  # type: ignore[no-untyped-def]
+    from github_issue_worker.domain.issue import Actor, Issue
+    from tests.application.run_fakes import FakeHost
+
+    t0 = datetime(2026, 10, 30, tzinfo=UTC)
+
+    def item(number: int, pull: bool, labels: frozenset[str] = frozenset()) -> Issue:
+        return Issue(number, f"#{number}", "", "open", Actor("a"), labels, pull, t0, t0)
+
+    host = FakeHost()
+    host.issues = {
+        1: item(1, False),
+        7: item(7, True),  # claimed
+        8: item(8, True, frozenset({"worker:awaiting-review"})),
+        9: item(9, True),  # nobody took it up
+    }
+    return host
+
+
+def test_given_pull_requests_on_then_the_worked_ones_are_listed_beside_the_issues() -> None:
+    from github_issue_worker.ui.live import open_work
+
+    listed = open_work(_open_work_host(), pull_requests=True, claimed={7})
+    assert [item.number for item in listed] == [1, 7, 8]
+
+
+def test_given_pull_requests_off_then_only_issues_are_listed() -> None:
+    from github_issue_worker.ui.live import open_work
+
+    listed = open_work(_open_work_host(), pull_requests=False, claimed={7})
+    assert [item.number for item in listed] == [1]

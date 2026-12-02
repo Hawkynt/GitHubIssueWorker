@@ -411,6 +411,13 @@ ISSUES: tuple[IssueView, ...] = (
         "acme/billing-cli", 95, "Show the currency next to every amount", "waiting for review or CI"
     ),
     IssueView(
+        "acme/billing-cli",
+        97,
+        "Accept lower-case currency codes",
+        "waiting for your answer",
+        pull_request=True,
+    ),
+    IssueView(
         "acme/design-tokens", 12, "Rename the colour tokens to their roles", "waiting for a worker"
     ),
     IssueView(

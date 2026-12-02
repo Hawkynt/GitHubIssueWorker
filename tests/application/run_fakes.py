@@ -74,8 +74,12 @@ class FakeHost:
             return replace(issue, state="closed", state_reason="completed")
         return issue
 
-    def open_issues(self) -> list[Issue]:
-        return [issue for number, issue in self.issues.items() if number not in self.closed]
+    def open_issues(self, *, pull_requests: bool = False) -> list[Issue]:
+        return [
+            issue
+            for number, issue in self.issues.items()
+            if number not in self.closed and (pull_requests or not issue.is_pull_request)
+        ]
 
     def comments(self, number: int) -> list[Comment]:
         return [comment for comment in self.issue_comments if comment.issue == number]
