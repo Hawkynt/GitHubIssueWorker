@@ -76,6 +76,8 @@ def test_the_ui_waits_for_a_port_that_is_still_taken() -> None:
 
 
 @pytest.mark.slow  # a real socket and a real server, about a second
+# A lost attempt is an answer, not a crash: no server thread may die with a traceback.
+@pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
 def test_a_ui_that_lost_the_race_for_its_port_keeps_trying() -> None:
     port = free_port()
     held = socket.socket()

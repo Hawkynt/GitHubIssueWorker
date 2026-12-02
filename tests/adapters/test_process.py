@@ -64,8 +64,11 @@ def test_output_is_streamed_to_the_log_while_the_agent_runs(tmp_path: Path) -> N
     # A handshake, not a sleep: under load (two workers running full suites) a fixed delay lost.
     log = tmp_path / "logs" / "run.ndjson"
     go = tmp_path / "go"
+    # The first line arrives in two writes, as an unbuffered print() writes text and end apart.
     code = (
-        "import pathlib, sys, time; print('first', flush=True)\n"
+        "import pathlib, sys, time\n"
+        "sys.stdout.write('fi'); sys.stdout.flush(); time.sleep(0.3)\n"
+        "print('rst', flush=True)\n"
         f"while not pathlib.Path({str(go)!r}).exists(): time.sleep(0.01)\n"
         "print('second')"
     )
@@ -74,11 +77,13 @@ def test_output_is_streamed_to_the_log_while_the_agent_runs(tmp_path: Path) -> N
     import threading
     import time
 
+    budget = 60  # one budget for both sides, so the watcher never gives up before the run does
+
     def peek() -> None:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + budget
         while time.monotonic() < deadline:
             text = log.read_text(encoding="utf-8") if log.exists() else ""
-            if text:
+            if text.endswith("\n"):  # a whole line; a write may have landed only partly yet
                 seen.append(text)
                 break
             time.sleep(0.01)
@@ -86,7 +91,8 @@ def test_output_is_streamed_to_the_log_while_the_agent_runs(tmp_path: Path) -> N
 
     watcher = threading.Thread(target=peek)
     watcher.start()
-    result = run_invocation(Invocation(argv=[PY, "-c", code], cwd=tmp_path), timeout=20, log=log)
+    invocation = Invocation(argv=[PY, "-c", code], cwd=tmp_path)
+    result = run_invocation(invocation, timeout=budget, log=log)
     watcher.join()
     assert seen == ["first\n"]  # readable while the run is still going
     assert result.stdout == "first\nsecond\n"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import socket
 import threading
@@ -28,6 +29,13 @@ SCREENSHOTS = (
 """File, page, and whether the whole page is captured rather than one screen."""
 
 
+def _serve(server: uvicorn.Server) -> None:
+    # uvicorn ends a failed bind with sys.exit(); here that only ends this attempt's thread, which
+    # UiServer reads as a lost race. uvicorn has logged the reason already.
+    with contextlib.suppress(SystemExit):
+        server.run()
+
+
 class UiServer:
     """uvicorn in a background thread, so the manager's loop keeps the main thread."""
 
@@ -36,7 +44,7 @@ class UiServer:
             create_app(backend), host=host, port=port, log_level="warning"
         )
         self._server = uvicorn.Server(self._config)
-        self._thread = threading.Thread(target=self._server.run, daemon=True)
+        self._thread = threading.Thread(target=_serve, args=(self._server,), daemon=True)
         self.url = f"http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{port}"
 
     def start(self, timeout: float = 10, wait_for_port: float = 0, retry: float = 1.0) -> bool:
@@ -46,7 +54,7 @@ class UiServer:
         while True:
             if self._thread.ident is not None:  # a thread runs once; every attempt needs its own
                 self._server = uvicorn.Server(self._config)
-                self._thread = threading.Thread(target=self._server.run, daemon=True)
+                self._thread = threading.Thread(target=_serve, args=(self._server,), daemon=True)
             if self._attempt(timeout):
                 return True
             if time.monotonic() + retry > give_up:
