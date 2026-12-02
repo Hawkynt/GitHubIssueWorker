@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from github_issue_worker.application.coordinator import ClaimHandle
 from github_issue_worker.domain.claim import ConsumedThrough
 from github_issue_worker.domain.issue import Issue
@@ -93,7 +95,7 @@ def test_given_review_threads_when_worked_then_each_is_in_the_brief(tmp_path: Pa
     )
     thread = ReviewThread("T1", "src/upload.py", 42, "reviewer", "Retry only on 5xx.")
     h.host.reviews[42] = ReviewState("CHANGES_REQUESTED", (thread,))
-    assert h.run(RunKind.PULL_REQUEST).kind == "merged"
+    assert h.run(RunKind.PULL_REQUEST).kind == "awaiting-review"  # until the reviewer approves
     prompt = h.agent.runs[0].prompt
     assert "src/upload.py:42 by reviewer: Retry only on 5xx." in prompt
     assert "A review requested changes" in prompt
@@ -280,7 +282,7 @@ def test_given_review_threads_when_pushed_then_each_is_answered_and_settled_ones
             {"id": "T2", "reply": "The spec says 3.", "resolved": False},
         ],
     )
-    assert h.run(RunKind.PULL_REQUEST).kind == "merged"
+    assert h.run(RunKind.PULL_REQUEST).kind == "awaiting-review"  # ann has to look again
     assert h.host.thread_replies == [("T1", "Done: only 5xx retries."), ("T2", "The spec says 3.")]
     assert h.host.resolved_threads == ["T1"]
     assert h.host.review_requests == [(42, ("ann",))]
@@ -319,7 +321,7 @@ def test_given_a_thread_left_unanswered_when_done_then_the_agent_is_asked_to_ans
         step(h.workspace, RunReport("s1", partial)),
         step(h.workspace, RunReport("s1", full), commit=None),
     ]
-    assert h.run(RunKind.PULL_REQUEST).kind == "merged"
+    assert h.run(RunKind.PULL_REQUEST).kind == "awaiting-review"
     assert "T2" in h.agent.runs[1].prompt
     assert [thread for thread, _ in h.host.thread_replies] == ["T1", "T2"]
 
@@ -335,7 +337,7 @@ def test_given_no_review_requested_changes_when_pushed_then_nobody_is_asked_agai
         ],
     )
     h.host.reviews[42] = replace(
-        h.host.reviews[42], activity=(ReviewActivity(2, "bob", state="APPROVED"),)
+        h.host.reviews[42], decision="", activity=(ReviewActivity(2, "bob", state="APPROVED"),)
     )
     assert h.run(RunKind.PULL_REQUEST).kind == "merged"
     assert h.host.review_requests == []
@@ -359,3 +361,41 @@ def test_given_a_pull_requests_checks_stay_red_when_repaired_then_the_worker_ask
     assert h.host.worker_label[42] == "worker:needs-input"
     assert any("after 2 repair rounds" in body for _, body in h.host.posted)
     assert h.host.merged == [] and h.workspace.pushes == []  # only fast-forward pushes
+
+
+# --- F16.9: when a pull request somebody else opened is merged -----------------------------------
+
+
+def test_given_green_checks_but_a_review_requesting_changes_then_it_awaits_that_review(
+    tmp_path: Path,
+) -> None:
+    h = pull_harness(
+        tmp_path, lambda h: [step(h.workspace, RunReport("s1", done()))], checks=[GREEN]
+    )
+    h.host.reviews[42] = ReviewState("CHANGES_REQUESTED")
+    verdict = h.run(RunKind.PULL_REQUEST)
+    assert verdict.kind == "awaiting-review"
+    assert h.host.merged == []
+    assert h.host.worker_label[42] == "worker:awaiting-review"
+    assert any("still requests changes" in body for _, body in h.host.posted)
+
+
+def test_given_a_pull_request_turned_draft_when_it_could_merge_then_it_is_never_merged(
+    tmp_path: Path,
+) -> None:
+    h = pull_harness(tmp_path, [], checks=[GREEN])
+    h.host.pulls[42] = replace(h.host.pulls[42], draft=True)
+    assert h.run(RunKind.PULL_REQUEST).kind == "awaiting-review"
+    assert h.host.merged == []
+    assert any("a draft is never merged" in body for _, body in h.host.posted)
+
+
+@pytest.mark.parametrize("decision", ["APPROVED", "", "REVIEW_REQUIRED"])
+def test_given_green_checks_and_no_review_against_it_then_it_merges_with_the_expected_head(
+    tmp_path: Path, decision: str
+) -> None:
+    # REVIEW_REQUIRED with a clean merge state: the branch rules do not require that review.
+    h = pull_harness(tmp_path, [], checks=[GREEN])
+    h.host.reviews[42] = ReviewState(decision)
+    assert h.run(RunKind.PULL_REQUEST, merge_method="rebase").kind == "merged"
+    assert h.host.merged == [(42, "rebase", "author-2")]

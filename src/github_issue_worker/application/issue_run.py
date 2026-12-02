@@ -683,6 +683,10 @@ class IssueRun:
         """Merge a pull request somebody else opened; its own closing keywords close its issues,
         and its branch is its author's to delete (F16.9)."""
         current = self.host.pull_request(pull.number)
+        if not current.merged:
+            held = self._merge_held(current)
+            if held:
+                return self._awaiting(issue, pull, note=held)
         self._check_cancelled()
         self._handle = self.coordinator.fence(self._handle)
         if not current.merged:
@@ -691,6 +695,21 @@ class IssueRun:
         self.coordinator.complete(self._handle, consumed=self._consumed, **self._seen)
         self.workspace.remove(self.host.repository, issue.number, branch)
         return Verdict("merged", detail=current.url)
+
+    def _merge_held(self, current: PullRequest) -> str | None:
+        """Why a pull request somebody else opened must not merge yet, though its checks are green
+        and the branch rules allow it (F16.9): a draft, or a review that requests changes."""
+        if current.draft:
+            return (
+                f"{current.url} is ready, but it is a draft, and a draft is never merged. Mark it "
+                "ready for review and comment here, and it merges."
+            )
+        if self.host.review_state(current.number).decision == "CHANGES_REQUESTED":
+            return (
+                f"{current.url} is ready, but a review still requests changes. It merges once the "
+                "reviewers who asked for them approve it, or their review is dismissed."
+            )
+        return None
 
     def _push(self, tree: Path, branch: str, expected: str | None, force: bool = False) -> str:
         self._checkpoint()
@@ -905,8 +924,12 @@ class IssueRun:
         self.host.set_worker_label(issue.number, "worker:paused")
         return Verdict("paused", until=until, detail=reason)
 
-    def _awaiting(self, issue: Issue, pull: PullRequest, reason: str | None = None) -> Verdict:
-        if reason:
+    def _awaiting(
+        self, issue: Issue, pull: PullRequest, reason: str | None = None, note: str | None = None
+    ) -> Verdict:
+        if note:
+            text = note
+        elif reason:
             text = (
                 f"{pull.url} is ready, but CI could not run, so nothing in the code can fix it: "
                 f"{reason}\n\nOnce CI runs again, comment here and the work continues."
