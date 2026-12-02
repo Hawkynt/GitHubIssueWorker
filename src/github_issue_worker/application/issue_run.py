@@ -18,7 +18,7 @@ from github_issue_worker.application.prompt import build_prompt
 from github_issue_worker.domain.commit_message import CommitGate, change_lines
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.model_name import display_model
-from github_issue_worker.domain.outcome import Outcome
+from github_issue_worker.domain.outcome import Outcome, Question
 from github_issue_worker.domain.pull_request import (
     FAILED_CONCLUSIONS,
     changes_requested_by,
@@ -164,6 +164,25 @@ class RunSettings:
 class _Stop(Exception):
     def __init__(self, verdict: Verdict) -> None:
         self.verdict = verdict
+
+
+def _repairs_exhausted(rounds: int, detail: str) -> Outcome:
+    """The question red checks end with once ``ciRepairAttempts`` rounds did not make them pass
+    (F7.4, F16.7): a person knows what the worker could not find out."""
+    return Outcome(
+        "needs-input",
+        f"The checks still fail after {rounds} repair rounds.\n\n{detail}",
+        questions=(
+            Question(
+                "How should the work go on?",
+                (
+                    "Repair once more, looking where the comment points",
+                    "Leave the branch to a person",
+                ),
+                "Repair once more, looking where the comment points",
+            ),
+        ),
+    )
 
 
 def _merge_message(base: str) -> str:
@@ -377,9 +396,7 @@ class IssueRun:
                 return self._awaiting(issue, pull, reason=detail)
             repairs += 1
             if repairs > self.settings.ci_repair_attempts:
-                return self._fail(
-                    issue, f"still failing after {repairs - 1} repair attempts: {detail}"
-                )
+                return self._ask(issue, _repairs_exhausted(repairs - 1, detail))
             feedback = detail
 
     # --- steps -----------------------------------------------------------------------------------
@@ -737,7 +754,8 @@ class IssueRun:
                 return "blocked", failing[0].annotations[0]
             if failing:
                 lines = [
-                    f"- {check.name}: {check.conclusion}\n{check.summary}" for check in failing
+                    f"- {check.name}: {check.conclusion}\n{check.summary}" + self._log_tail(check)
+                    for check in failing
                 ]
                 return "ci", "The pull request's checks fail:\n\n" + "\n".join(lines)
             if self.clock.now() >= deadline:

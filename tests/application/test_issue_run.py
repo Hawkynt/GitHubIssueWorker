@@ -836,3 +836,42 @@ def test_given_a_blocked_outcome_when_the_run_ends_then_nothing_is_posted_and_it
     current = h.store.current(42)
     assert current is not None and current.state is ClaimState.PAUSED
     assert "python on PATH" in current.wait_reason
+
+
+# --- F7.4: red checks hand the job's log back, then a person is asked ---------------------------
+
+
+def test_given_red_ci_when_repaired_then_the_failing_jobs_log_tail_is_handed_back(
+    tmp_path: Path,
+) -> None:
+    def setup(h: Harness) -> list:  # type: ignore[type-arg]
+        h.host.states = ["blocked", "clean"]
+        h.host.check_results = [[Check("CI", "completed", "failure", "1 failed", id=77)], []]
+        h.host.job_logs[77] = "collected 9 items\nE   AssertionError: retries 2 != 3"
+        return [step(h.workspace, ok()), step(h.workspace, ok(), commit="# retry\n\n# body")]
+
+    h = Harness(tmp_path, setup)
+    assert h.run().kind == "merged"
+    assert "E   AssertionError: retries 2 != 3" in h.agent.runs[1].prompt
+
+
+@pytest.mark.parametrize("attempts", [0, 1, 2])
+def test_given_checks_still_red_after_every_repair_round_then_a_person_is_asked(
+    tmp_path: Path, attempts: int
+) -> None:
+    def setup(h: Harness) -> list:  # type: ignore[type-arg]
+        h.host.states = ["blocked"]
+        h.host.check_results = [[Check("CI", "completed", "failure", "test_retry failed")]]
+        return [step(h.workspace, ok(), commit="# retry\n\n# body")] * (attempts + 1)
+
+    h = Harness(tmp_path, setup)
+    verdict = h.run(ci_repair_attempts=attempts)
+    assert verdict.kind == "needs-input"
+    assert len(h.agent.runs) == attempts + 1  # the first run, then one per repair round
+    assert h.host.worker_label[42] == "worker:needs-input"
+    current = h.store.current(42)
+    assert current is not None and current.step == "needs-input"
+    (asked,) = [body for number, body in h.host.posted if number == 42 and "repair rounds" in body]
+    assert f"after {attempts} repair rounds" in asked and "test_retry failed" in asked
+    assert "How should the work go on?" in asked
+    assert h.host.merged == []

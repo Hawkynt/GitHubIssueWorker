@@ -1248,7 +1248,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
   change lines (no prose summary), the BDD scenarios and `Closes #<n>`. The squash merge gets the
   title plus the PR number as its subject and the same change lines as its body, instead of
   GitHub's pasted commit bodies, and the closing comment on the issue lists them too.
-- [ ] 🟥 **F7.4** Waits for the required checks. Red checks hand the failing job's log back to the
+- [x] 🟥 **F7.4** Waits for the required checks. Red checks hand the failing job's log back to the
   agent, up to `ciRepairAttempts` times, then ask.
 - [ ] 🟥 **F7.5** When the base moved or conflicts: rebase, re-verify (F6.6), push. Unresolvable
   conflicts go back to the agent.
@@ -1592,7 +1592,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
   comments.
 - [x] 🟥 **F16.6** Commits pass the commit gate (F7.1) and are pushed fast-forward on top of the
   author's commits, never with force; a moved base is merged in, not rebased onto.
-- [ ] 🟥 **F16.7** Red checks are repaired up to `ciRepairAttempts` rounds, then the worker asks.
+- [x] 🟥 **F16.7** Red checks are repaired up to `ciRepairAttempts` rounds, then the worker asks.
 - [x] 🟥 **F16.8** Every unresolved review thread is answered; one the change addresses is resolved;
   a review that requested changes is re-requested once they are made.
 - [ ] 🟥 **F16.9** Merged with `mergeMethod` and the expected head `sha` when the checks are green,

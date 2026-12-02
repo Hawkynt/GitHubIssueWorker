@@ -339,3 +339,23 @@ def test_given_no_review_requested_changes_when_pushed_then_nobody_is_asked_agai
     )
     assert h.run(RunKind.PULL_REQUEST).kind == "merged"
     assert h.host.review_requests == []
+
+
+# --- F16.7: a pull request's red checks are repaired, then the worker asks -----------------------
+
+
+def test_given_a_pull_requests_checks_stay_red_when_repaired_then_the_worker_asks(
+    tmp_path: Path,
+) -> None:
+    h = pull_harness(
+        tmp_path,
+        lambda h: [step(h.workspace, RunReport("s1", done()))] * 3,
+        checks=[RED],
+    )
+    h.host.states = ["blocked"]
+    verdict = h.run(RunKind.PULL_REQUEST, ci_repair_attempts=2)
+    assert verdict.kind == "needs-input"
+    assert len(h.agent.runs) == 3
+    assert h.host.worker_label[42] == "worker:needs-input"
+    assert any("after 2 repair rounds" in body for _, body in h.host.posted)
+    assert h.host.merged == [] and h.workspace.pushes == []  # only fast-forward pushes
