@@ -483,8 +483,14 @@ A pull request from a fork is checked out from `refs/pull/<n>/head` and pushed b
 own branch, which its author allowed by ticking *Allow edits by maintainers*; one whose fork was
 deleted is labelled `worker:unserved`. The brief carries the change against the base (the files,
 then the diff, cut at 20 000 characters) and, for each failing GitHub Actions job, the last 120 lines
-of its log. Answering and resolving review threads (F16.8) is still to come, so the threads are
-given to the worker as work, but not replied to.
+of its log.
+
+Every unresolved review thread the run is given gets an answer: the worker writes one per thread,
+by its id, in `threads` of the outcome (the reply, and whether its change settles the thread), and a
+`done` that leaves one out is sent back. Once the change is pushed, the manager posts each reply in
+its thread, resolves the settled ones, and asks every reviewer whose latest verdict requested changes
+to review again. A thread whose latest comment is the manager's reply waits for its reviewer: it is
+neither given to a worker again nor counted as work until the reviewer answers.
 
 ## 🤹 Workers
 
@@ -505,7 +511,8 @@ Every agent is driven through the same contract, so agents are interchangeable m
 - **Input:** one prompt file with the issue, the trusted comments, the run kind, the working contract
   and, when continuing, the journal and the checkpoint it resumes from.
 - **Output:** `.ghiw/outcome.json` in the worktree (`outcome`: `done` / `needs-input` / `impossible`
-  / `blocked`, `summary`, `scenarios`, `questions[]` with options and a recommendation). Questions
+  / `blocked`, `summary`, `scenarios`, `questions[]` with options and a recommendation, and on a
+  pull request `threads[]`, the answer to each review thread). Questions
   go to the issue, so they are about the issue only. A problem of the machine (a missing tool, an
   interpreter on PATH) is `blocked`: it stays in the manager's log and UI, the issue is only
   labelled `worker:paused`, and the run tries again an hour later. Agents that can enforce a
@@ -1198,7 +1205,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [ ] 🟥 **F6.1** Runs the worker's agent headless in the worktree through its adapter, with the
   per-issue prompt file, and reads the outcome from `.ghiw/outcome.json` (`outcome` `done` /
   `needs-input` / `impossible` / `blocked`, `summary`, `scenarios`, `questions[]` with options and a
-  recommendation). Where the agent supports a native schema, it is passed as well.
+  recommendation, `threads[]` on a pull request). Where the agent supports a native schema, it is
+  passed as well.
 - [ ] 🟥 **F6.2** The prompt carries the issue title and body, every trusted comment in order, the
   labels, the run kind (first / rework / reopen / CI repair / continuation), the target repository's
   `AGENTS.md`, `CLAUDE.md` and `CONTRIBUTING.md`, and when continuing the journal and the checkpoint
@@ -1585,7 +1593,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟥 **F16.6** Commits pass the commit gate (F7.1) and are pushed fast-forward on top of the
   author's commits, never with force; a moved base is merged in, not rebased onto.
 - [ ] 🟥 **F16.7** Red checks are repaired up to `ciRepairAttempts` rounds, then the worker asks.
-- [ ] 🟥 **F16.8** Every unresolved review thread is answered; one the change addresses is resolved;
+- [x] 🟥 **F16.8** Every unresolved review thread is answered; one the change addresses is resolved;
   a review that requested changes is re-requested once they are made.
 - [ ] 🟥 **F16.9** Merged with `mergeMethod` and the expected head `sha` when the checks are green,
   no review requests changes and the branch rules allow it; `worker:awaiting-review` when only a
