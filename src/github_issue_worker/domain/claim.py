@@ -45,6 +45,9 @@ class ConsumedThrough:
 
     comment: int | None = None
     review: int | None = None
+    """A pull request's newest review or review comment the run saw (F16.2)."""
+    head: str | None = None
+    """The pull request's head commit the run left; a later head whose checks fail wakes it."""
 
 
 def _timestamp(value: datetime) -> str:
@@ -149,6 +152,7 @@ class Claim:
             "consumedThrough": {
                 "comment": self.consumed_through.comment,
                 "review": self.consumed_through.review,
+                "head": self.consumed_through.head,
             },
             "takeovers": self.takeovers,
             "branch": self.branch,
@@ -173,7 +177,9 @@ class Claim:
             expires_at=_parse_timestamp(data["expiresAt"]),
             paused_until=_parse_timestamp(paused_until) if paused_until else None,
             consumed_through=ConsumedThrough(
-                comment=consumed.get("comment"), review=consumed.get("review")
+                comment=consumed.get("comment"),
+                review=consumed.get("review"),
+                head=consumed.get("head"),
             ),
             takeovers=int(data.get("takeovers", 0)),
             branch=data["branch"],

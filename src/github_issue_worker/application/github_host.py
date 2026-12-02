@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from github_issue_worker.application.poller import parse_comment, parse_issue
 from github_issue_worker.domain.issue import Comment, Issue
+from github_issue_worker.domain.pull_request import ReviewActivity
 from github_issue_worker.ports.github import GitHubApi, GitHubError, Response, next_link
 from github_issue_worker.ports.repository import (
     CREATED_LABEL_COLOR,
@@ -62,13 +63,28 @@ def _pull(data: dict[str, Any]) -> PullRequest:
     )
 
 
+def _activity(node: dict[str, Any]) -> ReviewActivity:
+    return ReviewActivity(
+        id=int(node.get("databaseId") or 0),
+        author=str((node.get("author") or {}).get("login") or "ghost"),
+        own=MARKER_PREFIX in str(node.get("body") or ""),
+        state=str(node.get("state") or ""),
+        body=str(node.get("body") or ""),
+    )
+
+
 REVIEW_STATE = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       reviewDecision
+      reviews(last: 100) { nodes { databaseId author { login } state body } }
       reviewThreads(first: 100) {
-        nodes { id isResolved path line comments(first: 1) { nodes { author { login } body } } }
+        nodes {
+          id isResolved path line
+          comments(first: 1) { nodes { author { login } body } }
+          latest: comments(last: 1) { nodes { databaseId author { login } body } }
+        }
       }
     }
   }
@@ -274,9 +290,11 @@ class GitHubHost:
         data = self._graphql(REVIEW_STATE, {"owner": owner, "name": name, "number": number})
         pull = ((data.get("repository") or {}).get("pullRequest")) or {}
         threads = []
+        activity = [_activity(node) for node in (pull.get("reviews") or {}).get("nodes") or []]
         for node in (pull.get("reviewThreads") or {}).get("nodes") or []:
             if node.get("isResolved"):
                 continue
+            activity += [_activity(c) for c in (node.get("latest") or {}).get("nodes") or []]
             first: dict[str, Any] = next(iter((node.get("comments") or {}).get("nodes") or []), {})
             threads.append(
                 ReviewThread(
@@ -287,7 +305,11 @@ class GitHubHost:
                     body=str(first.get("body") or ""),
                 )
             )
-        return ReviewState(str(pull.get("reviewDecision") or ""), tuple(threads))
+        return ReviewState(
+            str(pull.get("reviewDecision") or ""),
+            tuple(threads),
+            tuple(item for item in activity if item.id),
+        )
 
     def checks(self, sha: str) -> list[Check]:
         data = self.api.request(

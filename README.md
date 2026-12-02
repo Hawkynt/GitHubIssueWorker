@@ -457,9 +457,16 @@ maintainers. One whose branch cannot be pushed to is labelled `worker:unserved` 
 saying why.
 
 It is worked when something asks for work: it was opened or reopened, its checks turned red, a review
-requested changes or left an unresolved thread, or a trusted comment asks for more. The worker checks
+requested changes or left an unresolved thread, or a trusted comment asks for more. One that waits
+for a person (`worker:needs-input`, `worker:awaiting-review`, `worker:failed`) is worked again when a
+person acts: a trusted comment, a trusted review or review comment newer than the last run saw (an
+approval included, so an approved pull request merges), or a new head whose checks fail. A push whose
+checks pass asks for nothing by itself, and the head the last run left failing does not wake it
+again; the claim records the newest review and the head each run saw. The worker checks
 out the pull request's own branch, never a new one, and gets its title and description, the change
-against its base, the failing jobs' logs, every unresolved review thread and the trusted comments.
+against its base, the failing jobs' logs, every unresolved review thread, the trusted reviews and
+review comments it has not seen yet, and the trusted comments. A review's text is work even when the
+checks are green; an approval's is not.
 It works in the same order as an issue (spec, scenarios, domain, tests, code) towards three goals:
 the checks are green, every review thread is answered and, where the change addresses it, resolved,
 and the change does what its description says. Its commits pass the same commit gate and are pushed
@@ -632,7 +639,7 @@ The claim's `claim.json` records:
   "renewedAt": "2026-10-30T12:11:12Z",
   "expiresAt": "2026-11-06T12:11:12Z",
   "pausedUntil": null,
-  "consumedThrough": { "comment": 2398177412, "review": null },
+  "consumedThrough": { "comment": 2398177412, "review": null, "head": null },
   "takeovers": 0,
   "branch": "issue/42-retry-on-timeout",
   "model": "GPT 6.1 Sol",
@@ -692,7 +699,8 @@ limited and is below its claim-stop threshold. It never queues claims ahead of t
 **No double work.** Pollers on every manager only find *candidates*. Whether an event still needs
 work is decided by the claim's `consumedThrough`: a comment counts as handled only once the holder has
 advanced `consumedThrough` past it in a successful compare-and-swap at the end of the run that used
-it. Comments posted by any manager carry the marker and are never candidates. Two workers that see the
+it. On a pull request the same write records the newest review or review comment the run saw
+(`review`) and the head it left (`head`). Comments posted by any manager carry the marker and are never candidates. Two workers that see the
 same new comment race for the claim, and the loser drops it.
 
 **Checkpoints.** The manager pushes a checkpoint to `refs/ghiw/wip/<issue>` after each step, every
@@ -1556,10 +1564,13 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟥 **F16.1** `issues` (default `true`) and `pullRequests` (default `false`), under `defaults`
   and per repository, editable in the file, the CLI and the UI. `issues: false` ignores issues
   entirely; `pullRequests: false` ignores every pull request the manager did not open.
-- [ ] 🟥 **F16.2** Polls open pull requests (`state=open`, `sort=updated`) with `If-None-Match`,
-  plus the check runs of each candidate's head, its reviews and review threads, and classifies
-  *opened*, *reopened*, *synchronized*, *checks-failed*, *changes-requested*, *review-commented* and
-  *commented*.
+- [x] 🟥 **F16.2** Open pull requests come with the issues stream (F2.1), which lists them and
+  moves on a push, a review and a comment, so they cost no extra poll; for each candidate the check
+  runs of its head, its reviews and its review threads are read, and it is worked when *opened*,
+  *reopened*, *synchronized* with failing checks, *checks-failed*, *changes-requested*,
+  *review-commented* or *commented*. One waiting for a person wakes only on a trusted review newer
+  than its last run saw, or a new head whose checks fail; a new head whose checks still run is looked
+  at again each poll until they finish.
 - [ ] 🟥 **F16.3** Eligibility: open, not a draft, trusted author, not opened by the manager, no
   `worker:skip`, `worker` when `mode: labeled`, and pushable (same repository, or
   `maintainer_can_modify`). Anything else that would be worked is labelled `worker:unserved` with

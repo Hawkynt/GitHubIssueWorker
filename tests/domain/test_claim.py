@@ -305,3 +305,23 @@ def test_a_partial_claim_history_gives_its_oldest_version_no_row() -> None:
     stepped = POLICY.renewed(first, T0 + timedelta(hours=1), step="implement")
     rows = claim_history([first, stepped], complete=False)
     assert [row.what for row in rows] == ["step"]
+
+
+def test_given_a_consumed_review_and_head_when_round_tripped_then_both_survive() -> None:
+    from github_issue_worker.domain.claim import Claim, ClaimPolicy, ConsumedThrough, Holder
+
+    policy = ClaimPolicy(timedelta(days=7), timedelta(days=1))
+    claim = policy.new_claim(7, Holder("m", "w"), T0, "b").replace(
+        consumed_through=ConsumedThrough(comment=1, review=2, head="abc")
+    )
+    again = Claim.from_json(claim.to_json())
+    assert again.consumed_through == ConsumedThrough(comment=1, review=2, head="abc")
+
+
+def test_given_a_claim_written_before_heads_were_recorded_when_read_then_the_head_is_none() -> None:
+    from github_issue_worker.domain.claim import Claim, ClaimPolicy, Holder
+
+    policy = ClaimPolicy(timedelta(days=7), timedelta(days=1))
+    data = policy.new_claim(7, Holder("m", "w"), T0, "b").to_json()
+    data["consumedThrough"] = {"comment": 5, "review": None}
+    assert Claim.from_json(data).consumed_through.head is None

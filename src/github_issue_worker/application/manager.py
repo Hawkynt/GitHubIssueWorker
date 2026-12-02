@@ -29,6 +29,8 @@ from github_issue_worker.domain.pull_request import (
     PullRequestFacts,
     ReviewFacts,
     eligibility,
+    fresh_reviews,
+    wake,
     wanted_work,
 )
 from github_issue_worker.domain.queue import queue_key, queue_rank
@@ -42,6 +44,7 @@ from github_issue_worker.domain.split import (
 from github_issue_worker.domain.trust import is_trusted
 from github_issue_worker.domain.work import (
     SKIP_LABEL,
+    WAITING_STEPS,
     RunKind,
     WorkContext,
     new_input,
@@ -596,15 +599,37 @@ class Manager:
                 self._label(watch, number, UNSERVED_LABEL)
             return None
         # Claims, takeovers, waiting and new input work as for an issue (F16.4).
-        if pending_run(replace(context, issue=replace(issue, is_pull_request=False))) is None:
+        kind = pending_run(replace(context, issue=replace(issue, is_pull_request=False)))
+        claim = context.claim
+        waits = (
+            claim is not None and claim.state is ClaimState.RELEASED and claim.step in WAITING_STEPS
+        )
+        if kind is None and not waits:
             pending.discard(number)
             return None
         checks = watch.host.checks(pull.head_sha)
+        conclusions = tuple(c.conclusion if c.status == "completed" else None for c in checks)
         review = watch.host.review_state(number)
+        fresh = fresh_reviews(
+            review.activity,
+            claim.consumed_through.review if claim else None,
+            lambda login: trusted(Actor(login)),
+        )
+        if kind is None and claim is not None:
+            # A pull request waiting for a person wakes on what a person does there (F16.2).
+            seen = claim.consumed_through
+            ids = tuple(item.id for item in fresh)
+            why = wake(seen.head, seen.review, pull.head_sha, ids, conclusions)
+            if why is None:
+                pending.discard(number)
+                return None
+            if why == "checks-running":
+                pending.add(number)  # look again once the new head's checks finish
+                return None
         wanted = wanted_work(
-            tuple(c.conclusion if c.status == "completed" else None for c in checks),
+            conclusions,
             ReviewFacts(review.decision, len(review.threads)),
-            new_input=bool(new_input(context)),
+            new_input=bool(new_input(context)) or any(item.asks for item in fresh),
         )
         if not wanted:
             pending.add(number)  # its checks still run: look again next poll
