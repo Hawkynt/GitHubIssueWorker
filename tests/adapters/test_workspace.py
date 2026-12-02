@@ -373,3 +373,68 @@ def test_a_fast_forward_push_never_overwrites_commits_it_does_not_have(
     with pytest.raises(PushRejected):
         workspace.push_fast_forward(REPO, tree, "theirs")
     assert git("rev-parse", "refs/heads/theirs", cwd=remote) == author
+
+
+# --- F16.5: a pull request from a fork is worked on its own branch, pushed back to the fork -----
+
+FORK = "someone/ShiftDiff"
+
+
+@pytest.fixture
+def fork(tmp_path: Path, remote: Path) -> tuple[Path, str]:
+    """A fork whose ``main`` carries the author's commit, which the upstream sees only as
+    ``refs/pull/7/head``, as GitHub shows it."""
+    bare = tmp_path / "fork.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(remote), str(bare)], check=True)
+    author = tmp_path / "author"
+    subprocess.run(["git", "clone", "-q", str(bare), str(author)], check=True, capture_output=True)
+    head = commit(author, "wip", name="feature.txt")
+    git("push", "-q", "origin", "HEAD:main", cwd=author)
+    git("push", "-q", str(remote), "HEAD:refs/pull/7/head", cwd=author)
+    return bare, head
+
+
+@pytest.fixture
+def forked(tmp_path: Path, remote: Path, fork: tuple[Path, str]) -> Workspace:
+    def url(repository: str) -> str:
+        return str(fork[0] if repository == FORK else remote)
+
+    return Workspace(cache=tmp_path / "cache", remote_url=url, home=Path.home())
+
+
+def test_a_fork_pull_request_is_checked_out_from_its_pull_head(
+    forked: Workspace, fork: tuple[Path, str]
+) -> None:
+    tree = forked.fork_worktree(REPO, 7, "main")
+    assert git("rev-parse", "HEAD", cwd=tree) == fork[1]
+    assert git("branch", "--show-current", cwd=tree) == "pull/7"
+    assert forked.fork_worktree(REPO, 7, "main") == tree
+
+
+def test_a_fork_pull_request_is_pushed_back_to_the_forks_branch_only(
+    forked: Workspace, fork: tuple[Path, str], remote: Path
+) -> None:
+    upstream = git("rev-parse", "refs/heads/main", cwd=remote)
+    tree = forked.fork_worktree(REPO, 7, "main")
+    commit(tree, "+ the worker's fix", name="fix.txt")
+    head = forked.push_fast_forward(FORK, tree, "main")
+    assert git("rev-parse", "refs/heads/main", cwd=fork[0]) == head
+    assert git("rev-parse", "HEAD^", cwd=tree) == fork[1]  # on top of the author's commit
+    assert git("rev-parse", "refs/heads/main", cwd=remote) == upstream
+    assert forked.remote_head(FORK, "main") == head
+
+
+def test_the_change_against_the_base_names_each_file_and_shows_the_diff(
+    forked: Workspace,
+) -> None:
+    tree = forked.fork_worktree(REPO, 7, "main")
+    change = forked.change(tree, "main")
+    assert "feature.txt" in change.splitlines()[0]
+    assert "+wip" in change
+
+
+def test_a_long_change_is_cut_to_the_limit_and_says_so(forked: Workspace) -> None:
+    tree = forked.fork_worktree(REPO, 7, "main")
+    commit(tree, "x" * 5000, name="big.txt")
+    change = forked.change(tree, "main", limit=1000)
+    assert len(change) < 1200 and change.endswith("(the diff is cut here; run git diff for all)")

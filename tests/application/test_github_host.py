@@ -155,6 +155,7 @@ def test_checks_are_read_from_check_runs_with_failure_annotations() -> None:
     ci, lint = gh.checks("abc")
     assert (ci.name, ci.conclusion, ci.summary) == ("CI", "failure", "2 tests failed")
     assert ci.annotations == ("The job was not started because ...",)
+    assert (ci.id, lint.id) == (9, 8)
     assert lint.annotations == ()  # annotations are only read for failed runs
     assert not any("check-runs/8" in path for _, path, _ in api.calls)
 
@@ -600,3 +601,14 @@ def test_no_review_decision_reads_as_empty() -> None:
     )
     review = gh.review_state(7)
     assert review.decision == "" and review.threads == ()
+
+
+def test_a_jobs_log_is_read_as_text() -> None:
+    log = "Run pytest\n\x1b[31mE   assert 2 == 3\x1b[0m"
+    gh, _ = host({("GET", f"repos/{REPO}/actions/jobs/901/logs"): log})
+    assert gh.job_log(901) == "Run pytest\nE   assert 2 == 3"  # without its colours
+
+
+def test_a_check_run_that_is_no_actions_job_has_no_log() -> None:
+    gh, _ = host({("GET", f"repos/{REPO}/actions/jobs/901/logs"): GitHubError(404, "Not Found")})
+    assert gh.job_log(901) == ""

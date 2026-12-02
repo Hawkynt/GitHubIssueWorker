@@ -320,3 +320,20 @@ def test_given_a_dropped_connection_when_reading_then_it_is_retried() -> None:
     refused = (1, "", "error connecting to api.github.com\ncheck your internet connection\n")
     gh = FakeGh(refused, (0, http("200 OK", {}, "{}"), ""))
     assert api(gh)[0].request("GET", "repos/o/r").status == 200
+
+
+def test_given_a_body_with_escape_sequences_when_read_then_gh_is_asked_once_more_to_print_it() -> (
+    None
+):
+    held = (
+        "the response contains terminal escape sequences; "
+        "pass --allow-escape-sequences to output it anyway\n"
+    )
+    gh = FakeGh(
+        (0, http("200 OK", {"Content-Type": "text/plain"}), held),
+        (0, http("200 OK", {"Content-Type": "text/plain"}, "\x1b[31mE   assert 2 == 3\x1b[0m"), ""),
+    )
+    response = api(gh)[0].request("GET", "repos/o/r/actions/jobs/9/logs")
+    assert response.body == "\x1b[31mE   assert 2 == 3\x1b[0m"
+    assert "--allow-escape-sequences" not in gh.calls[0][0]
+    assert gh.calls[1][0][-1] == "--allow-escape-sequences"

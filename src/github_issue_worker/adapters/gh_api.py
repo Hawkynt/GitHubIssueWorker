@@ -71,6 +71,10 @@ def run_gh(argv: list[str], stdin: str | None, env: dict[str, str]) -> tuple[int
     return result.returncode, result.stdout or "", result.stderr or ""
 
 
+ESCAPES_FLAG = "--allow-escape-sequences"
+"""What gh asks for before it prints a body with terminal escape sequences, such as a job log."""
+
+
 class GhApi:
     """A `GitHubApi` over the ``gh`` command line."""
 
@@ -122,6 +126,10 @@ class GhApi:
                 self._reset_at = None
 
             _, stdout, stderr = self._run(argv, stdin, env)
+            if ESCAPES_FLAG in f"{stdout}{stderr}" and ESCAPES_FLAG not in argv:
+                # A job's log is coloured; gh holds such a body back unless asked (F16.5).
+                argv = [*argv, ESCAPES_FLAG]
+                continue
             response = self._parse(stdout)
             if response is None:
                 network = bool(_NETWORK.search(stderr or ""))

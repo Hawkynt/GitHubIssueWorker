@@ -34,6 +34,7 @@ class FakeHost:
     posted: list[tuple[int, str]] = field(default_factory=list)
     pulls: dict[int, PullRequest] = field(default_factory=dict)
     reviews: dict[int, ReviewState] = field(default_factory=dict)
+    job_logs: dict[int, str] = field(default_factory=dict)
     pull_bodies: dict[int, tuple[str, str]] = field(default_factory=dict)
     states: list[str] = field(default_factory=lambda: ["clean"])
     """mergeable_state returned by successive pull_request() calls; the last one repeats."""
@@ -117,6 +118,9 @@ class FakeHost:
     def review_state(self, number: int) -> ReviewState:
         return self.reviews.get(number, ReviewState(""))
 
+    def job_log(self, job: int) -> str:
+        return self.job_logs.get(job, "")
+
     def checks(self, sha: str) -> list[Check]:
         return self.check_results.pop(0) if len(self.check_results) > 1 else self.check_results[0]
 
@@ -183,6 +187,10 @@ class FakeWorkspace:
     rebase_ok: bool = True
     merged_in: list[str] = field(default_factory=list)
     ff_pushes: list[str] = field(default_factory=list)
+    ff_targets: list[str] = field(default_factory=list)
+    """``owner/name:branch`` of every fast-forward push."""
+    forks: list[int] = field(default_factory=list)
+    """Pull requests checked out from a fork's pull head."""
     shas: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
     head_listener: Callable[[str, str], None] | None = None
     cloned: set[str] | None = None
@@ -198,6 +206,13 @@ class FakeWorkspace:
         path.mkdir(parents=True, exist_ok=True)
         self.trees.setdefault(issue, [])
         return path
+
+    def fork_worktree(self, repository: str, issue: int, base: str) -> Path:
+        self.forks.append(issue)
+        return self.worktree(repository, issue, f"pull/{issue}", base)
+
+    def change(self, worktree: Path, base: str, limit: int = 20_000) -> str:
+        return f" upload.py | 3 ++-\n\n+retry = 3 (against {base})"
 
     def checkpoint(self, repository: str, issue: int, branch: str, base: str) -> str:
         return f"checkpoint-{issue}"
@@ -232,6 +247,7 @@ class FakeWorkspace:
     def push_fast_forward(self, repository: str, worktree: Path, branch: str) -> str:
         head = self.head(worktree)
         self.ff_pushes.append(branch)
+        self.ff_targets.append(f"{repository}:{branch}")
         self.remote[branch] = head
         if self.head_listener:
             self.head_listener(branch, head)

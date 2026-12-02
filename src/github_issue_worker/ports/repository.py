@@ -116,6 +116,8 @@ class Check:
     summary: str = ""
     annotations: tuple[str, ...] = ()
     """Failure annotations of a failed run, e.g. why GitHub never started the job."""
+    id: int = 0
+    """The check run's id; for GitHub Actions also the job's, whose log it names (F16.5)."""
 
 
 class RepositoryHost(Protocol):
@@ -137,6 +139,10 @@ class RepositoryHost(Protocol):
     def pull_request(self, number: int) -> PullRequest: ...
     def review_state(self, number: int) -> ReviewState: ...
     def checks(self, sha: str) -> list[Check]: ...
+    def job_log(self, job: int) -> str:
+        """A GitHub Actions job's log; empty when the check is no Actions job (F16.5)."""
+        ...
+
     def merge(self, number: int, method: str, sha: str, title: str = "", message: str = "") -> str:
         """Merge at the expected head; ``title`` and ``message`` become the squash commit's."""
         ...

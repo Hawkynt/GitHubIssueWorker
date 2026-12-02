@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
@@ -71,6 +72,10 @@ def _activity(node: dict[str, Any]) -> ReviewActivity:
         state=str(node.get("state") or ""),
         body=str(node.get("body") or ""),
     )
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+"""Terminal colour and cursor sequences, as a job's log carries them."""
 
 
 REVIEW_STATE = """
@@ -334,9 +339,19 @@ class GitHubHost:
                     conclusion=run.get("conclusion"),
                     summary=(output.get("summary") or "")[:2000],
                     annotations=annotations,
+                    id=int(run.get("id") or 0),
                 )
             )
         return checks
+
+    def job_log(self, job: int) -> str:
+        try:
+            body = self.api.request("GET", self._path(f"actions/jobs/{job}/logs")).body
+        except GitHubError as error:
+            if error.status in (404, 410):
+                return ""
+            raise
+        return _ANSI.sub("", body) if isinstance(body, str) else ""
 
     def merge(self, number: int, method: str, sha: str, title: str = "", message: str = "") -> str:
         body = {"merge_method": method, "sha": sha}

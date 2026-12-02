@@ -130,6 +130,23 @@ def test_given_a_fork_without_maintainer_edits_when_on_then_it_is_unserved_and_t
     assert len([1 for number, _ in f.host.posted if number == 7]) == 1
 
 
+def test_given_a_fork_that_allows_maintainer_edits_when_on_then_it_is_claimed() -> None:
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    opened(f, branch="main", repository="someone/ShiftDiff", can_modify=True, checks=red())
+    f.manager.tick()
+    assert f.runs == [Recorded("claude", 7, RunKind.PULL_REQUEST)]
+
+
+def test_given_a_pull_request_whose_fork_was_deleted_when_on_then_it_is_unserved() -> None:
+    f = Fixture([slot("claude")])
+    f.watch.pull_requests = True
+    opened(f, repository="", can_modify=True, checks=red())
+    f.manager.tick()
+    assert not f.runs and f.host.worker_label[7] == "worker:unserved"
+    assert any("fork was deleted" in body for number, body in f.host.posted if number == 7)
+
+
 def test_given_the_managers_own_pull_request_when_on_then_it_is_left_to_its_issue() -> None:
     f = Fixture([slot("claude")])
     f.watch.pull_requests = True

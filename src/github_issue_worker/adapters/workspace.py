@@ -142,6 +142,39 @@ class Workspace:
             self._git(path, "restore", f"--source={checkpoint}", "--worktree", "--", ".")
         return path
 
+    def fork_worktree(self, repository: str, issue: int, base: str) -> Path:
+        """A fork's pull request checked out from ``refs/pull/<n>/head`` on the local branch
+        ``pull/<n>`` (F16.5); its pushes go to the fork's branch, never to this repository."""
+        clone = self.clone(repository)
+        path = self.worktree_path(repository, issue)
+        if (path / ".git").exists():
+            return path
+        self._git(clone, "worktree", "prune")
+        seen = f"refs/ghiw-seen/pull/{issue}"
+        self._git(
+            clone,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            self._remote_url(repository),
+            f"+refs/pull/{issue}/head:{seen}",
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._git(clone, "worktree", "add", "--quiet", "-B", f"pull/{issue}", str(path), seen)
+        return path
+
+    def change(self, worktree: Path, base: str, limit: int = 20_000) -> str:
+        """What the branch changes against ``base``: the files, then the diff, cut at ``limit``."""
+        span = f"origin/{base}...HEAD"
+        text = (
+            self._git(worktree, "diff", "--stat", span).rstrip()
+            + "\n\n"
+            + self._git(worktree, "diff", span)
+        ).strip()
+        if len(text) > limit:
+            text = text[:limit].rstrip() + "\n(the diff is cut here; run git diff for all)"
+        return text
+
     def _fetch_checkpoint(self, repository: str, issue: int, clone: Path) -> str | None:
         ref = f"refs/ghiw/wip/{issue}"
         remote = self._git(clone, "ls-remote", self._remote_url(repository), ref).split()
