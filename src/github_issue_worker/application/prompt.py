@@ -104,7 +104,10 @@ Write `.ghiw/outcome.json`, following the JSON schema in `.ghiw/outcome.schema.j
 - `scenarios`: the acceptance scenarios, one string each;
 - `questions`: for `needs-input`, each question with its options and the option you recommend;
 - `labels`: see below, otherwise an empty list;
-- `subIssues`: an empty list.
+- `subIssues`: an empty list;
+- `threads`: on a pull request, one entry for every unresolved review thread listed below, by its
+  id: the `reply` posted to it (what you changed, or why you did not), and `resolved` true when your
+  change settles it; otherwise an empty list.
 """
 
 
@@ -128,7 +131,8 @@ Write `.ghiw/outcome.json` following `.ghiw/outcome.schema.json`:
 - `summary`: one sentence;
 - `labels`: see below, otherwise an empty list;
 - `questions`: for `needs-input`, otherwise an empty list;
-- `subIssues`: {sub_issues}.
+- `subIssues`: {sub_issues};
+- `threads`: an empty list.
 """
 
 SPLIT = """\

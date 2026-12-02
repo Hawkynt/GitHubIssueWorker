@@ -74,6 +74,20 @@ def _activity(node: dict[str, Any]) -> ReviewActivity:
     )
 
 
+REPLY_TO_THREAD = """
+mutation($thread: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) {
+    comment { id }
+  }
+}
+"""
+
+RESOLVE_THREAD = """
+mutation($thread: ID!) {
+  resolveReviewThread(input: {threadId: $thread}) { thread { id } }
+}
+"""
+
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 """Terminal colour and cursor sequences, as a job's log carries them."""
 
@@ -299,7 +313,8 @@ class GitHubHost:
         for node in (pull.get("reviewThreads") or {}).get("nodes") or []:
             if node.get("isResolved"):
                 continue
-            activity += [_activity(c) for c in (node.get("latest") or {}).get("nodes") or []]
+            latest = [_activity(c) for c in (node.get("latest") or {}).get("nodes") or []]
+            activity += latest
             first: dict[str, Any] = next(iter((node.get("comments") or {}).get("nodes") or []), {})
             threads.append(
                 ReviewThread(
@@ -308,6 +323,7 @@ class GitHubHost:
                     line=node.get("line"),
                     author=str((first.get("author") or {}).get("login") or ""),
                     body=str(first.get("body") or ""),
+                    answered=bool(latest) and latest[-1].own,
                 )
             )
         return ReviewState(
@@ -343,6 +359,26 @@ class GitHubHost:
                 )
             )
         return checks
+
+    def reply_to_thread(self, thread: str, body: str) -> None:
+        text = body if MARKER_PREFIX in body else f"{body}\n\n{MARKER}"
+        self._graphql(REPLY_TO_THREAD, {"thread": thread, "body": text}, mutation=True)
+
+    def resolve_thread(self, thread: str) -> None:
+        self._graphql(RESOLVE_THREAD, {"thread": thread}, mutation=True)
+
+    def request_reviewers(self, number: int, reviewers: tuple[str, ...]) -> None:
+        """A courtesy: GitHub refuses (422) a review request to the account the manager runs as,
+        and that refusal leaves the pull request as it was."""
+        try:
+            self._write(
+                "POST",
+                self._path(f"pulls/{number}/requested_reviewers"),
+                body={"reviewers": list(reviewers)},
+            )
+        except GitHubError as error:
+            if error.status != 422:
+                raise
 
     def job_log(self, job: int) -> str:
         try:

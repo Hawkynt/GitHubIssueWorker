@@ -19,7 +19,11 @@ from github_issue_worker.domain.commit_message import CommitGate, change_lines
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.model_name import display_model
 from github_issue_worker.domain.outcome import Outcome
-from github_issue_worker.domain.pull_request import FAILED_CONCLUSIONS, fresh_reviews
+from github_issue_worker.domain.pull_request import (
+    FAILED_CONCLUSIONS,
+    changes_requested_by,
+    fresh_reviews,
+)
 from github_issue_worker.domain.run_limit import park_comment
 from github_issue_worker.domain.split import (
     SPLIT_LABEL,
@@ -39,6 +43,8 @@ from github_issue_worker.ports.repository import (
     PullRequest,
     RepositoryHost,
     RepositorySuspended,
+    ReviewState,
+    ReviewThread,
     WaitingRun,
 )
 from github_issue_worker.ports.workspace import WorkspacePort
@@ -193,6 +199,9 @@ class IssueRun:
         self._issue = issue
         self.conflict_changed(handle.claim.merge_conflict)
         self._consumed = max((comment.id for comment in comments), default=None)
+        self._threads: tuple[ReviewThread, ...] = ()
+        """The unresolved review threads this run answers (F16.8)."""
+        self._review = ReviewState("")
         self._seen: dict[str, Any] = {}
         """A pull request's newest review and head this run saw; the claim keeps them (F16.2)."""
         self._understanding: str | None = None
@@ -297,6 +306,16 @@ class IssueRun:
                     return self._blocked(issue, outcome)
                 if outcome.kind != "done":
                     return self._ask(issue, outcome)
+                unanswered = self._unanswered(outcome)
+                if unanswered:
+                    corrections += 1
+                    if corrections > self.settings.corrections:
+                        return self._fail(issue, f"review threads left unanswered: {unanswered}")
+                    feedback = (
+                        "Answer every unresolved review thread in `threads` of the outcome, by "
+                        f"its id; these have no answer: {unanswered}"
+                    )
+                    continue
 
                 self._checkpoint("verify")
                 problem = self._check(tree, base)
@@ -310,6 +329,7 @@ class IssueRun:
                 self._checkpoint("push")
                 if pr_mode:
                     pushed = self._push_on_top(tree)
+                    self._answer_threads(issue.number, outcome, opened)
                 else:
                     if not self._linked:
                         pushed = self._link(issue, tree, branch, base, pushed)
@@ -565,6 +585,9 @@ class IssueRun:
         merging is left (F16.5)."""
         review = self.host.review_state(pull.number)
         self._seen["review"] = review.newest
+        self._review = review
+        # A thread the manager answered waits for its reviewer (F16.8).
+        self._threads = tuple(thread for thread in review.threads if not thread.answered)
         failed = [c for c in self.host.checks(pull.head_sha) if c.conclusion in FAILED_CONCLUSIONS]
         parts = []
         if failed:
@@ -579,12 +602,13 @@ class IssueRun:
             )
         if review.decision == "CHANGES_REQUESTED":
             parts.append("A review requested changes; make them.")
-        if review.threads:
+        if self._threads:
             parts.append(
-                "Unresolved review threads; address each one:\n"
+                "Unresolved review threads; address each one and answer it in `threads` of the "
+                "outcome, by its id:\n"
                 + "\n".join(
-                    f"- {thread.path}:{thread.line} by {thread.author}: {thread.body}"
-                    for thread in review.threads
+                    f"- [{thread.id}] {thread.path}:{thread.line} by {thread.author}: {thread.body}"
+                    for thread in self._threads
                 )
             )
         seen = self._handle.claim.consumed_through.review
@@ -601,6 +625,30 @@ class IssueRun:
         head = f"Pull request #{pull.number}: {pull.title} ({pull.head_ref} into {pull.base_ref})"
         change = f"The change against {base}:\n```diff\n{self.workspace.change(tree, base)}\n```"
         return "\n\n".join([head, pull.body, change, *parts]).strip()
+
+    def _unanswered(self, outcome: Outcome) -> str:
+        """The ids of the given review threads the outcome has no answer for, comma-separated."""
+        answered = {answer.id for answer in outcome.threads}
+        return ", ".join(thread.id for thread in self._threads if thread.id not in answered)
+
+    def _answer_threads(self, number: int, outcome: Outcome, pull: PullRequest | None) -> None:
+        """Once the change is pushed: answer each given review thread, resolve the ones it
+        settles, and ask the reviewers who requested changes to review again (F16.8)."""
+        given = {thread.id for thread in self._threads}
+        for answer in outcome.threads:
+            if answer.id not in given:
+                continue
+            self._fenced(partial(self.host.reply_to_thread, answer.id, answer.reply))
+            if answer.resolved:
+                self._fenced(partial(self.host.resolve_thread, answer.id))
+        self._threads = ()
+        author = pull.author if pull else ""
+        again = tuple(
+            login for login in changes_requested_by(self._review.activity) if login != author
+        )
+        if again:
+            self._fenced(partial(self.host.request_reviewers, number, again))
+        self._review = ReviewState("")
 
     def _log_tail(self, check: Check) -> str:
         """The end of a failed Actions job's log, where the failure usually is (F16.5)."""

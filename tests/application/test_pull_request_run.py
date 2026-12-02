@@ -8,6 +8,7 @@ from pathlib import Path
 from github_issue_worker.application.coordinator import ClaimHandle
 from github_issue_worker.domain.claim import ConsumedThrough
 from github_issue_worker.domain.issue import Issue
+from github_issue_worker.domain.outcome import Outcome, ThreadAnswer
 from github_issue_worker.domain.pull_request import ReviewActivity
 from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import RunReport
@@ -84,9 +85,10 @@ def test_given_a_green_pull_request_without_concerns_when_worked_then_it_merges_
 
 
 def test_given_review_threads_when_worked_then_each_is_in_the_brief(tmp_path: Path) -> None:
+    answered = Outcome("done", "ok", threads=(ThreadAnswer("T1", "Done.", True),))
     h = pull_harness(
         tmp_path,
-        lambda h: [step(h.workspace, RunReport("s1", done()))],
+        lambda h: [step(h.workspace, RunReport("s1", answered))],
         checks=[GREEN],
     )
     thread = ReviewThread("T1", "src/upload.py", 42, "reviewer", "Retry only on 5xx.")
@@ -241,3 +243,99 @@ def test_given_a_fork_that_allows_edits_when_worked_then_it_is_pushed_back_to_th
     assert h.workspace.forks == [42]
     assert h.workspace.ff_targets == ["someone/ShiftDiff:main"]
     assert h.host.merged == [(42, "squash", h.workspace.remote["main"])]
+
+
+# --- F16.8: every unresolved review thread is answered ------------------------------------------
+
+
+def threads_harness(tmp_path: Path, answers: list[dict[str, object]]) -> Harness:
+    import json
+
+    outcome = Outcome.parse(json.dumps({"outcome": "done", "summary": "ok", "threads": answers}))
+    h = pull_harness(
+        tmp_path, lambda h: [step(h.workspace, RunReport("s1", outcome))], checks=[GREEN]
+    )
+    h.host.reviews[42] = ReviewState(
+        "CHANGES_REQUESTED",
+        (
+            ReviewThread("T1", "src/upload.py", 42, "ann", "Retry only on 5xx."),
+            ReviewThread("T2", "src/upload.py", 50, "ann", "Why 3 retries?"),
+            ReviewThread("T3", "README.md", 9, "bob", "Typo.", answered=True),
+        ),
+        (
+            ReviewActivity(1, "ann", state="CHANGES_REQUESTED"),
+            ReviewActivity(2, "bob", state="APPROVED"),
+        ),
+    )
+    return h
+
+
+def test_given_review_threads_when_pushed_then_each_is_answered_and_settled_ones_resolved(
+    tmp_path: Path,
+) -> None:
+    h = threads_harness(
+        tmp_path,
+        [
+            {"id": "T1", "reply": "Done: only 5xx retries.", "resolved": True},
+            {"id": "T2", "reply": "The spec says 3.", "resolved": False},
+        ],
+    )
+    assert h.run(RunKind.PULL_REQUEST).kind == "merged"
+    assert h.host.thread_replies == [("T1", "Done: only 5xx retries."), ("T2", "The spec says 3.")]
+    assert h.host.resolved_threads == ["T1"]
+    assert h.host.review_requests == [(42, ("ann",))]
+    prompt = h.agent.runs[0].prompt
+    assert "[T1]" in prompt and "[T2]" in prompt and "Typo." not in prompt  # T3 waits on bob
+
+
+def test_given_a_thread_left_unanswered_when_done_then_the_agent_is_asked_to_answer_it(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    partial = Outcome.parse(
+        json.dumps(
+            {
+                "outcome": "done",
+                "summary": "ok",
+                "threads": [{"id": "T1", "reply": "Done.", "resolved": True}],
+            }
+        )
+    )
+    full = Outcome.parse(
+        json.dumps(
+            {
+                "outcome": "done",
+                "summary": "ok",
+                "threads": [
+                    {"id": "T1", "reply": "Done.", "resolved": True},
+                    {"id": "T2", "reply": "The spec says 3.", "resolved": False},
+                ],
+            }
+        )
+    )
+    h = threads_harness(tmp_path, [])
+    h.agent.steps = [  # type: ignore[attr-defined]
+        step(h.workspace, RunReport("s1", partial)),
+        step(h.workspace, RunReport("s1", full), commit=None),
+    ]
+    assert h.run(RunKind.PULL_REQUEST).kind == "merged"
+    assert "T2" in h.agent.runs[1].prompt
+    assert [thread for thread, _ in h.host.thread_replies] == ["T1", "T2"]
+
+
+def test_given_no_review_requested_changes_when_pushed_then_nobody_is_asked_again(
+    tmp_path: Path,
+) -> None:
+    h = threads_harness(
+        tmp_path,
+        [
+            {"id": "T1", "reply": "Done.", "resolved": True},
+            {"id": "T2", "reply": "Done.", "resolved": True},
+        ],
+    )
+    h.host.reviews[42] = replace(
+        h.host.reviews[42], activity=(ReviewActivity(2, "bob", state="APPROVED"),)
+    )
+    assert h.run(RunKind.PULL_REQUEST).kind == "merged"
+    assert h.host.review_requests == []

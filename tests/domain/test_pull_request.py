@@ -156,3 +156,22 @@ def test_given_the_same_head_still_failing_when_looked_at_then_it_sleeps() -> No
 
 def test_given_a_claim_from_before_heads_were_recorded_when_its_checks_fail_then_it_wakes() -> None:
     assert wake(None, None, "head-1", (), ("failure",)) == "checks-failed"
+
+
+# --- F16.8: who to ask for a review again -------------------------------------------------------
+
+
+def test_given_reviews_when_asked_then_those_whose_latest_verdict_requests_changes_are_named() -> (
+    None
+):
+    from github_issue_worker.domain.pull_request import ReviewActivity, changes_requested_by
+
+    activity = (
+        ReviewActivity(1, "ann", state="CHANGES_REQUESTED"),
+        ReviewActivity(2, "bob", state="CHANGES_REQUESTED"),
+        ReviewActivity(3, "bob", state="APPROVED"),
+        ReviewActivity(4, "ann", state="COMMENTED"),  # a comment changes no verdict
+        ReviewActivity(5, "cy", state=""),  # a thread comment is no review
+        ReviewActivity(6, "dee", state="DISMISSED"),
+    )
+    assert changes_requested_by(activity) == ("ann",)
