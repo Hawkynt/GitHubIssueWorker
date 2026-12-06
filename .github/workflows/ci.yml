@@ -7,8 +7,6 @@ name: CI
 # matrix on the merge commit proves nothing and costs a machine — the nightly builds main after the
 # merge instead. `workflow_call` stays, because release.yml runs this as its own first gate.
 on:
-  pull_request:
-    branches: [main]
   workflow_call: {}
   workflow_dispatch: {}
 

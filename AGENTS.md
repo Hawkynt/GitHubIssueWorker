@@ -173,3 +173,9 @@ cannot, commit the captured expected output with a note saying what produced it.
 - Agents are reached through installations: `path` must always work on its own, and the
   ClaudeCodePortable / ClaudeLocal presets are optional extras, never a requirement.
 - License is LGPL-3.0-or-later (full `LICENSE`); no per-file license headers in `.py` files.
+
+## Merging
+
+Every pull request merges through the **merge train** once its gate run is green — the
+owner's pull requests automatically, anybody else's after the owner comments `/merge`.
+Never push to `main`, never merge by hand. A red batch comes back as a failed `train/full` status and a comment with the run link.
