@@ -44,11 +44,14 @@ def test_generate_validates_and_commits_every_captured_page() -> None:
     assert committed == _captured()
 
 
-def test_generate_runs_ci_on_the_head_that_carries_the_screenshots() -> None:
+def test_generate_leaves_the_gate_run_to_the_commit_action_and_never_runs_the_full_battery() -> (
+    None
+):
+    # commit-generated-file dispatches smoke.yml on the head it commits; ci.yml belongs to the
+    # merge train alone (#154).
     workflow = GENERATE.read_text(encoding="utf-8")
-    trigger = workflow[workflow.index("  trigger-ci:") :]
-    assert "needs: screenshots" in trigger
-    assert "gh workflow run ci.yml" in trigger
+    assert "commit-generated-file@" in workflow
+    assert "ci.yml" not in workflow
 
 
 @pytest.mark.os_integration  # needs a browser installed on the host
