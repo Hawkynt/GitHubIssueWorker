@@ -104,7 +104,7 @@ class Fixture:
     ) -> Verdict:
         self.runs.append(Recorded(slot.name, issue.number, kind))
         verdict = self.verdicts.pop(0) if self.verdicts else Verdict("merged")
-        if verdict.kind == "paused":
+        if verdict.kind in ("paused", "blocked"):
             self.coordinator.pause(handle, until=verdict.until or T0)
         elif verdict.kind == "auth-blocked":
             self.coordinator.pause(handle, until=None, reason=verdict.detail)
@@ -983,3 +983,22 @@ def test_given_backlog_switched_on_later_when_ticking_then_the_backlog_is_taken_
     f.watch.process_backlog = True
     f.manager.tick()
     assert f.runs == [Recorded("claude", 5, RunKind.FIRST)]
+
+
+def test_given_a_blocked_run_then_only_its_issue_waits_and_the_account_keeps_working() -> None:
+    # F8.5: a machine problem is no usage limit; the other workers on the account go on.
+    until = T0 + timedelta(hours=1)
+    f = Fixture(
+        [slot("claude", account="anthropic"), slot("claude-2", account="anthropic")],
+        verdicts=[Verdict("blocked", until=until, detail="blocked on this machine: no pytest")],
+    )
+    f.new_issues(issue(1))
+    f.manager.tick()
+    assert "anthropic" not in f.limits.until
+    f.new_issues(issue(2, minutes=1))
+    f.manager.tick()
+    assert [run.issue for run in f.runs] == [1, 2]
+
+    f.clock.advance(timedelta(hours=1, minutes=1))
+    f.manager.tick()
+    assert f.runs[-1] == Recorded(f.runs[-1].worker, 1, RunKind.CONTINUATION)

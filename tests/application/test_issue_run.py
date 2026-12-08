@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from github_issue_worker.application.coordinator import Coordinator
-from github_issue_worker.application.issue_run import IssueRun, RunSettings, Verdict
-from github_issue_worker.domain.claim import ClaimPolicy, ClaimState, Holder
+from github_issue_worker.application.coordinator import ClaimHandle, Coordinator
+from github_issue_worker.application.issue_run import IssueRun, RunSettings, Verdict, blocked_retry
+from github_issue_worker.domain.claim import ClaimPolicy, ClaimState, Holder, RunEntry
 from github_issue_worker.domain.issue import Actor, Comment, Issue
 from github_issue_worker.domain.outcome import Outcome, Question
 from github_issue_worker.domain.run_limit import RunCutOff
@@ -829,7 +829,7 @@ def test_given_a_blocked_outcome_when_the_run_ends_then_nothing_is_posted_and_it
     h = Harness(tmp_path, lambda h: [step(h.workspace, ok(blocked), commit=None)])
     verdict = h.run()
 
-    assert verdict.kind == "paused" and verdict.until == T0 + timedelta(hours=1)
+    assert verdict.kind == "blocked" and verdict.until == T0 + timedelta(hours=1)
     assert "python on PATH" in verdict.detail
     assert h.host.posted == []
     assert h.host.worker_label[42] == "worker:paused"
@@ -875,3 +875,38 @@ def test_given_checks_still_red_after_every_repair_round_then_a_person_is_asked(
     assert f"after {attempts} repair rounds" in asked and "test_retry failed" in asked
     assert "How should the work go on?" in asked
     assert h.host.merged == []
+
+
+def _entry(verdict: str) -> RunEntry:
+    return RunEntry("m", "w", "claude", "opus", "continuation", verdict, T0, T0)
+
+
+@pytest.mark.parametrize(
+    ("before", "waits"),
+    [
+        ((), timedelta(hours=1)),
+        (("blocked",), timedelta(hours=2)),
+        (("blocked", "blocked", "blocked"), timedelta(hours=8)),
+        (("blocked",) * 4, timedelta(hours=16)),
+        (("blocked",) * 5, timedelta(days=1)),  # the longest wait, not 32 hours
+        (("blocked",) * 200, timedelta(days=1)),
+        (("blocked", "blocked", "failed"), timedelta(hours=1)),  # only blocked runs in a row count
+        (("failed", "blocked"), timedelta(hours=2)),
+    ],
+)
+def test_a_blocked_run_waits_longer_after_each_blocked_run_in_a_row(
+    before: tuple[str, ...], waits: timedelta
+) -> None:
+    # F8.5: every try is a whole agent run, so a machine that stays broken is asked less often.
+    runs = tuple(_entry(verdict) for verdict in before)
+    assert blocked_retry(runs, timedelta(hours=1), timedelta(days=1)) == waits
+
+
+def test_given_blocked_runs_before_when_blocked_again_then_the_claim_waits_twice_as_long(
+    tmp_path: Path,
+) -> None:
+    blocked = Outcome("blocked", "The python on PATH has no pytest.")
+    h = Harness(tmp_path, lambda h: [step(h.workspace, ok(blocked), commit=None)])
+    earlier = h.handle.claim.replace(runs=(_entry("blocked"),))
+    h.handle = ClaimHandle(h.store.replace(h.handle.version, earlier), earlier)
+    assert h.run().until == T0 + timedelta(hours=2)
