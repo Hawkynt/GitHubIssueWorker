@@ -12,7 +12,7 @@ import pytest
 from github_issue_worker.application.history import RunRecord
 from github_issue_worker.application.manager import WorkerSlot
 from github_issue_worker.ports.github import Response
-from github_issue_worker.ui.live import RuntimeBackend, issue_state, worker_model
+from github_issue_worker.ui.live import AGENT_NAMES, RuntimeBackend, issue_state, worker_model
 
 
 @pytest.mark.parametrize(
@@ -515,3 +515,7 @@ def test_given_pull_requests_off_then_only_issues_are_listed() -> None:
 
     listed = open_work(_open_work_host(), pull_requests=False, claimed={7})
     assert [item.number for item in listed] == [1]
+
+
+def test_given_a_copilot_worker_when_named_in_the_ui_then_it_is_called_copilot() -> None:
+    assert AGENT_NAMES["copilot"] == "Copilot"

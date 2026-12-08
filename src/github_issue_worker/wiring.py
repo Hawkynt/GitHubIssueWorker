@@ -18,6 +18,7 @@ from github_issue_worker.adapters.agents.antigravity import AntigravityAdapter
 from github_issue_worker.adapters.agents.claude import ClaudeAdapter, ClaudeLocalAdapter
 from github_issue_worker.adapters.agents.codex import CodexAdapter
 from github_issue_worker.adapters.agents.command import CommandAdapter
+from github_issue_worker.adapters.agents.copilot import CopilotAdapter
 from github_issue_worker.adapters.gh_api import GhApi
 from github_issue_worker.adapters.git_claims import GitClaimStore
 from github_issue_worker.adapters.history_evidence import HistoryEvidence
@@ -154,6 +155,8 @@ def make_adapter(
         return CodexAdapter(executable, env=resolved.env, effort=worker.effort)
     if worker.agent == "antigravity":
         return AntigravityAdapter(executable, env=resolved.env, now=now)
+    if worker.agent == "copilot":
+        return CopilotAdapter(executable, env=resolved.env, effort=worker.effort)
     if worker.agent == "command" and worker.command:
         return CommandAdapter(
             worker.command,

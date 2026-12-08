@@ -446,3 +446,37 @@ def test_given_an_agent_without_an_effort_option_when_an_effort_is_set_then_it_i
 
 def test_given_an_empty_effort_when_parsed_then_it_is_refused() -> None:
     assert "workers[0].effort" in error_paths(_agent_worker("claude", effort=""))
+
+
+def _copilot_worker(**extra: object) -> str:
+    worker = {"name": "a", "agent": "copilot", "account": "x"}
+    return json.dumps({"accounts": {"x": {}}, "workers": [{**worker, **extra}]})
+
+
+def test_given_a_copilot_worker_when_validated_then_it_is_accepted() -> None:
+    worker = parse(_copilot_worker()).workers[0]
+    assert worker.agent == "copilot"
+    assert worker.effort is None
+
+
+@pytest.mark.parametrize("level", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_given_an_effort_level_when_validated_then_it_round_trips(
+    level: str, tmp_path: Path
+) -> None:
+    config = parse(_copilot_worker(effort=level))
+    assert config.workers[0].effort == level
+    path = tmp_path / "config.json"
+    save(config, path)
+    assert json.loads(path.read_text(encoding="utf-8"))["workers"][0]["effort"] == level
+    assert load(path) == config
+
+
+@pytest.mark.parametrize("level", ["extreme", "", "HIGH", "ultra", 3])
+def test_given_an_unknown_effort_when_validated_then_it_is_refused(level: object) -> None:
+    assert "workers[0].effort" in error_paths(_copilot_worker(effort=level))
+
+
+def test_the_readme_configuration_table_documents_effort() -> None:
+    text = README.read_text(encoding="utf-8")
+    section = text[text.index("## ⚙️ Configuration") : text.index("## 🛡️ Security")]
+    assert "| `workers[].effort` |" in section

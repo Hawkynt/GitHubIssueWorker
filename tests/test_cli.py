@@ -439,6 +439,31 @@ def test_given_an_installation_that_does_not_answer_when_detected_then_it_says_w
     assert "version" not in found["codex"]
 
 
+def test_given_copilot_on_path_when_detected_then_it_is_proposed_with_its_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from github_issue_worker.adapters.installations import Unavailable
+
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    tool(tmp_path / "bin" / ("copilot.cmd" if sys.platform == "win32" else "copilot"))
+
+    def answers(proposal: dict[str, object], home: Path) -> str:
+        return "GitHub Copilot CLI 1.0.115."
+
+    def silent(proposal: dict[str, object], home: Path) -> str:
+        raise Unavailable("copilot --version failed")
+
+    [found] = detect_workers(tmp_path, probe=answers)
+    assert (found["name"], found["agent"], found["installation"]) == (
+        "copilot",
+        "copilot",
+        {"type": "path"},
+    )
+    assert found["version"] == "GitHub Copilot CLI 1.0.115."
+    [unproven] = detect_workers(tmp_path, probe=silent)
+    assert unproven["problem"] == "copilot --version failed" and "version" not in unproven
+
+
 def test_given_an_unproven_installation_when_saving_detected_workers_then_it_is_left_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -843,6 +868,8 @@ def test_given_a_portable_folder_when_previewed_then_every_profile_says_what_it_
     (root / "profiles" / "copilot" / ".tool").write_text("copilot", encoding="utf-8")
     (root / "profiles" / "fresh").mkdir()
     (root / "profiles" / "fresh" / ".tool").write_text("antigravity", encoding="utf-8")
+    (root / "profiles" / "robot").mkdir()
+    (root / "profiles" / "robot" / ".tool").write_text("robot", encoding="utf-8")
 
     def probe(proposal: dict[str, object], home: Path) -> str:
         if proposal["agent"] == "codex":
@@ -854,7 +881,8 @@ def test_given_a_portable_folder_when_previewed_then_every_profile_says_what_it_
     assert found["me"]["version"] == "2.1.331 (Claude Code)"
     assert found["me"]["installation"]["root"] == str(root)
     assert found["codex"]["problem"] == "codex --version failed: not signed in"
-    assert found["copilot"]["problem"] == "copilot is not a supported agent"
+    assert found["copilot"]["problem"] == "ClaudeCodePortable cannot run copilot workers"
+    assert found["robot"]["problem"] == "robot is not a supported agent"
     assert found["fresh"]["problem"] == "antigravity is not installed in profile fresh"
 
 

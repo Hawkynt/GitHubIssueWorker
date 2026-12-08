@@ -19,7 +19,7 @@
 
 > Write an issue, get a merged pull request. GitHubIssueWorker works each issue in the repositories
 > you can push to, from label to merge, by the house rules. Any number of machines and coding agents
-> (Claude, Codex, Antigravity, OpenCode, local or cloud) share the work without doing anything twice
+> (Claude, Codex, Copilot, Antigravity, OpenCode, local or cloud) share the work without doing anything twice
 > or leaving an issue stranded.
 
 ![The cockpit: readouts, crew lanes with their issues, and the long-term charts](docs/screenshots/workers.png)
@@ -33,8 +33,8 @@ contributor would: the specification is written down before the code, the expect
 executable scenarios, the code speaks the domain's language, and every behaviour starts as a failing
 test.
 
-A **worker** is one coding agent (a Claude Code, a Codex, an Antigravity, a Claude Code on a local
-model, an OpenCode) that works one issue at a time; to work more at once, add the same agent again
+A **worker** is one coding agent (a Claude Code, a Codex, a Copilot, an Antigravity, a Claude Code
+on a local model, an OpenCode) that works one issue at a time; to work more at once, add the same agent again
 (`claude`, `claude-2`, ...). A **manager** is the `github-issue-worker`
 process on a machine. It steers all of that machine's workers at once, does everything outward-facing
 (push, pull request, merge, close, comment) on their behalf, and only after it has checked the
@@ -110,8 +110,8 @@ on a repository that account cannot push to.
 - **Spec → scenarios → domain → tests → code** — every issue is worked SDD, BDD, DDD and TDD, in that
   order. See [How an issue is worked](#-how-an-issue-is-worked).
 - **One manager, many workers** — a single manager steers a Claude Code, a Codex, an Antigravity and
-  a second Claude Code on a local model side by side, each on its own issue. OpenCode and any other
-  CLI agent can join the same way. See [Workers](#-workers).
+  a second Claude Code on a local model side by side, each on its own issue. Copilot, OpenCode and
+  any other CLI agent can join the same way. See [Workers](#-workers).
 - **Any installation** — agents installed the normal way are found on `PATH`. Portable setups
   (ClaudeCodePortable profiles, ClaudeLocal) are supported through installation presets.
 - **A fleet without a server** — managers on different machines coordinate through atomic claims
@@ -182,7 +182,7 @@ rebuilds a `.venv` that an older Python made. When a step fails, `run.bat` waits
 double-clicked window stays open on the error.
 
 When no configuration file exists yet, `watch` detects the local agents (`claude`, `codex`,
-`antigravity` / `agy`, `opencode`, plus local portable and ClaudeLocal installations), writes the
+`antigravity` / `agy`, `copilot`, `opencode`, plus local portable and ClaudeLocal installations), writes the
 initial configuration with one worker per agent found, each switched off until you switch it on,
 serves the web UI with the default settings and opens it in your browser so you can add a repository
 and use it right away. That first start is **paused**: it polls and shows everything, but claims,
@@ -542,8 +542,8 @@ Every agent is driven through the same contract, so agents are interchangeable m
   [Usage limits](#-usage-limits).
 - **No permission prompts.** A headless run has nobody to answer a prompt, so every adapter starts
   its agent with prompts switched off: `--dangerously-skip-permissions` for `claude` and `agy`,
-  `--dangerously-bypass-approvals-and-sandbox` for `codex`, all permissions allowed in the run's own
-  configuration for `opencode`. What keeps the agent from acting outward is its environment, not a
+  `--dangerously-bypass-approvals-and-sandbox` for `codex`, `--allow-all-tools --allow-all-paths` for
+  `copilot`, all permissions allowed in the run's own configuration for `opencode`. What keeps the agent from acting outward is its environment, not a
   prompt (see Security).
 
 | Agent kind | Invocation | Continues a conversation with | Native schema | Limit signal |
@@ -551,6 +551,7 @@ Every agent is driven through the same contract, so agents are interchangeable m
 | `claude` | `claude -p --output-format stream-json --verbose --dangerously-skip-permissions` | `--session-id` / `--resume` | `--json-schema` | `rate_limit_event` (`status`, `resetsAt`), `api_error: usage_limit_reached` |
 | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox` | `codex exec resume <id>` | `--output-schema` | `error` / `turn.failed` message text, "try again at …" |
 | `antigravity` | `agy -p --output-format stream-json --dangerously-skip-permissions`, prompt as a pointer to `.ghiw/prompt.md` | `--conversation <uuid>` | — | message and log text |
+| `copilot` | `copilot -p --output-format json --allow-all-tools --allow-all-paths --no-ask-user --disable-builtin-mcps`, prompt as a pointer to `.ghiw/prompt.md`, `--model`, `--reasoning-effort` | `--resume=<id>` | — | `session.error` and stderr text ("You've hit your rate limit", quota) |
 | `opencode` | `opencode run --format json`, model as `provider/model` | `--session <id>` | — | provider error events |
 | `command` | any CLI, from the worker's argument template `command` | an argument containing `{session}` | — | `limitExitCodes`, else `limitPatterns` on a failed run |
 | `remote` | a vendor's cloud agent: submit, poll, collect the diff | vendor-defined | — | vendor API |
@@ -573,7 +574,8 @@ an error otherwise. Exit code 0 with a valid outcome file is a finished run.
 ```
 
 **Which model ran** is read while the run is active: Claude's response events, Codex's latest turn
-context in its own session file, Antigravity's own conversation log in its profile, and for ClaudeLocal the gateway's model
+context in its own session file, the model named on Copilot's own messages and tool events,
+Antigravity's own conversation log in its profile, and for ClaudeLocal the gateway's model
 id matched against `claude.sh --list` for its human name (e.g. "Qwen3.8-Flash-Next IQ3_S"). The
 manager logs it with every run, remembers each worker's last one, and `status` and the UI show it
 next to the worker and on the issue it works. A switch in flight updates the worker immediately;
@@ -592,7 +594,7 @@ and the presets exist for setups that keep agents out of the system:
 
 | Installation | Finds the agent | Environment |
 | --- | --- | --- |
-| `path` (default) | The executable of the agent kind on `PATH` (`claude`, `codex`, `agy`, `opencode`). | The agent's standard config and login locations. This is every normal installation: npm, the vendors' installers, package managers. |
+| `path` (default) | The executable of the agent kind on `PATH` (`claude`, `codex`, `copilot`, `agy`, `opencode`). | The agent's standard config and login locations. This is every normal installation: npm, the vendors' installers, package managers. |
 | `executable` | An explicit `path`. | Plus any `env` entries you give. |
 | `claudecodeportable` | A `root` (default `~/ClaudeCodePortable`) and a `profile`. Resolves the profile's own CLI directly: `npm-global/bin/claude` or `npm-global/bin/codex` (on Windows `npm-global\claude.cmd` or `npm-global\codex.cmd`), or `.local/bin/agy` (on Windows `AppData\Local\agy\bin\agy.exe`), with the portable node first on `PATH`. The interactive launchers are not used, because their menus, first-run installers and banners would land in the agent's output. | The profile's `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or the profile as `HOME` for Antigravity, as the launchers set them. On Windows, Antigravity's per-profile login swap is the launcher's and is not reproduced. |
 | `claudelocal` | A `root` (default `~/ClaudeLocal`), for a `claude` worker. Runs ClaudeLocal's separate Claude Code: `claude.sh --dir <worktree> --prompt - --output-format json` (or `Claude.bat`) with an optional `--model`. | ClaudeLocal's own Claude Code against its local gateway, with its own config and sessions, independent of any other Claude installation. Availability is `claude.sh --status`. Never `--stop` or `--tune`. |
@@ -796,7 +798,7 @@ its own:
 1. A structured event: Claude's `rate_limit_event` with `status: rejected` and `resetsAt`.
 2. A structured error on the result: `api_error: usage_limit_reached`.
 3. Message text matched by the adapter's patterns ("You've hit your usage limit", "weekly limit ·
-   resets 11am (UTC)", "try again at …"), with the reset time parsed in the timezone the agent states,
+   resets 11am (UTC)", "try again at …", "You've reached your weekly rate limit"), with the reset time parsed in the timezone the agent states,
    or the manager machine's own.
 4. The agent's transcript or log file, read when the process exits non-zero with no outcome (Claude
    can exit 1 with the limit message only in the transcript).
@@ -969,14 +971,14 @@ first, and a moved UI listener reopens on its new address.
 | `accounts.<name>` | `{}` | An account workers bill against; usage limits are shared by all its workers. Each worker runs one issue at a time; add an agent again to run more at once. An older `maxConcurrentRuns` of N is read once as N workers. |
 | `modelColors.anthropic` `.openai` `.google` `.meta` `.xai` `.deepseek` `.nvidia` `.alibaba` `.mistral` `.moonshot` `.zai` `.other` | `70/50`, `240/30`, `159/30`, `210/20`, `291/20`, `187/20`, `131/20`, `32/20`, `108/20`, `268/20`, `7/20`, `329/50` | A model maker's hue segment: its centre on the OKLCH colour wheel and its width in degrees; the defaults do not overlap. A model's maker is read from its brand or model line (`Llama` Meta, `Grok` xAI, `Nemotron` NVIDIA, `Qwen` Alibaba, `Mistral`/`Codestral` Mistral, `Kimi` Moonshot, `GLM` Z.ai). A model's hue is picked inside its maker's segment by the model's name (`opus`, `sonnet`, `haiku`, `fable`) and does not move when only the version changes. Makers not named share `other`, each keeping a fixed part of it. A segment that sets only `hue` or only `width` keeps its maker's default for the other. |
 | `workers[].name` | — | Unique on this manager. Together with the manager id it is the claim holder. |
-| `workers[].agent` | — | `claude`, `codex`, `antigravity`, `opencode`, `command` or `remote`. |
+| `workers[].agent` | — | `claude`, `codex`, `copilot`, `antigravity`, `opencode`, `command` or `remote`. |
 | `workers[].account` | — | Key into `accounts`. Limits are tracked per account. |
 | `workers[].installation` | `{ "type": "path" }` | `path`, `executable`, `claudecodeportable` or `claudelocal`; see [Installations](#installations). |
 | `workers[].enabled` | `true` | `false` keeps the worker configured but switched off: it claims and starts nothing, across restarts. **Pause** and **Resume** in the UI switch it. Workers detected on the first start are added switched off. |
 | `workers[].priority` | 100 | Lower is preferred when several idle workers are eligible. |
 | `workers[].tags` | `[]` | Extra capabilities of this worker. |
 | `workers[].model`, `maxBudgetUsdPerRun` | agent default | Passed to agents that support them. The budget in US dollars is enforced by agents that have one (`claude`); a run that uses it up parks the issue (F6.7). The model is any name the agent accepts; the worker page suggests the agent's known ones (F14.21). |
-| `workers[].effort` | agent default | How much the agent reasons: `claude` takes `low`, `medium`, `high`, `xhigh` or `max` (`--effort`), `codex` takes `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or `ultra` (`-c model_reasoning_effort=`); any other level is refused for them. Other agents, and Claude Code through ClaudeLocal, have no such option and ignore it (F14.21). |
+| `workers[].effort` | agent default | How much the agent reasons: `claude` takes `low`, `medium`, `high`, `xhigh` or `max` (`--effort`), `codex` takes `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or `ultra` (`-c model_reasoning_effort=`), `copilot` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (`--reasoning-effort`; which of them a model accepts is the model's business, and a level it refuses fails the run); any other level is refused for them. Other agents, and Claude Code through ClaudeLocal, have no such option and ignore it (F14.21). |
 | `workers[].command` | — | A `command` worker's argument template, program first, with the `{prompt}`, `{worktree}`, `{outcome}` and `{session}` placeholders; see [Workers](#-workers). Required for `command` workers. |
 | `workers[].limitPatterns` | `[]` | Regular expressions (case-insensitive) that mark a failed `command` run as a usage limit when a line of its output matches. |
 | `workers[].limitExitCodes` | `[]` | Exit codes with which a `command` agent reports a usage limit. |
@@ -1003,7 +1005,7 @@ first, and a moved UI listener reopens on its new address.
 | `build` / `test` | detected | Verification commands. Detected from `AGENTS.md`/`CONTRIBUTING.md`, then from the stack (`*.sln[x]`, `package.json`, `pyproject.toml`, `Cargo.toml`, …). |
 | `splitIssues` | `true` | Let the understanding run split a large issue with independent parts into sub-issues that are worked in parallel. |
 | `maxProseLines` | 2 | Commit body lines allowed besides change lines (`+ - * # !` and a space, or their indented continuation). More, and the commit is sent back to be rewritten as change lines. |
-| `forbiddenWords` | agent and vendor names | Case-insensitive whole-word regular-expression fragments the commit gate refuses (`claude`, `anthropic`, `codex`, `openai`, `gemini`, `antigravity`, `opencode`, `llm`, `agents?`). `AI` as a word, `generated with` and 🤖 stay forbidden whatever this list says. |
+| `forbiddenWords` | agent and vendor names | Case-insensitive whole-word regular-expression fragments the commit gate refuses (`claude`, `anthropic`, `codex`, `openai`, `gemini`, `antigravity`, `opencode`, `copilot`, `llm`, `agents?`). `AI` as a word, `generated with` and 🤖 stay forbidden whatever this list says. |
 
 Local state (poll cursors, ETags, native conversation ids, costs, the manager id) lives in
 `~/.local/state/GitHubIssueWorker/` (`%LOCALAPPDATA%` on Windows). Clones and worktrees live under
@@ -1044,7 +1046,8 @@ untrusted until proven otherwise:
   environment: no GitHub token, `GH_CONFIG_DIR` pointing at an empty directory (unsetting it is not
   enough, `gh` then falls back to `~/.config/gh`), no `SSH_AUTH_SOCK`, `GIT_SSH_COMMAND` set to
   fail, the worktree's push URL disabled, and deny rules for `git push` and `gh` where the agent
-  honours them even without prompts (Claude). A push that slips through anyway is caught: the manager
+  honours them even without prompts (Claude, Copilot). Copilot's built-in GitHub MCP server, which
+  would act with the signed-in account, is switched off for every run. A push that slips through anyway is caught: the manager
   pushes the issue branch with `--force-with-lease` against the commit it expects, so a foreign
   commit on the branch aborts the run and is reported. Pushing, claiming, commenting, labelling and
   merging are done by the manager after its own checks. An agent can still read files your account
@@ -1416,6 +1419,11 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [ ] 🟦 **F12.12** `remote` adapter for vendor cloud agents: submit the task with the checkpoint,
   poll, collect the diff into the worktree, then the same verification and commit gate as a local
   run.
+- [x] 🟧 **F12.13** `copilot` adapter: `copilot -p --output-format json --allow-all-tools
+  --allow-all-paths --no-ask-user --disable-builtin-mcps`, deny rules for `git push` and `gh`,
+  `--resume=<id>`, `--model` and `workers[].effort` as `--reasoning-effort`, the prompt as a pointer
+  to `.ghiw/prompt.md`, token usage from `--usage-output-file`, rate-limit and quota messages as
+  usage limits. Tested against captured Copilot CLI 1.0.115 output.
 
 ### F13 — Usage limits
 
@@ -1653,7 +1661,7 @@ src/github_issue_worker/
   ports/         GitHubApi, Git, ClaimStore, AgentAdapter, InstallationResolver, StateStore, Clock,
                  ProcessRunner  (typing.Protocol)
   adapters/      GitHub REST/GraphQL through `gh api`; git, claims and checkpoints via the git CLI;
-                 agents: claude, codex, antigravity, opencode, command, remote;
+                 agents: claude, codex, copilot, antigravity, opencode, command, remote;
                  installations: path, executable, claudecodeportable, claudelocal;
                  JSON state store; configuration; logging
   ui/            FastAPI app on the manager's event loop, server-rendered pages, server-sent events,
@@ -1690,7 +1698,7 @@ watched repository.
 | [`FastAPI`](https://fastapi.tiangolo.com) + [`uvicorn`](https://www.uvicorn.org) | runtime | The local UI, on the manager's own event loop. |
 | `git` | runtime | Clones, worktrees, commits, signing, push, and the compare-and-swap that claims rely on. |
 | `gh` | runtime | Every GitHub API call, as `gh api -i`: authentication, hosts and login stay `gh`'s business. |
-| [`claude`](https://docs.claude.com/en/docs/claude-code), [`codex`](https://github.com/openai/codex), [`agy`](https://antigravity.google), [`opencode`](https://opencode.ai) | runtime, any subset | The agents. At least one is needed. |
+| [`claude`](https://docs.claude.com/en/docs/claude-code), [`codex`](https://github.com/openai/codex), [`copilot`](https://github.com/github/copilot-cli), [`agy`](https://antigravity.google), [`opencode`](https://opencode.ai) | runtime, any subset | The agents. At least one is needed. |
 | `pytest`, `ruff`, `mypy`, `build`, `playwright` | development | Tests, lint and format, strict typing, packaging, UI screenshots. |
 
 No GitHub SDK and no HTTP client: `gh api -i` already authenticates, and returns the status and
@@ -1712,7 +1720,9 @@ headers the manager needs for conditional polling, server time and rate limits.
 - **Usage-limit detection depends on vendor output.** Headless CLIs report limits as text, in
   structured events, or sometimes not at all, and change between versions. Captured-output tests
   make a change visible, and the *suspected limit* fallback keeps an unrecognised limit from turning
-  into a failure loop. It still costs one or two failed runs.
+  into a failure loop. It still costs one or two failed runs. Copilot's limit messages are matched
+  from its own help text, not from a captured run, and carry no reset time the manager reads, so a
+  limited Copilot account is probed with back-off.
 - **A local model is one resource.** One engine serves one request at a time, so more than one worker
   on it only queues; add its worker once.
 - **Quality is bounded by the repository's tests.** The manager verifies against what the repository

@@ -30,7 +30,13 @@ from github_issue_worker.configuration import (
     WorkerSettings,
 )
 
-EXECUTABLES = {"claude": "claude", "codex": "codex", "antigravity": "agy", "opencode": "opencode"}
+EXECUTABLES = {
+    "claude": "claude",
+    "codex": "codex",
+    "copilot": "copilot",
+    "antigravity": "agy",
+    "opencode": "opencode",
+}
 
 
 class Unavailable(Exception):

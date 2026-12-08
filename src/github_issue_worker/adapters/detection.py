@@ -24,7 +24,7 @@ from github_issue_worker.adapters.installations import (
 from github_issue_worker.adapters.installations import portable_roots as find_portable_roots
 from github_issue_worker.configuration import WorkerSettings
 
-PRIORITY = {"claude": 1, "codex": 2, "antigravity": 3, "opencode": 5}
+PRIORITY = {"claude": 1, "codex": 2, "antigravity": 3, "copilot": 4, "opencode": 5}
 """The priority a found agent is proposed with: lower is preferred."""
 
 
@@ -57,7 +57,9 @@ def portable_profiles(root: Path) -> list[dict[str, Any]]:
                 "profile": profile.name,
             },
         }
-        if kind not in PORTABLE_TOOLS:
+        if kind in EXECUTABLES and kind not in PORTABLE_TOOLS:
+            proposal["problem"] = f"ClaudeCodePortable cannot run {kind} workers"
+        elif kind not in PORTABLE_TOOLS:
             proposal["problem"] = f"{kind} is not a supported agent"
         elif not portable_tool(profile, kind).exists():
             proposal["problem"] = f"{kind} is not installed in profile {profile.name}"

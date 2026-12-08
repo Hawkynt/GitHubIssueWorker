@@ -120,6 +120,34 @@ def test_given_an_antigravity_worker_with_an_effort_when_it_runs_then_it_is_igno
     assert "--effort" not in args and not any("effort" in arg for arg in args)
 
 
+def copilot_worker(tmp_path: Path, **extra: object) -> WorkerSettings:
+    copilot = executable(tmp_path / "bin" / "copilot")
+    body: dict[str, object] = {
+        "name": "w",
+        "agent": "copilot",
+        "account": "a",
+        "installation": {"type": "executable", "path": str(copilot)},
+        **extra,
+    }
+    return parse(json.dumps({"accounts": {"a": {}}, "workers": [body]})).workers[0]
+
+
+def test_given_a_copilot_worker_with_effort_when_wired_then_its_runs_carry_the_effort(
+    tmp_path: Path,
+) -> None:
+    worker = copilot_worker(tmp_path, effort="xhigh")
+    assert make_adapter(worker, tmp_path).kind == "copilot"
+    args = argv(worker, tmp_path)
+    assert args[0] == str(tmp_path / "bin" / "copilot")
+    assert args[args.index("--reasoning-effort") + 1] == "xhigh"
+
+
+def test_given_a_copilot_worker_without_effort_when_wired_then_its_runs_carry_none(
+    tmp_path: Path,
+) -> None:
+    assert "--reasoning-effort" not in argv(copilot_worker(tmp_path), tmp_path)
+
+
 def command_worker(
     installation: dict[str, object] | None = None, **extra: object
 ) -> WorkerSettings:

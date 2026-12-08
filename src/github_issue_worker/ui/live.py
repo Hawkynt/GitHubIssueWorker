@@ -58,6 +58,7 @@ log = logging.getLogger(__name__)
 AGENT_NAMES = {
     "claude": "Claude Code",
     "codex": "Codex",
+    "copilot": "Copilot",
     "antigravity": "Antigravity",
     "opencode": "OpenCode",
     "command": "Command",

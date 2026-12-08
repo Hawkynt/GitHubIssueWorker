@@ -97,6 +97,33 @@ def _antigravity(event: dict[str, Any], answer: list[str]) -> list[Entry]:
     return []
 
 
+def _copilot(event: dict[str, Any]) -> list[Entry]:
+    kind = event.get("type")
+    data = event.get("data") or {}
+    if kind == "result":
+        code = event.get("exitCode")
+        return [Entry("done", "finished") if code == 0 else Entry("error", f"exit {code}")]
+    if kind == "session.error":
+        return [Entry("error", _short(data.get("message", "")))]
+    if kind == "assistant.message" and data.get("content"):
+        return [Entry("message", _short(data["content"]))]
+    if kind == "assistant.reasoning" and data.get("content"):
+        return [Entry("thinking", _short(data["content"]))]
+    if kind == "tool.execution_start":
+        return [Entry("tool", _short(data.get("arguments") or {}), data.get("toolName", "tool"))]
+    if kind == "tool.execution_complete":
+        result = data.get("result") or {}
+        text = result.get("content") if isinstance(result, dict) else result
+        return [Entry("output" if data.get("success") else "error", _short(text or ""))]
+    return []
+
+
+def _is_copilot(event: dict[str, Any]) -> bool:
+    if event.get("type") == "result":
+        return "exitCode" in event
+    return isinstance(event.get("data"), dict) and "." in str(event.get("type", ""))
+
+
 def transcript(text: str) -> list[Entry]:
     entries: list[Entry] = []
     answer: list[str] = []
@@ -115,6 +142,8 @@ def transcript(text: str) -> list[Entry]:
             continue
         if "event" in event:
             found = _antigravity(event, answer)
+        elif _is_copilot(event):
+            found = _copilot(event)
         elif str(event.get("type", "")).startswith(("item.", "thread.", "turn.")) or (
             event.get("type") == "error"
         ):

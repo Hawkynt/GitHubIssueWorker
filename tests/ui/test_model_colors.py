@@ -137,3 +137,13 @@ def test_a_lane_wears_its_model_colour_and_otherwise_its_makers_default_hue() ->
     assert in_segment(lane_color(None, "claude", {}, DEFAULTS), *_bounds(DEFAULTS.anthropic))
     assert in_segment(lane_color(None, "codex", {}, DEFAULTS), *_bounds(DEFAULTS.openai))
     assert in_segment(lane_color(None, "opencode", {}, DEFAULTS), *_bounds(DEFAULTS.other))
+
+
+def test_given_a_copilot_lane_when_coloured_then_its_model_not_the_agent_picks_the_maker() -> None:
+    def lane(model: str | None) -> str:
+        return lane_color(model, "copilot", {}, DEFAULTS)
+
+    assert in_segment(lane("Claude Sonnet 4.5"), *_bounds(DEFAULTS.anthropic))
+    assert in_segment(lane("GPT 6 Luna"), *_bounds(DEFAULTS.openai))
+    assert in_segment(lane("Gemini 3 Pro"), *_bounds(DEFAULTS.google))
+    assert in_segment(lane(None), *_bounds(DEFAULTS.other))

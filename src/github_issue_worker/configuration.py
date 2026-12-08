@@ -63,7 +63,7 @@ Duration = Annotated[
 ]
 """A ``[days.]hh:mm:ss`` duration, e.g. ``00:05:00`` or ``7.00:00:00``."""
 
-AgentKind = Literal["claude", "codex", "antigravity", "opencode", "command", "remote"]
+AgentKind = Literal["claude", "codex", "copilot", "antigravity", "opencode", "command", "remote"]
 RepositoryName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
 
 
