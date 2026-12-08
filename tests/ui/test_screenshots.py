@@ -96,3 +96,12 @@ def test_a_ui_that_lost_the_race_for_its_port_keeps_trying() -> None:
         assert listening.wait(10)
     finally:
         server.stop()
+
+
+@pytest.mark.os_integration  # needs a browser installed on the host
+def test_capturing_the_same_demo_twice_gives_the_same_images(tmp_path: Path) -> None:
+    # Generate commits a screenshot whenever its bytes change: a page that ticks must not.
+    first = capture_screenshots(DemoBackend(), tmp_path / "first")
+    second = capture_screenshots(DemoBackend(), tmp_path / "second")
+    pairs = zip(first, second, strict=True)
+    assert [a.name for a, b in pairs if a.read_bytes() != b.read_bytes()] == []

@@ -95,6 +95,10 @@ def free_port() -> int:
         return int(probe.getsockname()[1])
 
 
+SCREENSHOT_CLOCK = "2026-10-30T14:20:00Z"
+"""The browser's time while pages are captured; the pages tick against the demo's own clock."""
+
+
 def capture_screenshots(backend: Backend, directory: Path) -> list[Path]:
     """Every page of ``backend`` (the demo scenario) as a PNG in ``directory``."""
     from playwright.sync_api import sync_playwright
@@ -114,8 +118,14 @@ def capture_screenshots(backend: Backend, directory: Path) -> list[Path]:
                 locale="en-US",
                 reduced_motion="reduce",
             )
+            # A frozen clock: the times the page ticks second by second read the same in every
+            # capture, so an unchanged page gives the same image and Generate commits nothing.
+            page.clock.install(time=SCREENSHOT_CLOCK)
+            page.clock.pause_at(SCREENSHOT_CLOCK)
             for name, path, whole in SCREENSHOTS:
                 page.goto(server.url + path, wait_until="networkidle")
+                # Long enough for the zero-delay timer that ends the boot, short of the ticker.
+                page.clock.run_for(100)
                 target = directory / name
                 page.screenshot(path=str(target), full_page=whole, animations="disabled")
                 written.append(target)
