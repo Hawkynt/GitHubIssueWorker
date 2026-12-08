@@ -148,9 +148,13 @@ class GitHubHost:
         self, query: str, variables: dict[str, Any], *, mutation: bool = False
     ) -> dict[str, Any]:
         """The ``data`` of a GraphQL answer. GraphQL reports errors with status 200, in
-        ``errors``; those are raised like any failed request."""
+        ``errors``; those are raised like any failed request. A dry run sends no mutation and
+        answers it with no data (F10.4)."""
         if mutation:
             self.before_write()
+            if self.dry_run:
+                would(f"graphql {_mutation_name(query)} {json.dumps(variables, sort_keys=True)}")
+                return {}
         body = self.api.request(
             "POST", "graphql", body={"query": query, "variables": variables}
         ).body
@@ -500,3 +504,9 @@ class GitHubHost:
             self._path(f"issues/{issue}"),
             body={"state": "closed", "state_reason": "completed"},
         )
+
+
+def _mutation_name(query: str) -> str:
+    """The mutation a GraphQL document performs, for the dry-run log."""
+    found = re.search(r"\{\s*(\w+)", query)
+    return found.group(1) if found else "mutation"

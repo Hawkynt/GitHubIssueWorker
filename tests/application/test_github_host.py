@@ -700,3 +700,18 @@ def test_open_pull_requests_come_with_the_issues_when_asked_for() -> None:
         (4, True),
     ]
     assert [i.number for i in gh.open_issues()] == [3]
+
+
+def test_given_dry_run_when_a_review_thread_is_answered_and_resolved_then_nothing_is_sent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # F10.4 with F16.8: the thread mutations go through GraphQL, not the REST write path.
+    gh, api = host({})
+    gh.dry_run = True
+    with caplog.at_level("INFO"):
+        gh.reply_to_thread("T1", "Done.")
+        gh.resolve_thread("T1")
+    assert api.calls == []
+    assert "graphql addPullRequestReviewThreadReply" in caplog.text
+    assert "graphql resolveReviewThread" in caplog.text
+    assert '"thread": "T1"' in caplog.text
