@@ -7,6 +7,7 @@ its installation answered with, or the ``problem`` why it cannot be added.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from collections.abc import Callable, Sequence
@@ -48,7 +49,7 @@ def portable_profiles(root: Path) -> list[dict[str, Any]]:
         proposal: dict[str, Any] = {
             "name": kind,
             "agent": kind,
-            "account": f"{kind}-{profile.name}",
+            "account": f"{kind}-{_login(profile, kind) or profile.name}",
             "priority": PRIORITY.get(kind, 100),
             "installation": {
                 "type": "claudecodeportable",
@@ -62,6 +63,21 @@ def portable_profiles(root: Path) -> list[dict[str, Any]]:
             proposal["problem"] = f"{kind} is not installed in profile {profile.name}"
         proposals.append(proposal)
     return proposals
+
+
+def _login(profile: Path, kind: str) -> str | None:
+    """The login a Claude profile records (``oauthAccount.emailAddress`` in its
+    ``claude-config/.claude.json``), so profiles on one login share one account; ``None`` when it
+    records none that can be read, and for every other kind."""
+    if kind != "claude":
+        return None
+    try:
+        data = json.loads((profile / "claude-config" / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    account = data.get("oauthAccount") if isinstance(data, dict) else None
+    email = account.get("emailAddress") if isinstance(account, dict) else None
+    return (email.strip() or None) if isinstance(email, str) else None
 
 
 def preview_portable(
