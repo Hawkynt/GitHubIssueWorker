@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from github_issue_worker.application.coordinator import ClaimHandle, ClaimLost, Coordinator
 from github_issue_worker.application.prompt import build_prompt
+from github_issue_worker.domain.claim import RunEntry
 from github_issue_worker.domain.commit_message import CommitGate, change_lines
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.model_name import display_model
@@ -55,6 +56,7 @@ VerdictKind = Literal[
     "needs-input",
     "awaiting-review",
     "paused",
+    "blocked",
     "auth-blocked",
     "failed",
     "lost",
@@ -63,6 +65,17 @@ VerdictKind = Literal[
     "split",
     "suspended",
 ]
+
+
+def blocked_retry(runs: tuple[RunEntry, ...], first: timedelta, longest: timedelta) -> timedelta:
+    """How long a blocked run waits: ``first``, doubled for every blocked run right before it,
+    at most ``longest``."""
+    before = 0
+    for entry in reversed(runs):
+        if entry.verdict != "blocked":
+            break
+        before += 1
+    return min(first * (1 << min(before, 30)), longest)
 
 
 def checkpoint_and_release(
@@ -151,7 +164,10 @@ class RunSettings:
     check_interval: timedelta = timedelta(seconds=30)
     limit_probe: timedelta = timedelta(minutes=5)
     environment_retry: timedelta = timedelta(hours=1)
-    """How long a run the machine blocked waits before it tries again."""
+    """How long a run the machine blocked waits before it tries again; doubled for each blocked
+    run before it in a row (F8.5)."""
+    environment_retry_max: timedelta = timedelta(days=1)
+    """The longest a blocked run waits."""
     understand_first: bool = True
     """First and reopen runs start with a run that restates the issue and posts it (F4.5)."""
     split_issues: bool = True
@@ -917,12 +933,17 @@ class IssueRun:
 
     def _blocked(self, issue: Issue, outcome: Outcome) -> Verdict:
         """The machine stops the work, not the issue: the operator sees it in the log and the UI,
-        the issue only gets the paused label, and the run tries again later."""
-        until = self.clock.now() + self.settings.environment_retry
+        the issue only gets the paused label, and the run tries again later, each time a while
+        longer, since every try is a whole agent run (F8.5). The account is not limited by it."""
+        until = self.clock.now() + blocked_retry(
+            self._handle.claim.runs,
+            self.settings.environment_retry,
+            self.settings.environment_retry_max,
+        )
         reason = f"blocked on this machine: {outcome.summary}"
         self._handle = self.coordinator.pause(self._handle, until=until, reason=reason)
         self.host.set_worker_label(issue.number, "worker:paused")
-        return Verdict("paused", until=until, detail=reason)
+        return Verdict("blocked", until=until, detail=reason)
 
     def _awaiting(
         self, issue: Issue, pull: PullRequest, reason: str | None = None, note: str | None = None

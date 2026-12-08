@@ -779,6 +779,8 @@ class Manager:
                             pass
                         elif verdict.kind == "paused":
                             self.limits.set_limited(slot.account, verdict.until)
+                        elif verdict.kind == "blocked":
+                            pass  # Only this issue waits: the machine, not the account, is stuck.
                         elif verdict.kind == "auth-blocked":
                             for other in self.workers:
                                 if other.group == slot.group:

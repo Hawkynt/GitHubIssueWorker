@@ -363,7 +363,7 @@ The next worker resumes from the last checkpoint.
 | Queued | `worker:queued` | no | Waiting for any idle worker that is eligible and available. |
 | Unserved | `worker:unserved` | no | No known worker matches the issue's routing labels. One comment says which capability is missing. |
 | Triage / Working | `worker:working` | yes | Labelling, then implementing in the worker's worktree. |
-| Paused | `worker:paused` | yes | The worker's agent hit its usage limit, or the machine blocked the run (a `blocked` outcome). It holds the issue and resumes at the reset, or an hour later. |
+| Paused | `worker:paused` | yes | The worker's agent hit its usage limit, or the machine blocked the run (a `blocked` outcome). It holds the issue and resumes at the reset; a blocked run tries again an hour later, twice as long after each blocked run in a row, at most a day, and limits nobody's account. |
 | Shipping | `worker:working` | yes | Pushed, PR open, waiting for checks or merging. |
 | NeedsInput | `worker:needs-input` | no | A question is in the issue, or a run hit `runTimeout` or its budget and the comment says what was finished and what was not. Work is checkpointed, so whoever claims the answer continues from it. |
 | AwaitingReview | `worker:awaiting-review` | no | PR is green but the ruleset requires an approving review. |
@@ -534,7 +534,8 @@ Every agent is driven through the same contract, so agents are interchangeable m
   pull request `threads[]`, the answer to each review thread). Questions
   go to the issue, so they are about the issue only. A problem of the machine (a missing tool, an
   interpreter on PATH) is `blocked`: it stays in the manager's log and UI, the issue is only
-  labelled `worker:paused`, and the run tries again an hour later. Agents that can enforce a
+  labelled `worker:paused`, and the run tries again an hour later, doubling the wait after
+  each blocked run in a row up to a day. Agents that can enforce a
   JSON schema natively are given one as well. The outcome file is the contract, so an agent without
   that feature still works.
 - **Signals:** an adapter turns the agent's own output into *progress*, *cost*, *session id*,
@@ -1302,8 +1303,9 @@ operational items, demonstrated on a real repository. Commits that implement an 
   than a guess.
 - [x] 🟥 **F8.5** Issue comments are about the issue. A `blocked` outcome (the machine, not the issue,
   stops the work) posts nothing, labels `worker:paused`, logs the reason and tries again after an
-  hour. The prompt tells agents that they have no GitHub access by design and which `.venv` the
-  check uses.
+  hour, twice as long after each blocked run in a row, at most a day. It is no usage limit: the
+  account's other workers go on. The prompt tells agents that they have no GitHub access by design
+  and which `.venv` the check uses.
 
 ### F9 — Rework
 
