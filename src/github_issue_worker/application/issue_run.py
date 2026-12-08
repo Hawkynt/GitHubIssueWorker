@@ -635,8 +635,19 @@ class IssueRun:
                 "New reviews and review comments; address each one:\n"
                 + "\n".join(f"- by {item.author}: {item.body.strip()}" for item in asked)
             )
-        if comments:
-            parts.append("Address the new comments on the pull request below.")
+        read = self._handle.claim.consumed_through.comment
+        fresh = [
+            comment
+            for comment in comments
+            if (read is None or comment.id > read)
+            and not comment.is_own_output
+            and self.trusted(comment.author.login)
+        ]
+        if fresh:
+            parts.append(
+                "New comments on the pull request; address each one:\n"
+                + "\n".join(f"- by {c.author.login}: {c.body.strip()}" for c in fresh)
+            )
         if not parts:
             return None
         head = f"Pull request #{pull.number}: {pull.title} ({pull.head_ref} into {pull.base_ref})"
