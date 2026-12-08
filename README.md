@@ -1549,8 +1549,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟧 **F14.6** Issue page: runs, journal, outcome, log tail, claim history; skip and release.
 - [x] 🟥 **F14.7** Demo mode `ui --demo <scenario>` renders every page through the real UI code with
   deterministic sample data (several workers of every agent kind, limited and paused accounts,
-  claims from other managers). `generate.yml` captures each page, commits changed screenshots and
-  reruns CI on that commit for an open pull request; the hero image is the cockpit. The same
+  claims from other managers). `generate.yml` captures each page and commits changed screenshots,
+  and the commit dispatches the gate (`smoke.yml`) on that head; the hero image is the cockpit. The same
   pull request adds the hero image and `## 🖼️ Screenshots` and sets `gui: true`.
 
 ### F15 — Installations and the reference setup
