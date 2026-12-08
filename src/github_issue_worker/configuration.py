@@ -442,8 +442,14 @@ def dump(config: Configuration) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def save(config: Configuration, path: Path) -> None:
-    """Write ``config`` to ``path`` atomically: readers see the old file or the new, never half."""
+def save(config: Configuration, path: Path, *, dry_run: bool = False) -> None:
+    """Write ``config`` to ``path`` atomically: readers see the old file or the new, never half.
+    A dry run writes nothing and logs the write instead (F10.4)."""
+    if dry_run:
+        from github_issue_worker.application.dry_run import would
+
+        would(str(path))
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:

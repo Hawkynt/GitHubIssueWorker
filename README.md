@@ -208,7 +208,16 @@ Run the same commands on a second machine and the two managers share the work. N
 be configured: they find each other's claims in the repository.
 
 `github-issue-worker watch --dry-run` does everything except write: it logs every claim, label,
-comment, push and merge it would have made.
+comment, push and merge it would have made. Every command takes `--dry-run`, before or after its
+name. Nothing outside the cache directory is written: no claim ref, no branch or checkpoint push, no
+GitHub request other than a read, no `config.json`, `state.json` or `history.jsonl`. Each write left
+out is logged as `dry run, not written: …`. What a dry run would have written it keeps in memory for
+the rest of the command, so a claim it "took" is renewed and released like a real one. Run
+transcripts go to the cache's `dry-run/logs/`, the one-manager lock and the local control files to
+`dry-run/` there, so a dry run never contends with a real manager, and `remove --dry-run` never asks
+a running manager to remove anything. `ui --demo --screenshots <dir> --dry-run` lists the
+screenshots it would have taken. A dry run stops where a step has to read back what it never wrote,
+such as the checks of a pull request it did not open.
 
 `github-issue-worker once` is `watch --once` as its own command, for cron or a scheduler: the same
 startup checks, exactly one poll-and-work pass, and it waits for the work that pass started before
@@ -876,7 +885,8 @@ recognised as aliases. Editing or atomically replacing the configuration does no
 
 Ownership lasts through shutdown and is released by the operating system even after a crash or
 forced termination; no stale PID cleanup is needed. Lock files live in the machine's temporary
-directory and are retained for safe reuse; they are not configuration settings. Failure to access
+directory (a dry run's in the cache's `dry-run/locks/`, so it never blocks a real manager, F10.4) and
+are retained for safe reuse; they are not configuration settings. Failure to access
 or acquire the lock for reasons other than an existing owner refuses startup with a diagnostic.
 Managers using different configuration paths may run together (use different UI ports or `--no-ui`
 where needed); each keeps its own state, manager id and cache, see below. Managers on different machines remain independent even with the same configuration
@@ -1005,7 +1015,8 @@ removes another's worktree. `--state-dir` and `--cache-dir` replace these defaul
 configurations the same explicit directory makes them one manager in the claims and is not supported.
 
 Each invocation keeps its transcript under the state directory's
-`logs/<owner>/<repository>/<issue>/` as a unique `.ndjson` file. A matching `.json` file records
+`logs/<owner>/<repository>/<issue>/` as a unique `.ndjson` file (a dry run's under the cache's
+`dry-run/logs/` instead, F10.4). A matching `.json` file records
 `transcript` (the filename), `worker` (the executing worker), `cost_usd` (`null` when unknown)
 and `stderr` (diagnostic output). Retries and continuations have separate records, including when
 started by the same worker within one second. Missing monetary costs remain unknown; reported zero
@@ -1312,7 +1323,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟥 **F10.2** `once`: one poll-and-work pass, for cron or a scheduler.
 - [ ] 🟥 **F10.3** `work <owner/repo#n> [--worker <name>]`: claim and work exactly one issue now with
   an idle worker, ignoring the queue order but never another worker's valid claim.
-- [ ] 🟥 **F10.4** `--dry-run` on every command: no claim, label, comment, push, merge or file outside
+- [x] 🟥 **F10.4** `--dry-run` on every command: no claim, label, comment, push, merge or file outside
   the cache is written, and each would-be write is logged.
 - [ ] 🟥 **F10.5** `release <owner/repo#n> [--force]`: release a claim with a checkpoint. Without
   `--force` only this manager's claims; with it any claim, recorded in the claim's history.

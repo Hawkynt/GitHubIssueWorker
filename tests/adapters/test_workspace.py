@@ -438,3 +438,48 @@ def test_a_long_change_is_cut_to_the_limit_and_says_so(forked: Workspace) -> Non
     commit(tree, "x" * 5000, name="big.txt")
     change = forked.change(tree, "main", limit=1000)
     assert len(change) < 1200 and change.endswith("(the diff is cut here; run git diff for all)")
+
+
+@pytest.fixture
+def dry_workspace(tmp_path: Path, remote: Path) -> Workspace:
+    return Workspace(
+        cache=tmp_path / "cache",
+        remote_url=lambda repo: str(remote),
+        home=Path.home(),
+        dry_run=True,
+    )
+
+
+def _remote_refs(remote: Path) -> str:
+    return git("for-each-ref", "--format=%(refname) %(objectname)", cwd=remote)
+
+
+def test_given_dry_run_when_the_branch_is_pushed_then_none_is_and_the_local_head_returns(
+    dry_workspace: Workspace, remote: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    before = _remote_refs(remote)
+    tree = dry_workspace.worktree(REPO, 42, "issue/42-retry", "main")
+    head = commit(tree, "+ one\n\nbody", "a.txt")
+
+    with caplog.at_level("INFO"):
+        assert dry_workspace.push(REPO, tree, "issue/42-retry", expected=None) == head
+        assert dry_workspace.push_fast_forward(REPO, tree, "issue/42-retry") == head
+
+    assert _remote_refs(remote) == before
+    assert caplog.text.count("dry run, not written: push") == 2
+    assert "refs/heads/issue/42-retry" in caplog.text
+
+
+def test_given_a_dry_run_when_a_checkpoint_is_taken_then_nothing_is_pushed_and_it_is_logged(
+    dry_workspace: Workspace, remote: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    before = _remote_refs(remote)
+    tree = dry_workspace.worktree(REPO, 42, "issue/42-retry", "main")
+    commit(tree, "+ one\n\nbody", "a.txt")
+
+    with caplog.at_level("INFO"):
+        snapshot = dry_workspace.checkpoint(REPO, 42, "issue/42-retry", "main")
+
+    assert snapshot
+    assert _remote_refs(remote) == before
+    assert "dry run, not written: push" in caplog.text and "refs/ghiw/wip/42" in caplog.text

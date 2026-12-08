@@ -263,39 +263,39 @@ def test_runs_waiting_for_approval_are_found_and_approved() -> None:
     assert ("POST", f"repos/{REPO}/actions/runs/7/approve", None) in api.calls
 
 
-@pytest.mark.parametrize(
-    "operation",
-    [
-        lambda h: h.ensure_worker_labels(),
-        lambda h: h.set_worker_label(1, "worker:queued"),
-        lambda h: h.set_worker_label(1, None),
-        lambda h: h.add_labels(1, ["bug"]),
-        lambda h: h.create_label("bug"),
-        lambda h: h.comment(1, "text"),
-        lambda h: h.create_pull_request("issue/1", "main", "+ title", "body"),
-        lambda h: h.merge(1, "squash", "head"),
-        lambda h: h.delete_branch("issue/1"),
-        lambda h: h.approve_run(1),
-        lambda h: h.create_sub_issue(1, "title", "body", []),
-        lambda h: h.close_issue(1),
-        lambda h: h.link_branch(1, "issue/1", "a" * 40),
-    ],
-    ids=[
-        "labels",
-        "set-label",
-        "remove-label",
-        "add-label",
-        "create-label",
-        "comment",
-        "pull",
-        "merge",
-        "branch",
-        "approve",
-        "sub-issue",
-        "close",
-        "link",
-    ],
-)
+MUTATIONS: list[Callable[[GitHubHost], object]] = [
+    lambda h: h.ensure_worker_labels(),
+    lambda h: h.set_worker_label(1, "worker:queued"),
+    lambda h: h.set_worker_label(1, None),
+    lambda h: h.add_labels(1, ["bug"]),
+    lambda h: h.create_label("bug"),
+    lambda h: h.comment(1, "text"),
+    lambda h: h.create_pull_request("issue/1", "main", "+ title", "body"),
+    lambda h: h.merge(1, "squash", "head"),
+    lambda h: h.delete_branch("issue/1"),
+    lambda h: h.approve_run(1),
+    lambda h: h.create_sub_issue(1, "title", "body", []),
+    lambda h: h.close_issue(1),
+    lambda h: h.link_branch(1, "issue/1", "a" * 40),
+]
+MUTATION_IDS = [
+    "labels",
+    "set-label",
+    "remove-label",
+    "add-label",
+    "create-label",
+    "comment",
+    "pull",
+    "merge",
+    "branch",
+    "approve",
+    "sub-issue",
+    "close",
+    "link",
+]
+
+
+@pytest.mark.parametrize("operation", MUTATIONS, ids=MUTATION_IDS)
 def test_given_suspension_when_a_host_mutation_is_attempted_then_no_write_reaches_the_api(
     operation: Callable[[GitHubHost], object],
 ) -> None:
@@ -700,3 +700,18 @@ def test_open_pull_requests_come_with_the_issues_when_asked_for() -> None:
         (4, True),
     ]
     assert [i.number for i in gh.open_issues()] == [3]
+
+
+def test_given_dry_run_when_a_review_thread_is_answered_and_resolved_then_nothing_is_sent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # F10.4 with F16.8: the thread mutations go through GraphQL, not the REST write path.
+    gh, api = host({})
+    gh.dry_run = True
+    with caplog.at_level("INFO"):
+        gh.reply_to_thread("T1", "Done.")
+        gh.resolve_thread("T1")
+    assert api.calls == []
+    assert "graphql addPullRequestReviewThreadReply" in caplog.text
+    assert "graphql resolveReviewThread" in caplog.text
+    assert '"thread": "T1"' in caplog.text

@@ -57,13 +57,16 @@ def configuration_identity(configuration: Path) -> str:
 
 
 @contextmanager
-def manager_lock(configuration: Path) -> Iterator[Path]:
-    """Acquire exclusive ownership or report the existing PID; fail closed on I/O errors."""
+def manager_lock(configuration: Path, directory: Path | None = None) -> Iterator[Path]:
+    """Acquire exclusive ownership or report the existing PID; fail closed on I/O errors.
+
+    The lock files live in the machine's temporary directory unless ``directory`` says otherwise.
+    """
     with ExitStack() as files:
         try:
             target = configuration.resolve()
             key = configuration_identity(target)
-            directory = Path(tempfile.gettempdir()) / "GitHubIssueWorker-locks"
+            directory = directory or Path(tempfile.gettempdir()) / "GitHubIssueWorker-locks"
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             publication = files.enter_context((directory / f"{key}.guard").open("a+b"))
             deadline = time.monotonic() + 2
