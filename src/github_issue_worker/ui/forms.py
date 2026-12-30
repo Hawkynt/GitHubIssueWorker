@@ -29,7 +29,7 @@ FieldKind = Literal[
 
 SECRETS = frozenset({"ui.token"})
 MULTILINE = frozenset({"instructions"})
-ACRONYMS = {"Ci": "CI", "ci": "CI", "usd": "USD"}
+ACRONYMS = {"Ci": "CI", "ci": "CI", "usd": "USD", "gb": "GB"}
 
 HELP: dict[str, str] = {
     "manager.name": "Shown in logs, in the fleet view and in claims. Default: the host name.",
@@ -37,6 +37,9 @@ HELP: dict[str, str] = {
     "manager.home": "Home directory gh and git run with. Default: your account's home.",
     "manager.portableRoots": (
         "ClaudeCodePortable folders searched for agents besides ~/ClaudeCodePortable."
+    ),
+    "manager.minAvailableMemoryGb": (
+        "No new run starts while less memory is available, in GB. 0 switches the check off."
     ),
     "pollInterval": "Time between polls of one repository.",
     "trustedUsers": "Logins trusted in addition to everyone with write access.",

@@ -537,3 +537,34 @@ def test_given_the_same_label_twice_in_other_case_then_the_second_area_is_refuse
     with pytest.raises(ConfigurationError) as caught:
         parse(_areas({"label": "area:ui"}, {"label": "Area:UI"}))
     assert [p.path for p in caught.value.problems] == ["repositories[0].areas[1].label"]
+
+
+def test_given_a_paced_account_when_parsed_then_its_window_accepts_24_hours() -> None:
+    account = parse(
+        '{"accounts": {"a": {"workers": {"min": 1, "max": 4},'
+        ' "useUpBefore": {"from": "24:00:00", "to": "06:00:00"}}}}'
+    ).accounts["a"]
+    assert (account.workers.min, account.workers.max) == (1, 4)
+    assert account.use_up_before.earliest == timedelta(hours=24)
+    assert account.use_up_before.latest == timedelta(hours=6)
+
+
+def test_an_account_is_not_paced_by_default() -> None:
+    config = parse('{"accounts": {"a": {}}}')
+    assert config.accounts["a"].workers.max is None
+    assert config.accounts["a"].use_up_before.earliest == timedelta(hours=24)
+    assert config.accounts["a"].use_up_before.latest == timedelta(hours=6)
+    assert config.manager.min_available_memory_gb == 6
+
+
+@pytest.mark.parametrize(
+    ("account", "path"),
+    [
+        ('{"workers": {"min": 3, "max": 2}}', "accounts.a.workers.max"),
+        ('{"workers": {"min": 0}}', "accounts.a.workers.min"),
+        ('{"useUpBefore": {"from": "06:00:00"}}', "accounts.a.useUpBefore.from"),
+        ('{"useUpBefore": {"from": "1.24:00:00"}}', "accounts.a.useUpBefore.from"),
+    ],
+)
+def test_given_impossible_pacing_then_the_key_is_named(account: str, path: str) -> None:
+    assert error_paths(f'{{"accounts": {{"a": {account}}}}}') == [path]
