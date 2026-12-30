@@ -84,16 +84,15 @@ class Poller:
     github: GitHubApi
     clock: Clock
 
-    def poll(
-        self, repository: str, state: PollState, process_backlog: bool
-    ) -> tuple[PollResult, PollState]:
+    def poll(self, repository: str, state: PollState) -> tuple[PollResult, PollState]:
+        """What changed since the last poll. The first one only records the position: the open
+        issues of a backlog are listed by the manager, never the closed ones (F2.5, F2.9)."""
         if state.watched_since is None:
-            if not process_backlog:
-                now = self.clock.now()
-                return PollResult(), PollState(
-                    watched_since=now, issues_since=now, comments_since=now
-                )
-            state = replace(state, watched_since=_EPOCH)
+            now = self.clock.now()
+            return PollResult(), PollState(watched_since=now, issues_since=now, comments_since=now)
+        if state.watched_since == _EPOCH:
+            # Stored by older versions for a watch that began with processBacklog on.
+            state = replace(state, watched_since=self.clock.now())
 
         issues, issues_since, issues_etag = self._stream(
             f"repos/{repository}/issues",

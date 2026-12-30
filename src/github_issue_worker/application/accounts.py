@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
+from github_issue_worker.application.pacing import AccountPace
+
 AccountState = Literal["available", "limited"]
 
 
@@ -23,6 +25,8 @@ class AccountUsage:
     """The reset of a limit that still holds; ``None`` once it has passed or when there is none."""
     waiting: tuple[tuple[str, int], ...] = ()
     """Issues (repository, number) this manager's workers on the account paused for its limit."""
+    pace: AccountPace | None = None
+    """Its weekly use and number of workers when it is paced (F13.13)."""
 
     @property
     def state(self) -> AccountState:
@@ -35,6 +39,7 @@ def account_usage(
     limited_until: Callable[[str], datetime | None],
     paused: Iterable[tuple[str, int, str]],
     now: datetime,
+    pace: Callable[[str], AccountPace | None] = lambda account: None,
 ) -> tuple[AccountUsage, ...]:
     """Every account, configured ones first, then any other an instance bills against.
 
@@ -55,6 +60,7 @@ def account_usage(
                 name,
                 until if until and until > now else None,
                 tuple(sorted(waiting.get(name, ()))),
+                pace(name),
             )
         )
     return tuple(usage)

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from github_issue_worker.domain.outcome import Outcome
+from github_issue_worker.domain.quota import QuotaReading
 from github_issue_worker.domain.run_limit import RunCutOff
 
 OUTCOME_FILE = Path(".ghiw") / "outcome.json"
@@ -94,6 +95,13 @@ class AuthenticationStatus:
 class AuthenticatedAgent(Protocol):
     def authentication(self) -> AuthenticationStatus:
         """Read the installation's sign-in status without submitting a model prompt."""
+        ...
+
+
+@runtime_checkable
+class MeteredAgent(Protocol):
+    def weekly_quota(self, now: datetime) -> QuotaReading | None:
+        """How much of the account's week is used, without a model prompt; None if unknown."""
         ...
 
 
