@@ -1,5 +1,5 @@
 """The command line (F1, F10, F12.8): add, remove, list, workers, watch, once, work, release,
-status."""
+status, service."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import json
 import logging
+import os
 import re
 import signal
 import sys
@@ -26,6 +27,16 @@ from github_issue_worker.adapters.manager_lock import (
     ManagerLockError,
     configuration_identity,
     manager_lock,
+)
+from github_issue_worker.adapters.service import (
+    DEFAULT_MEMORY_HIGH,
+    DEFAULT_MEMORY_MAX,
+    SERVICE,
+    ServiceDefinition,
+    ServiceError,
+    host_service,
+    memory_limit,
+    windows_user,
 )
 from github_issue_worker.adapters.workspace import WorkspaceError
 from github_issue_worker.application.coordinator import ClaimLost
@@ -489,9 +500,60 @@ def _work(config: Configuration, args: argparse.Namespace, home: Path) -> int:
     print(f"{repository}#{number}: {verdict.kind} {verdict.detail}")
     return (
         0
-        if verdict.kind in ("merged", "needs-input", "awaiting-review", "handed-over", "paused")
+        if verdict.kind
+        in ("merged", "needs-input", "awaiting-review", "handed-over", "paused", "waiting")
         else 1
     )
+
+
+def _service(args: argparse.Namespace, path: Path, home: Path) -> int:
+    path = path.absolute()
+    name = SERVICE
+    if configuration_identity(path) != configuration_identity(default_path(home=home)):
+        name += f"-{configuration_identity(path)[:8]}"  # each configuration has its own manager
+    service = host_service(name, home, dry_run=args.dry_run)
+    if args.action == "install":
+        # The definition names the interpreter, so an update in place is picked up by a restart.
+        # -P: never import from the working directory, which is the account's home.
+        command = [sys.executable, "-P", "-m", "github_issue_worker", "--config", str(path)]
+        for option, directory in (
+            ("--state-dir", args.state_dir),
+            ("--cache-dir", args.cache_dir),
+        ):
+            if directory:
+                command += [option, str(directory.absolute())]
+        if args.verbose:
+            command.append("--verbose")
+        notes = service.install(
+            ServiceDefinition(
+                name,
+                (*command, "watch"),
+                str(path),
+                str(home),
+                os.environ.get("PATH", ""),
+                windows_user(os.environ),
+                memory_limit(args.memory_high),
+                memory_limit(args.memory_max),
+            )
+        )
+        print("\n".join((f"installed {name}", *(f"  {note}" for note in notes))))
+        return 0
+    if args.action == "remove":
+        print(f"removed {name}" if service.remove() else f"{name} is not installed")
+        return 0
+    status = service.status()
+    print(f"{name}: {'installed' if status.installed else 'not installed'}")
+    for detail in status.details:
+        print(f"  {detail}")
+    return 0 if status.running else 1
+
+
+def _run_service(args: argparse.Namespace, path: Path, home: Path) -> int:
+    try:
+        return _service(args, path, home)
+    except (ServiceError, ValueError, OSError) as error:
+        print(str(error), file=sys.stderr)
+        return 2
 
 
 def _build_runtime(dry_run: bool) -> RuntimeFactory:
@@ -593,6 +655,21 @@ def _parser() -> argparse.ArgumentParser:
     release.add_argument("--force", action="store_true", help="also another manager's claim")
 
     commands.add_parser("status", help="workers, accounts and claims")
+
+    service = commands.add_parser(
+        "service", help="run the manager as a systemd user unit or a Windows scheduled task"
+    )
+    service.add_argument("action", choices=("install", "remove", "status"))
+    service.add_argument(
+        "--memory-high",
+        default=DEFAULT_MEMORY_HIGH,
+        help="Linux: slow the manager and its agents down above this (default: 70%% of the memory)",
+    )
+    service.add_argument(
+        "--memory-max",
+        default=DEFAULT_MEMORY_MAX,
+        help="Linux: kill the process using the most above this (default: 80%% of the memory)",
+    )
     for command in commands.choices.values():
         # After the command's name too, without overriding one given before it.
         command.add_argument(
@@ -636,12 +713,17 @@ def _run_command(
     host_factory: HostFactory | None,
     runtime_factory: RuntimeFactory | None,
 ) -> int:
+    if args.command == "service" and args.action != "install":
+        return _run_service(args, path, home)  # also with a configuration that is broken
     try:
         config = load(path)
     except ConfigurationError as error:
         for problem in error.problems:
             print(f"{path}: {problem.path}: {problem.message}", file=sys.stderr)
         return 2
+
+    if args.command == "service":
+        return _run_service(args, path, home)
 
     def hosts(repository: str) -> _Host:
         from github_issue_worker.adapters.gh_api import GhApi

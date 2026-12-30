@@ -105,6 +105,9 @@ on a repository that account cannot push to.
   are worked like issues: red CI repaired, review threads answered and resolved, the change finished
   and merged. `issues` and `pullRequests` switch each kind on or off per repository. See
   [Pull requests](#pull-requests).
+- **Fewer conflicts, and those that remain are repaired** — a new issue is started knowing which
+  files the open pull requests touch and may wait for one of them; a pull request that conflicts
+  with its base is repaired, the bottom of a stack first. See [Conflicts](#conflicts).
 - **Automatic triage** — an unlabelled issue gets labels chosen from the repository's existing label
   set; a label it lacks is only created with `createMissingLabels` on.
 - **Spec → scenarios → domain → tests → code** — every issue is worked SDD, BDD, DDD and TDD, in that
@@ -223,6 +226,27 @@ such as the checks of a pull request it did not open.
 startup checks, exactly one poll-and-work pass, and it waits for the work that pass started before
 exiting — it never serves the UI.
 
+`github-issue-worker service install` keeps the manager running without anybody looking after it, on
+Linux as a systemd user unit, on Windows as a scheduled task (F10.7). `service status` shows whether
+it is installed and running (exit code 0 only while it runs), `service remove` stops and removes it.
+The service runs `watch` with the `--config`, `--state-dir`, `--cache-dir` and `--verbose` given to
+`install`; each configuration gets a service of its own. Stop a manager you started by hand first:
+only one runs per configuration, and the service tries again until the other one is gone.
+
+| | Linux: `~/.config/systemd/user/github-issue-worker.service` | Windows: task `github-issue-worker` |
+| --- | --- | --- |
+| Starts | at boot, before you sign in (`install` enables lingering for your account) | when you sign in: `gh` keeps its login in your credential store, which is closed until then |
+| After a crash | again after 30 seconds, without a limit on the number of restarts | again within five minutes, also after you closed its window |
+| Memory of the manager and its agents | slowed down above 70 % of the machine's memory, the largest process killed above 80 %; `--memory-high` and `--memory-max` take `60%`, `12G` or `infinity`. A killed agent does not stop the manager | no limit |
+| Stopping | claims nothing new and waits two minutes for running agents, then ends them; the claims are kept and the next start continues | ends at once; the claims are kept and the next start continues |
+| Log | `journalctl --user -u github-issue-worker` | the task's console window |
+
+`install` writes the current `PATH` into the unit, because a systemd user unit does not see the one
+of your shell: run it from a shell that finds `git`, `gh` and your agents, and again after `PATH`
+changes. Installing again replaces the definition without interrupting a running manager; restart
+the service to apply it. `remove` leaves lingering on, since other services may need it
+(`loginctl disable-linger` turns it off).
+
 `github-issue-worker list` shows each watched repository's last successful poll (UTC, or
 `never polled`), counts by issue lifecycle state, and its current open issues with number, title,
 state and current holder when claimed. It includes queued and remotely worked issues, excludes
@@ -338,6 +362,7 @@ stateDiagram-v2
   Triage --> Split: large, with independent parts
   Split --> Done: every sub-issue completed
   Split --> Queued: trusted comment
+  Triage --> Queued: waits for an open pull request
   Working --> NeedsInput: question or design decision / runTimeout or budget reached
   Working --> Paused: agent hit its usage limit
   Paused --> Working: limit reset, or an idle local worker takes over
@@ -363,7 +388,7 @@ The next worker resumes from the last checkpoint.
 
 | State | Label | Claimed? | What is happening |
 | --- | --- | :---: | --- |
-| Queued | `worker:queued` | no | Waiting for any idle worker that is eligible and available. |
+| Queued | `worker:queued` | no | Waiting for any idle worker that is eligible and available, or for an open pull request it would [conflict](#conflicts) with. |
 | Unserved | `worker:unserved` | no | No known worker matches the issue's routing labels. One comment says which capability is missing. |
 | Triage / Working | `worker:working` | yes | Labelling, then implementing in the worker's worktree. |
 | Paused | `worker:paused` | yes | The worker's agent hit its usage limit, or the machine blocked the run (a `blocked` outcome). It holds the issue and resumes at the reset; a blocked run tries again an hour later, twice as long after each blocked run in a row, at most a day, and limits nobody's account. |
@@ -515,6 +540,35 @@ its thread, resolves the settled ones, and asks every reviewer whose latest verd
 to review again. A thread whose latest comment is the manager's reply waits for its reviewer: it is
 neither given to a worker again nor counted as work until the reviewer answers.
 
+### Conflicts
+
+Many workers in one repository produce pull requests that touch the same files.
+
+**Avoided.** An issue is started with the list of open pull requests and the files each of them
+changes, at most 40 files each; only those from a branch of the repository itself or by a trusted
+author are listed. The understanding run of a new issue may answer that it has to wait for one of
+them (`waitFor` in the outcome). The manager then says so once in the issue, removes the worktree and
+releases the claim; the issue stays `worker:queued` and starts anew, from the base of that moment,
+once that pull request is closed. A trusted comment written meanwhile starts it at once.
+
+**Repaired.** With `pullRequests` on, an open pull request that conflicts with its base is work, also
+when nobody commented, no check failed and it was opened before the watch began. One the manager
+opened for an issue (`worker:awaiting-review`, `worker:failed`) is repaired through that issue. The
+open pull requests are looked at in one request: at the start, when a pull request changed, while
+GitHub still works out whether one conflicts, and every ten minutes, since a push to the base is no
+event.
+
+- The bottom of a stack comes first, then the oldest; one stacked on a conflicting pull request waits
+  until that one is no longer queued or worked.
+- The same head and base are repaired once. A later head or base starts another attempt; after three
+  that did not resolve the conflict the worker asks. A trusted comment starts the count anew, and so
+  does a new head pushed to a pull request that waits for an answer.
+- A question that is already open (`worker:needs-input`) is not overtaken by a moved base.
+- A generated file is never merged by hand: the worker takes either side and runs the repository's
+  own command that generates it.
+- One the [merge train](#merge-trains) has is repaired in the same order, but by the train's rules:
+  its repair rounds are the ones counted there.
+
 ### Merge trains
 
 A repository with a merge train (`.github/workflows/train.yml` of
@@ -566,7 +620,8 @@ Every agent is driven through the same contract, so agents are interchangeable m
   and, when continuing, the journal and the checkpoint it resumes from.
 - **Output:** `.ghiw/outcome.json` in the worktree (`outcome`: `done` / `needs-input` / `impossible`
   / `blocked`, `summary`, `scenarios`, `questions[]` with options and a recommendation, and on a
-  pull request `threads[]`, the answer to each review thread). Questions
+  pull request `threads[]`, the answer to each review thread, and `waitFor`, the open pull request a
+  new issue waits for, else 0). Questions
   go to the issue, so they are about the issue only. A problem of the machine (a missing tool, an
   interpreter on PATH) is `blocked`: it stays in the manager's log and UI, the issue is only
   labelled `worker:paused`, and the run tries again an hour later, doubling the wait after
@@ -722,6 +777,9 @@ The claim's `claim.json` records:
   ]
 }
 ```
+
+Two more fields appear when they apply: `conflictRepair` (`head`, `base`, `attempts`), the last
+attempt to repair a [conflict](#conflicts), and `waitFor`, the pull request a new issue waits for.
 
 `model` is the model the holder runs, so other managers can show it. `runs` lists every finished
 run on the issue, by any manager, appended with a compare-and-swap like every claim write. The
@@ -1252,6 +1310,10 @@ operational items, demonstrated on a real repository. Commits that implement an 
   the parent is labelled `worker:split`, its claim released, and it is closed with a summary once
   every sub-issue is completed (not when one is not planned). Sub-issues are never split again,
   existing ones are reused after a crash, and sequential work is never split.
+- [x] 🟧 **F4.7** An issue is started with the files that open pull requests touch (own branches and
+  trusted authors only). A new issue's understanding run may name one of them in `waitFor`: one
+  comment, claim released, `worker:queued`, and a first run once that pull request is closed or a
+  trusted comment came. A number that is not on the list is sent back.
 
 ### F5 — Workspace
 
@@ -1392,7 +1454,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟧 **F10.6** `status`: this manager's workers with the model each runs on, and its claims
   with the worker's model, and fleet-wide per repository: known managers, claims with holder, step
   and expiry, paused issues with their reset, unserved issues.
-- [ ] 🟧 **F10.7** Service recipes: a systemd user unit and a Windows scheduled task, documented and
+- [x] 🟧 **F10.7** `service install|remove|status`: a systemd user unit with memory limits and
+  lingering, and a Windows scheduled task, started again after a crash and a reboot, documented and
   tested on both.
 - [ ] 🟦 **F10.8** Per-day and per-repository cost ceilings across runs.
 - [ ] 🟦 **F10.9** Container image and recipe for running a manager in the cloud.
@@ -1703,6 +1766,14 @@ operational items, demonstrated on a real repository. Commits that implement an 
   review is missing. A draft is never merged.
 - [x] 🟧 **F16.10** The Issues page lists worked pull requests beside issues, marked as pull
   requests, and the Repositories page edits both switches.
+- [x] 🟥 **F16.11** An open pull request that conflicts with its base is work (`pullRequests` on),
+  without a comment, a failed check or an event of its own; the manager's own through its issue.
+- [x] 🟥 **F16.12** Conflicts are repaired bottom first in a stack, then the oldest first; one stacked
+  on a conflicting pull request waits while that one is queued or worked.
+- [x] 🟥 **F16.13** One repair per head and base, kept in the claim; after three attempts that did
+  not resolve the conflict the worker asks instead of running its agent again.
+- [x] 🟧 **F16.14** A conflict in a generated file is resolved by running the repository's own
+  command that generates it, never by merging it by hand.
 
 ## 🏗️ Architecture
 
@@ -1723,11 +1794,11 @@ src/github_issue_worker/
   adapters/      GitHub REST/GraphQL through `gh api`; git, claims and checkpoints via the git CLI;
                  agents: claude, codex, copilot, antigravity, opencode, command, remote;
                  installations: path, executable, claudecodeportable, claudelocal;
-                 JSON state store; configuration; logging
+                 JSON state store; configuration; logging; systemd unit and scheduled task
   ui/            FastAPI app on the manager's event loop, server-rendered pages, server-sent events,
                  demo scenarios
   cli/           add, remove, list, workers, add-worker, remove-worker, watch, once, work, release,
-                 status, ui --demo
+                 status, service, ui --demo
 
 tests/
   domain + application   state machine, claims, fencing and validity, scheduler, limit handling,

@@ -21,7 +21,12 @@ FAILED_CONCLUSIONS = frozenset(
 
 Eligibility = Literal["work", "ignore", "unserved"]
 Work = Literal[
-    "checks-failed", "changes-requested", "review-threads", "commented", "ready-to-merge"
+    "conflict",
+    "checks-failed",
+    "changes-requested",
+    "review-threads",
+    "commented",
+    "ready-to-merge",
 ]
 
 
@@ -106,11 +111,14 @@ def eligibility(
 
 
 def wanted_work(
-    conclusions: tuple[str | None, ...], review: ReviewFacts, new_input: bool
+    conclusions: tuple[str | None, ...],
+    review: ReviewFacts,
+    new_input: bool,
+    conflict: bool = False,
 ) -> tuple[Work, ...]:
     """What the pull request asks for (F16.2), most urgent first; empty while checks still run
     and nothing else asks. ``None`` is a check that has not finished."""
-    wanted: list[Work] = []
+    wanted: list[Work] = ["conflict"] if conflict else []
     if any(conclusion in FAILED_CONCLUSIONS for conclusion in conclusions):
         wanted.append("checks-failed")
     if review.decision == "CHANGES_REQUESTED":
