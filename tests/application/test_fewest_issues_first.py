@@ -24,7 +24,9 @@ from github_issue_worker.ports.github import GhUnavailable
 from github_issue_worker.ports.repository import Check, PullRequest, ReviewState
 from github_issue_worker.wiring import Runtime
 from tests.application.run_fakes import FakeHost, FakeWorkspace
+from tests.application.test_conflicts import add
 from tests.application.test_manager import ME, OWNER, T0, Fixture, issue, slot
+from tests.application.test_merge_train import RED, handed
 from tests.application.test_repository_fairness import fleet, running, workers
 
 HOUR = timedelta(hours=1)
@@ -336,3 +338,55 @@ def test_given_a_trusted_review_when_threads_are_open_then_the_pull_request_need
     waited(f, "o/r", HOUR)
     f.manager.tick()
     assert current(f) == {("o/r", 9)}
+
+
+# --- together with the conflicts (F16.11, F16.12) and the merge train (F7.9) ---------------------
+
+
+def test_given_a_stack_in_conflict_when_a_worker_is_free_then_its_bottom_goes_first() -> None:
+    f = Fixture([slot("claude")])
+    f.manager.order = "fewest-issues"
+    f.watch.process_backlog = f.watch.pull_requests = True
+    f.host.issues[1] = issue(1, minutes=OLD - 9)
+    add(f, 9)
+    add(f, 8, base="b9")  # stacked on the newer one
+    waited(f, f.watch.name, HOUR)
+    f.manager.spawn = lambda job: None  # the run keeps going
+    f.manager.tick()
+    assert current(f) == {(f.watch.name, 9)}
+    assert f.host.worker_label[8] == "worker:queued"
+    claim = f.store.current(9)
+    assert claim is not None and claim.conflict_repair is not None
+
+
+def test_given_an_own_pull_request_in_conflict_when_all_are_busy_then_it_counts_as_a_repair() -> (
+    None
+):
+    f = Fixture([slot("claude", busy=True)])
+    f.manager.order = "fewest-issues"
+    f.watch.pull_requests = True
+    f.host.issues[1] = issue(1, minutes=OLD)
+    handle = f.coordinator.claim(1, Holder(ME, "claude"), "issue/1-x")
+    assert handle is not None
+    f.coordinator.release(handle, step="awaiting-review")
+    add(f, 9, "issue/1-x")
+    f.manager.tick()
+    (place,) = f.manager.places
+    assert place.number == 1 and "a pull request to repair" in place.reason
+
+
+def test_given_a_red_train_when_the_worker_is_busy_then_the_issue_waits_with_the_trains_label(
+    tmp_path: Path,
+) -> None:
+    f = handed(tmp_path)
+    f.manager.order = "fewest-issues"
+    f.host.checks_of[f.head()] = RED
+    f.manager.workers[0].busy = True
+    f.later()
+    (place,) = f.manager.places
+    assert place.number == 1 and "a pull request to repair" in place.reason
+    assert f.host.worker_label[1] == "worker:train"
+
+    f.manager.workers[0].busy = False
+    f.later()
+    assert len(f.prompts) == 2 and f.step(1) == "train"

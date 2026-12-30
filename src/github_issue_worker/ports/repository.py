@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.pull_request import ReviewActivity
 
@@ -14,6 +15,7 @@ WORKER_LABELS = {
     "worker:paused": ("fbca04", "Paused until the agent's usage limit resets"),
     "worker:needs-input": ("d93f0b", "A question is in the issue"),
     "worker:awaiting-review": ("5319e7", "The pull request waits for a review or required checks"),
+    "worker:train": ("bfd4f2", "The pull request is with the merge train"),
     "worker:failed": ("b60205", "The worker gave up; the last comment says why"),
     "worker:split": ("0e8a16", "Split into sub-issues; closed once every one is completed"),
     "worker:unserved": ("c5def5", "No worker can serve this issue's routing labels"),
@@ -54,6 +56,9 @@ class PullRequest:
     maintainer_can_modify: bool = False
     author: str = ""
     body: str = ""
+    labels: frozenset[str] = frozenset()
+    merge_sha: str = ""
+    """The commit it was merged as; empty while it is not merged."""
 
     def same_repository(self, repository: str) -> bool:
         """Whether its branch lives in ``repository`` itself rather than in a fork."""
@@ -85,6 +90,17 @@ class ReviewState:
     @property
     def newest(self) -> int | None:
         return max((item.id for item in self.activity), default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class TrainStatus:
+    """The merge train's verdict on a head commit: its newest ``train/full`` status."""
+
+    state: str
+    """``pending``, ``success``, ``failure`` or ``error``."""
+    description: str = ""
+    url: str = ""
+    """The workflow run that tested the batch."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +159,10 @@ class RepositoryHost(Protocol):
     def find_pull_request(self, branch: str) -> PullRequest | None: ...
     def create_pull_request(self, branch: str, base: str, title: str, body: str) -> PullRequest: ...
     def pull_request(self, number: int) -> PullRequest: ...
+    def open_pulls(self) -> list[OpenPull]:
+        """Every open pull request, oldest first: whether it conflicts and what it changes."""
+        ...
+
     def review_state(self, number: int) -> ReviewState: ...
     def checks(self, sha: str) -> list[Check]: ...
     def reply_to_thread(self, thread: str, body: str) -> None:
@@ -175,6 +195,31 @@ class RepositoryHost(Protocol):
 
     def pull_requests_for(self, branch: str) -> list[PullRequest]:
         """Every pull request, open or closed, whose head is ``branch``."""
+        ...
+
+    def has_merge_train(self) -> bool:
+        """Whether the default branch has a merge train's workflow (F7.9)."""
+        ...
+
+    def labelled(self, label: str) -> list[Issue]:
+        """Every issue and pull request with ``label``, open or closed."""
+        ...
+
+    def train_batch(self) -> frozenset[int]:
+        """The pull requests the running batch of the merge train contains (F7.10)."""
+        ...
+
+    def train_status(self, sha: str) -> TrainStatus | None: ...
+    def failed_jobs(self, run_url: str) -> list[Check]:
+        """The failed jobs of the workflow run behind ``run_url``; empty when it is none."""
+        ...
+
+    def behind(self, base: str, sha: str) -> bool:
+        """Whether ``base`` has commits ``sha`` lacks."""
+        ...
+
+    def retarget(self, number: int, base: str) -> None:
+        """Let the pull request go into ``base`` instead (F7.11)."""
         ...
 
     def close_issue(self, issue: int) -> None: ...

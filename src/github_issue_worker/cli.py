@@ -487,7 +487,12 @@ def _work(config: Configuration, args: argparse.Namespace, home: Path) -> int:
     comments = tuple(watch.host.comments(number))
     verdict = runtime.run_issue(watch, slot, handle, issue, comments, kind)
     print(f"{repository}#{number}: {verdict.kind} {verdict.detail}")
-    return 0 if verdict.kind in ("merged", "needs-input", "awaiting-review", "paused") else 1
+    return (
+        0
+        if verdict.kind
+        in ("merged", "needs-input", "awaiting-review", "handed-over", "paused", "waiting")
+        else 1
+    )
 
 
 def _build_runtime(dry_run: bool) -> RuntimeFactory:

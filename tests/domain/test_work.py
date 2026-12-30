@@ -125,6 +125,10 @@ def test_a_waiting_issue_waits_for_a_new_trusted_comment(step: str) -> None:
     assert pending_run(context(claim=waiting, comments=(comment(11),))) is RunKind.REWORK
 
 
+def test_an_issue_that_waited_for_a_pull_request_starts_with_a_first_run() -> None:
+    assert pending_run(context(claim=held(ClaimState.RELEASED, step="waiting"))) is RunKind.FIRST
+
+
 def test_own_output_is_never_new_input() -> None:
     marker = comment(11, body="Question for you <!-- ghiw:question -->")
     assert new_input(context(comments=(marker, comment(12), comment(13, STRANGER)))) == (

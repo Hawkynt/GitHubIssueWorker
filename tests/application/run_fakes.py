@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from github_issue_worker.adapters.workspace import CommitInfo, PushRejected
+from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Actor, Comment, Issue
 from github_issue_worker.ports.agents import JOURNAL_FILE, AgentRun, RunReport
 from github_issue_worker.ports.repository import (
@@ -16,6 +17,7 @@ from github_issue_worker.ports.repository import (
     PullRequest,
     RepositoryInfo,
     ReviewState,
+    TrainStatus,
     WaitingRun,
 )
 
@@ -34,6 +36,9 @@ class FakeHost:
     posted: list[tuple[int, str]] = field(default_factory=list)
     pulls: dict[int, PullRequest] = field(default_factory=dict)
     reviews: dict[int, ReviewState] = field(default_factory=dict)
+    listing: list[OpenPull] = field(default_factory=list)
+    """The open pull requests as ``open_pulls`` lists them."""
+    listed: int = 0
     job_logs: dict[int, str] = field(default_factory=dict)
     thread_replies: list[tuple[str, str]] = field(default_factory=list)
     resolved_threads: list[str] = field(default_factory=list)
@@ -65,6 +70,17 @@ class FakeHost:
     link_calls: list[tuple[int, str, str]] = field(default_factory=list)
     link_errors: list[Exception] = field(default_factory=list)
     """Raised by the next ``link_branch`` calls, one each, before anything is linked."""
+    train: bool = False
+    """The default branch has a merge train."""
+    batches: list[frozenset[int]] = field(default_factory=lambda: [frozenset()])
+    """What successive looks find in the running batch; the last answer repeats."""
+    train_statuses: dict[str, TrainStatus] = field(default_factory=dict)
+    run_jobs: dict[str, list[Check]] = field(default_factory=dict)
+    checks_of: dict[str, list[Check]] = field(default_factory=dict)
+    """Checks by head commit; a head without an entry has those of ``check_results``."""
+    outdated: set[str] = field(default_factory=set)
+    """Heads whose base has commits they lack."""
+    retargeted: list[tuple[int, str]] = field(default_factory=list)
     link_listener: Callable[[str, str], None] | None = None
     """Told the branch and commit ``createLinkedBranch`` created on the remote."""
 
@@ -119,14 +135,23 @@ class FakeHost:
 
     def find_pull_request(self, branch: str) -> PullRequest | None:
         for pull in self.pulls.values():
-            if pull.number in self.pull_bodies and self.pull_bodies[pull.number][0] == branch:
+            if (
+                pull.state == "open"
+                and pull.number in self.pull_bodies
+                and self.pull_bodies[pull.number][0] == branch
+            ):
                 return self.pull_request(pull.number)
         return None
 
     def create_pull_request(self, branch: str, base: str, title: str, body: str) -> PullRequest:
         number = len(self.pulls) + 100
         self.pulls[number] = PullRequest(
-            number, self.head_of[branch], f"https://x/pull/{number}", "unknown", title=title
+            number,
+            self.head_of[branch],
+            f"https://x/pull/{number}",
+            "unknown",
+            title=title,
+            body=body,
         )
         self.pull_bodies[number] = (branch, f"{title}\n{body}")
         return self.pulls[number]
@@ -135,6 +160,10 @@ class FakeHost:
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
         branch = self.pull_bodies[number][0]
         return replace(self.pulls[number], mergeable_state=state, head_sha=self.head_of[branch])
+
+    def open_pulls(self) -> list[OpenPull]:
+        self.listed += 1
+        return list(self.listing)
 
     def review_state(self, number: int) -> ReviewState:
         return self.reviews.get(number, ReviewState(""))
@@ -152,6 +181,8 @@ class FakeHost:
         return self.job_logs.get(job, "")
 
     def checks(self, sha: str) -> list[Check]:
+        if sha in self.checks_of:
+            return self.checks_of[sha]
         return self.check_results.pop(0) if len(self.check_results) > 1 else self.check_results[0]
 
     def merge(self, number: int, method: str, sha: str, title: str = "", message: str = "") -> str:
@@ -174,7 +205,32 @@ class FakeHost:
         return [branch for branch in self.remote_branches if branch.startswith(prefix)]
 
     def pull_requests_for(self, branch: str) -> list[PullRequest]:
-        return list(self.branch_pulls.get(branch, []))
+        return [
+            *self.branch_pulls.get(branch, []),
+            *(self.pulls[n] for n, (head, _) in self.pull_bodies.items() if head == branch),
+        ]
+
+    def has_merge_train(self) -> bool:
+        return self.train
+
+    def labelled(self, label: str) -> list[Issue]:
+        return [self.issue(n) for n, worn in self.worker_label.items() if worn == label]
+
+    def train_batch(self) -> frozenset[int]:
+        return self.batches.pop(0) if len(self.batches) > 1 else self.batches[0]
+
+    def train_status(self, sha: str) -> TrainStatus | None:
+        return self.train_statuses.get(sha)
+
+    def failed_jobs(self, run_url: str) -> list[Check]:
+        return self.run_jobs.get(run_url, [])
+
+    def behind(self, base: str, sha: str) -> bool:
+        return sha in self.outdated
+
+    def retarget(self, number: int, base: str) -> None:
+        self.retargeted.append((number, base))
+        self.pulls[number] = replace(self.pulls[number], base_ref=base)
 
     def close_issue(self, issue: int) -> None:
         self.closed.append(issue)
@@ -215,6 +271,7 @@ class FakeWorkspace:
     local: dict[int, str] = field(default_factory=dict)
     """Worktrees on this machine: issue to branch."""
     rebase_ok: bool = True
+    taken_up: list[str] = field(default_factory=list)
     merged_in: list[str] = field(default_factory=list)
     ff_pushes: list[str] = field(default_factory=list)
     ff_targets: list[str] = field(default_factory=list)
@@ -259,6 +316,9 @@ class FakeWorkspace:
 
     def fork_point(self, worktree: Path, base: str) -> str:
         return "base"
+
+    def take_up(self, worktree: Path, branch: str) -> None:
+        self.taken_up.append(branch)
 
     def rebase(self, worktree: Path, base: str) -> bool:
         return self.rebase_ok

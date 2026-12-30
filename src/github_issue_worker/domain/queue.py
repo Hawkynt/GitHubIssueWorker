@@ -50,7 +50,7 @@ class Waiting:
     open_issues: int
     """The repository's open issues, without those a worker never touches."""
     repair: bool = False
-    """A pull request with red checks, requested changes or open review threads."""
+    """A pull request with a conflict, red checks, requested changes or open review threads."""
     written: datetime | None = None
     """When a trusted person wrote what it waits with; None when nobody did."""
 
