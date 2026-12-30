@@ -305,6 +305,12 @@ class Workspace:
             raise WorkspaceError(f"git push failed: {output.strip()}")
         return self.head(worktree)
 
+    def take_up(self, worktree: Path, branch: str) -> None:
+        """Fast-forward to what others pushed to ``branch`` since this worktree was left, such as
+        regenerated files or the merge train's own merge commits. A diverged branch stays."""
+        self._git(worktree, "fetch", "--quiet", "origin")
+        self._try(worktree, "merge", "--quiet", "--ff-only", f"origin/{branch}")
+
     def rebase(self, worktree: Path, base: str) -> bool:
         """Rebase onto the freshly fetched ``base``. A conflict is aborted and reported as False."""
         self._git(worktree, "fetch", "--quiet", "origin")

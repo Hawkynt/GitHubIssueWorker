@@ -715,3 +715,132 @@ def test_given_dry_run_when_a_review_thread_is_answered_and_resolved_then_nothin
     assert "graphql addPullRequestReviewThreadReply" in caplog.text
     assert "graphql resolveReviewThread" in caplog.text
     assert '"thread": "T1"' in caplog.text
+
+
+def test_open_issues_are_counted_without_the_skipped_ones_in_one_request() -> None:
+    # F3.10; the answer's shape as GitHub sends it
+    counted = {"issues": {"totalCount": 1500}, "skipped": {"totalCount": 40}}
+    gh, api = host({("POST", "graphql"): {"data": {"repository": counted}}})
+    assert gh.open_issue_count() == 1460
+    ((_, _, sent),) = api.calls
+    assert sent["variables"]["skip"] == ["worker:skip"]
+
+
+def test_counting_the_issues_of_a_repository_that_is_gone_fails() -> None:
+    gh, _ = host({("POST", "graphql"): {"data": {"repository": None}}})
+    with pytest.raises(GitHubError):
+        gh.open_issue_count()
+
+
+def test_open_pull_requests_are_listed_with_their_conflicts_and_files_page_by_page() -> None:
+    def node(number: int, mergeable: str, **changes: object) -> dict[str, object]:
+        return {
+            "number": number,
+            "title": f"Change {number}",
+            "mergeable": mergeable,
+            "isCrossRepository": False,
+            "headRefName": f"b{number}",
+            "headRefOid": f"h{number}",
+            "baseRefName": "main",
+            "baseRef": {"target": {"oid": "m1"}},
+            "author": {"login": "Hawkynt"},
+            "files": {"totalCount": 3, "nodes": [{"path": "a.py"}, {"path": "b.py"}]},
+            **changes,
+        }
+
+    pages = [
+        ([node(7, "CONFLICTING"), node(8, "MERGEABLE")], True),
+        (
+            [node(9, "UNKNOWN", author=None, baseRef=None, files=None, isCrossRepository=True)],
+            False,
+        ),
+    ]
+    asked: list[object] = []
+
+    class Pages:
+        def request(self, method: str, path: str, **sent: Any) -> Response:
+            asked.append(sent["body"]["variables"]["after"])
+            nodes, more = pages[len(asked) - 1]
+            info = {"hasNextPage": more, "endCursor": "c1"}
+            pulls = {"pageInfo": info, "nodes": nodes}
+            return Response(200, {}, {"data": {"repository": {"pullRequests": pulls}}})
+
+    first, second, third = GitHubHost(Pages(), REPO).open_pulls()  # type: ignore[arg-type]
+    assert asked == [None, "c1"]
+    assert (first.conflict, second.conflict, third.conflict) == (True, False, None)
+    assert (first.head_ref, first.head_sha, first.base_ref, first.base_sha) == (
+        "b7",
+        "h7",
+        "main",
+        "m1",
+    )
+    assert first.files == ("a.py", "b.py") and first.file_count == 3 and first.same_repository
+    assert third.base_sha == "" and third.author == "" and not third.same_repository
+
+
+# --- F7.9 to F7.12: the merge train ------------------------------------------------------------
+
+
+def test_a_repository_has_a_merge_train_when_the_default_branch_has_its_workflow() -> None:
+    path = f"repos/{REPO}/contents/.github/workflows/train.yml"
+    assert host({("GET", path): {"name": "train.yml"}})[0].has_merge_train()
+    assert not host({("GET", path): GitHubError(404, "Not Found")})[0].has_merge_train()
+    with pytest.raises(GitHubError):
+        host({("GET", path): GitHubError(502, "Bad Gateway")})[0].has_merge_train()
+
+
+def test_the_running_batch_is_read_from_the_commits_of_the_train_branch() -> None:
+    compare = f"repos/{REPO}/compare/main...merge-train"
+    info = {("GET", f"repos/{REPO}"): {"default_branch": "main"}}
+    cars = [
+        {"commit": {"message": f"+ x (#{n})\n\nMerge-Train-Pull: {n}\nMerge-Train-Head: a\n"}}
+        for n in (7, 9)
+    ]
+    assert host({**info, ("GET", compare): {"commits": cars}})[0].train_batch() == {7, 9}
+    gone = host({**info, ("GET", compare): GitHubError(404, "Not Found")})[0]
+    assert gone.train_batch() == frozenset()
+
+
+def test_the_newest_train_status_decides() -> None:
+    path = f"repos/{REPO}/commits/abc/statuses"
+    listed = [
+        {"context": "other", "state": "success"},
+        {"context": "train/full", "state": "failure", "description": "red", "target_url": "u"},
+        {"context": "train/full", "state": "pending"},
+    ]
+    status = host({("GET", path): listed})[0].train_status("abc")
+    assert status is not None
+    assert (status.state, status.description, status.url) == ("failure", "red", "u")
+    assert host({("GET", path): []})[0].train_status("abc") is None
+
+
+def test_the_failed_jobs_of_a_train_run_are_found_by_its_link() -> None:
+    jobs = [
+        {"id": 1, "name": "ubuntu", "status": "completed", "conclusion": "success"},
+        {"id": 2, "name": "windows", "status": "completed", "conclusion": "failure"},
+        {"id": 3, "name": "late", "status": "in_progress", "conclusion": None},
+    ]
+    gh, _ = host({("GET", f"repos/{REPO}/actions/runs/77/jobs"): {"jobs": jobs}})
+    found = gh.failed_jobs(f"https://github.com/{REPO}/actions/runs/77")
+    assert [(job.name, job.id) for job in found] == [("windows", 2)]
+    assert gh.failed_jobs("https://example.org/elsewhere") == []
+
+
+def test_a_listed_pull_request_shows_that_it_was_merged() -> None:
+    pull = {
+        "number": 5,
+        "head": {"sha": "a", "ref": "x"},
+        "state": "closed",
+        "merged_at": "2026-10-30T10:00:00Z",
+        "labels": [{"name": "needs-rebase"}],
+    }
+    gh, _ = host({("GET", f"repos/{REPO}/pulls"): [pull]})
+    (found,) = gh.pull_requests_for("x")
+    assert found.merged and found.labels == {"needs-rebase"}
+
+
+def test_a_stacked_pull_request_is_moved_and_its_distance_read() -> None:
+    gh, api = host({("GET", f"repos/{REPO}/compare/main...abc"): {"behind_by": 2}})
+    assert gh.behind("main", "abc")
+    gh.retarget(5, "main")
+    assert api.calls[-1] == ("PATCH", f"repos/{REPO}/pulls/5", {"base": "main"})

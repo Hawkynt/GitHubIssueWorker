@@ -55,14 +55,28 @@ HELP: dict[str, str] = {
     "fleet.checkpointInterval": "How often a running issue is checkpointed.",
     "fleet.releaseBrokenAfter": "How long a broken worker may keep its issue.",
     "fleet.maxTakeovers": "Takeovers with no run ending in between before an issue fails.",
+    "fleet.order": (
+        "weight: repositories share the workers by priority. fewest-issues: those with few open "
+        "issues and long waits go first."
+    ),
     "fleet.stopClaimingAt": "Usage share at which a worker takes no new issue.",
     "fleet.localHandOff": "On a usage limit, let an idle worker of this machine continue.",
     "fleet.handOffWhenPausedLongerThan": "Hand a paused issue to other machines after this.",
     "defaults.mode": "all: every trusted issue. labeled: only issues labelled worker.",
     "defaults.baseBranch": "Branch work starts from and merges into. Default: the repository's.",
-    "defaults.mergeMethod": "Used when the repository allows it.",
+    "defaults.mergeMethod": (
+        "squash, merge, rebase: used when the repository allows it. train: hand the pull request "
+        "to the merge train. auto: train where the repository has one, else squash."
+    ),
     "defaults.ciRepairAttempts": "Rounds of fixing red CI before asking.",
     "defaults.processBacklog": "Also work issues that were open before the repository was added.",
+    "defaults.backlogLimit": (
+        "How many of those are queued or in work at once on this manager. Empty: all of them."
+    ),
+    "defaults.backlogLabels": "Only backlog issues with all of these labels.",
+    "defaults.backlogExcludeLabels": (
+        "No backlog issue with any of these labels, e.g. status:blocked, type:epic, roadmap."
+    ),
     "defaults.createMissingLabels": "Let triage create labels the repository does not have.",
     "defaults.maxActiveIssuesPerRepository": (
         "Soft limit of live working and paused claims across all machines, including grace."

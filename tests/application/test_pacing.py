@@ -10,7 +10,9 @@ from github_issue_worker.application.issue_run import Verdict
 from github_issue_worker.application.pacing import AccountPace, Pacer
 from github_issue_worker.domain.quota import Pace, QuotaReading
 from github_issue_worker.domain.work import RunKind
+from tests.application.test_fewest_issues_first import current, fewest
 from tests.application.test_manager import T0, Fixture, Recorded, issue, slot
+from tests.application.test_repository_fairness import workers
 from tests.fakes import FakeClock
 
 RESET = T0 + timedelta(days=5)
@@ -127,3 +129,28 @@ def test_given_low_memory_then_a_held_issue_keeps_its_claim_and_continues_later(
     low = False
     f.manager.tick()
     assert f.runs[-1] == Recorded("one", 1, RunKind.CONTINUATION)
+
+
+def test_given_fewest_issues_first_then_the_limit_of_the_account_still_counts() -> None:
+    f, _, jobs = fewest([slot("one"), slot("two"), slot("three")], {"o/few": 1, "o/many": 9})
+    f.manager.worker_limit = lambda account: 1
+    f.manager.tick()
+    assert current(f) == {("o/few", 1)}
+
+    jobs.pop(0)()
+    f.manager.tick()
+    assert len(current(f)) == 1
+
+
+def test_given_fewest_issues_first_and_low_memory_then_nothing_starts_until_there_is_enough() -> (
+    None
+):
+    f, _, _ = fewest(workers(1), {"o/few": 1, "o/many": 9})
+    low = True
+    f.manager.memory_low = lambda: low
+    f.manager.tick()
+    assert current(f) == set()
+    assert f.manager.places[0].repository == "o/few"
+    low = False
+    f.manager.tick()
+    assert current(f) == {("o/few", 1)}

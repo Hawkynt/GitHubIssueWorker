@@ -146,7 +146,11 @@ def create_app(backend: Backend) -> FastAPI:
     @app.get("/settings", response_class=HTMLResponse)
     def settings(notice: str = "") -> str:
         return pages.settings_page(
-            backend.snapshot().manager_id, backend.config(), notice, paused=backend.paused()
+            backend.snapshot().manager_id,
+            backend.config(),
+            notice,
+            paused=backend.paused(),
+            draining=backend.draining(),
         )
 
     @app.get("/events", response_class=PlainTextResponse)
@@ -190,6 +194,7 @@ def create_app(backend: Backend) -> FastAPI:
                     error_paths=paths,
                     submitted=submitted,
                     paused=backend.paused(),
+                    draining=backend.draining(),
                 ),
                 status_code=422,
             )
@@ -301,6 +306,7 @@ def create_app(backend: Backend) -> FastAPI:
             None,
             backend.detect_workers(),
             paused=backend.paused(),
+            draining=backend.draining(),
             root=root.strip(),
             profiles=backend.portable_profiles(root.strip()) if root.strip() else None,
             notice=notice,
@@ -381,6 +387,7 @@ def create_app(backend: Backend) -> FastAPI:
                     backend.detect_workers(),
                     problems,
                     paused=backend.paused(),
+                    draining=backend.draining(),
                 ),
                 422,
             )
@@ -393,7 +400,11 @@ def create_app(backend: Backend) -> FastAPI:
         if worker is None:
             return back("/")
         return pages.worker_page(
-            backend.snapshot().manager_id, config, worker, paused=backend.paused()
+            backend.snapshot().manager_id,
+            config,
+            worker,
+            paused=backend.paused(),
+            draining=backend.draining(),
         )
 
     @app.post("/workers/{name}", response_class=HTMLResponse, response_model=None)
@@ -420,6 +431,7 @@ def create_app(backend: Backend) -> FastAPI:
                     None,
                     problems,
                     paused=backend.paused(),
+                    draining=backend.draining(),
                 ),
                 422,
             )
@@ -448,6 +460,13 @@ def create_app(backend: Backend) -> FastAPI:
     def resume_all(request: Request) -> RedirectResponse:
         backend.set_paused(False)
         return back(referred(request), "Resumed: issues are claimed and worked again.")
+
+    @app.post("/drain", response_class=HTMLResponse)
+    def drain() -> str:
+        # The answer itself, no redirect: a manager with nothing to finish is gone before the
+        # browser could follow one.
+        backend.drain()
+        return pages.draining_page(backend.snapshot())
 
     @app.post("/workers/{name}/pause")
     def pause_worker(name: str, request: Request) -> RedirectResponse:
@@ -512,6 +531,7 @@ def create_app(backend: Backend) -> FastAPI:
                 backend.pull_request(repository, number),
                 problems=problems,
                 paused=snapshot.paused,
+                draining=snapshot.draining,
             ),
             status,
         )
@@ -532,6 +552,7 @@ def create_app(backend: Backend) -> FastAPI:
             backend.pull_request(repository, number),
             notice,
             paused=snapshot.paused,
+            draining=snapshot.draining,
         )
 
     @app.post("/issues/{owner}/{name}/{number}/skip", response_model=None)

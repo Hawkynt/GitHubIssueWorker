@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.work import RunKind
 
@@ -107,7 +108,8 @@ Write `.ghiw/outcome.json`, following the JSON schema in `.ghiw/outcome.schema.j
 - `subIssues`: an empty list;
 - `threads`: on a pull request, one entry for every unresolved review thread listed below, by its
   id: the `reply` posted to it (what you changed, or why you did not), and `resolved` true when your
-  change settles it; otherwise an empty list.
+  change settles it; otherwise an empty list;
+- `waitFor`: 0.
 """
 
 
@@ -132,8 +134,29 @@ Write `.ghiw/outcome.json` following `.ghiw/outcome.schema.json`:
 - `labels`: see below, otherwise an empty list;
 - `questions`: for `needs-input`, otherwise an empty list;
 - `subIssues`: {sub_issues};
-- `threads`: an empty list.
+- `threads`: an empty list;
+- `waitFor`: {wait_for}.
 """
+
+WAIT = """\
+## Waiting for an open pull request
+
+If this issue has to change the same parts of the same files as one of the open pull requests listed
+above, so that the two would conflict, or if it builds on one of them, answer `done` with `waitFor`
+set to that pull request's number and the reason in `summary`. The issue then returns to the queue
+and is started again once that pull request is closed. A shared file alone is no reason: changes in
+different places merge by themselves. Otherwise `waitFor` is 0.
+"""
+
+
+def _open_pulls(pulls: Iterable[OpenPull]) -> list[str]:
+    lines = []
+    for pull in pulls:
+        more = pull.file_count - len(pull.files)
+        files = ", ".join(pull.files) + (f" and {more} more" if more > 0 else "")
+        lines.append(f"- #{pull.number} {pull.title}: {files}")
+    return lines
+
 
 SPLIT = """\
 ## Splitting a large issue
@@ -159,8 +182,11 @@ def build_prompt(
     understanding: str | None = None,
     phase: str = "implement",
     may_split: bool = False,
+    open_pulls: Iterable[OpenPull] = (),
+    may_wait: bool = False,
 ) -> str:
-    """``may_split`` offers the understanding run to split the issue into sub-issues (F4.6)."""
+    """``may_split`` offers the understanding run to split the issue into sub-issues (F4.6), and
+    ``may_wait`` to put it off until one of ``open_pulls`` is closed (F4.7)."""
     parts = [
         f"# Issue #{issue.number} of {repository}: {issue.title}",
         "",
@@ -188,11 +214,31 @@ def build_prompt(
             "",
             understanding.strip(),
         ]
+    listed = _open_pulls(open_pulls)
+    if listed:
+        parts += [
+            "",
+            "## Open pull requests",
+            "",
+            "Others are changing these files right now. Where you have the choice, keep out of "
+            "them, and keep what you must change there small, so that the branches still merge.",
+            "",
+            *listed,
+        ]
     if phase == "understand":
         offer = "the parts of a split, see below, otherwise an empty list"
-        parts += ["", UNDERSTAND.format(sub_issues=offer if may_split else "an empty list")]
+        wait = "the number of the open pull request to wait for, see below, otherwise 0"
+        parts += [
+            "",
+            UNDERSTAND.format(
+                sub_issues=offer if may_split else "an empty list",
+                wait_for=wait if may_wait else "0",
+            ),
+        ]
         if may_split:
             parts.append(SPLIT)
+        if may_wait:
+            parts.append(WAIT)
     else:
         parts += ["", CONTRACT]
     if choices:

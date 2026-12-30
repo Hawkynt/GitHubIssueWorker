@@ -483,3 +483,26 @@ def test_given_a_dry_run_when_a_checkpoint_is_taken_then_nothing_is_pushed_and_i
     assert snapshot
     assert _remote_refs(remote) == before
     assert "dry run, not written: push" in caplog.text and "refs/ghiw/wip/42" in caplog.text
+
+
+def test_commits_others_pushed_are_taken_up_and_a_diverged_branch_stays(
+    workspace: Workspace, tmp_path: Path
+) -> None:
+    # F7.9: the screenshot job or the merge train may push while no worker holds the issue.
+    tree = workspace.worktree(REPO, 42, "issue/42-retry", "main")
+    commit(tree, "+ retry")
+    workspace.push(REPO, tree, "issue/42-retry", None)
+    seed = tmp_path / "seed"
+    git("fetch", "-q", "origin", cwd=seed)
+    git("checkout", "-q", "issue/42-retry", cwd=seed)
+    pushed = commit(seed, "* screenshots", "shot.txt")
+    git("push", "-q", "origin", "HEAD", cwd=seed)
+
+    workspace.take_up(tree, "issue/42-retry")
+    assert workspace.head(tree) == pushed
+
+    own = commit(tree, "+ more", "more.txt")
+    commit(seed, "* other screenshots", "shot.txt")
+    git("push", "-q", "origin", "HEAD", cwd=seed)
+    workspace.take_up(tree, "issue/42-retry")
+    assert workspace.head(tree) == own

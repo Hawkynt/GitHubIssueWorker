@@ -32,6 +32,10 @@ class WorkspacePort(Protocol):
         """The base commit the branch started from, which the remote already has."""
         ...
 
+    def take_up(self, worktree: Path, branch: str) -> None:
+        """Fast-forward to what others pushed to ``branch``; a branch that diverged stays."""
+        ...
+
     def rebase(self, worktree: Path, base: str) -> bool: ...
     def merge_in(self, worktree: Path, base: str, message: str) -> bool:
         """Merge the fetched ``base`` into the branch; False, aborted, on a conflict."""

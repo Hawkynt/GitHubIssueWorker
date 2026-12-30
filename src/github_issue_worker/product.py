@@ -11,6 +11,9 @@ NAME = "GitHubIssueWorker"
 DISTRIBUTION = "github-issue-worker"
 """The name the package is installed under."""
 
+REPOSITORY = "Hawkynt/GitHubIssueWorker"
+"""Where its nightlies are published."""
+
 MARKER_PREFIX = "<!-- ghiw:"
 """Prefix of the hidden HTML marker the worker puts into every comment it writes, so that it never
 mistakes its own comments for new input."""

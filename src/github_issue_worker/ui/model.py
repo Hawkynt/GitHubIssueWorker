@@ -108,6 +108,10 @@ class IssueView:
     paused_until: datetime | None = None
     pull_request: bool = False
     """An open pull request somebody else opened, worked like an issue (F16.10)."""
+    place: int | None = None
+    """Its place in the queue, 1 is next; None when it waits for no worker (F3.11)."""
+    place_reason: str = ""
+    """Why it stands there."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +126,8 @@ class Snapshot:
     """Each account's usage state, its reset and the issues waiting on it (F13.7)."""
     paused: bool = False
     """The whole manager is paused (F10.10)."""
+    draining: bool = False
+    """The manager finishes its running work and exits (F10.11)."""
 
 
 LOG_TAIL = 200
@@ -189,6 +195,12 @@ class Backend(Protocol):
         ...
 
     def set_paused(self, paused: bool) -> None: ...
+
+    def draining(self) -> bool:
+        """Whether the manager starts nothing new and exits after its running work (F10.11)."""
+        ...
+
+    def drain(self) -> None: ...
 
     def portable_profiles(self, root: str) -> list[dict[str, object]]:
         """Every profile of the ClaudeCodePortable folder ``root``, each a proposed worker with
