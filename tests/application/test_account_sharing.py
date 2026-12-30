@@ -16,6 +16,7 @@ from github_issue_worker.domain.presence import AccountPresence
 from github_issue_worker.domain.quota import Pace, QuotaReading
 from github_issue_worker.domain.work import RunKind
 from tests.application.test_manager import T0, Fixture, Recorded, issue, slot
+from tests.application.test_merge_train import handed, reject
 from tests.fakes import FakeClock, InMemoryPresence
 
 RESET = T0 + timedelta(days=5)
@@ -311,6 +312,17 @@ def test_given_no_reservation_then_the_issue_queues_and_nothing_is_claimed() -> 
     f.manager.reserve = lambda account: account == "b"
     f.manager.tick()
     assert f.runs == [Recorded("other", 1, RunKind.FIRST)]
+
+
+def test_given_no_reservation_then_an_issue_at_the_train_keeps_its_label(tmp_path: Path) -> None:
+    f = handed(tmp_path)
+    f.manager.reserve = lambda account: False
+    reject(f)
+    f.later()
+    assert len(f.prompts) == 1 and f.host.worker_label[1] == "worker:train"
+    f.manager.reserve = lambda account: True
+    f.later()
+    assert len(f.prompts) == 2
 
 
 def test_accounts_are_exchanged_only_through_repositories_with_confirmed_access() -> None:

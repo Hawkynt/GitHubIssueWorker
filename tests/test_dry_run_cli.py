@@ -27,6 +27,7 @@ COMMANDS = [
     ["work", "o/r#1"],
     ["release", "o/r#1"],
     ["status"],
+    ["service", "install"],
 ]
 
 

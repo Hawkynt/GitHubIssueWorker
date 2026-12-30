@@ -12,9 +12,36 @@ from github_issue_worker.adapters.control import (
     ControlLease,
     ControlServer,
     remove_or_request,
+    request_drain,
 )
 
 pytestmark = pytest.mark.os_integration
+
+
+def no_drain() -> None:
+    pytest.fail("nobody asked for a drain")
+
+
+def test_given_a_running_manager_when_a_drain_is_requested_then_only_the_right_token_drains(
+    tmp_path: Path,
+) -> None:
+    drained: list[bool] = []
+    config = tmp_path / "config.json"
+    descriptor = tmp_path / "control.json"
+    with ControlServer(
+        tmp_path, config, lambda repo: pytest.fail("removed"), lambda: drained.append(True)
+    ):
+        request_drain(tmp_path, config)
+        assert drained == [True]
+        with pytest.raises(ControlError, match="configuration"):
+            request_drain(tmp_path, tmp_path / "different.json")
+        data = json.loads(descriptor.read_text(encoding="utf-8"))
+        descriptor.write_text(json.dumps({**data, "token": "incorrect"}), encoding="utf-8")
+        with pytest.raises(ControlError, match="403"):
+            request_drain(tmp_path, config)
+    assert drained == [True]
+    with pytest.raises(ControlError, match="retry"):
+        request_drain(tmp_path, config)
 
 
 def test_offline_removal_runs_directly_and_a_stale_descriptor_is_harmless(tmp_path: Path) -> None:
@@ -29,7 +56,7 @@ def test_offline_removal_runs_directly_and_a_stale_descriptor_is_harmless(tmp_pa
 def test_live_removal_is_authenticated_and_acknowledged_before_returning(tmp_path: Path) -> None:
     calls = []
     config = tmp_path / "config.json"
-    with ControlLease(tmp_path), ControlServer(tmp_path, config, lambda repo: calls.append(repo)):
+    with ControlLease(tmp_path), ControlServer(tmp_path, config, calls.append, no_drain):
         remove_or_request(
             tmp_path, config, "o/r", lambda: pytest.fail("live manager must own removal")
         )
@@ -48,7 +75,7 @@ def test_live_failure_and_configuration_mismatch_never_fall_back_offline(tmp_pat
         raise ValueError("checkpoint unavailable")
 
     config = tmp_path / "config.json"
-    with ControlLease(tmp_path), ControlServer(tmp_path, config, fail):
+    with ControlLease(tmp_path), ControlServer(tmp_path, config, fail, no_drain):
         with pytest.raises(ControlError, match="checkpoint unavailable"):
             remove_or_request(tmp_path, config, "o/r", lambda: pytest.fail("unsafe fallback"))
         with pytest.raises(ControlError, match="configuration"):

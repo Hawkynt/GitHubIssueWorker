@@ -73,6 +73,7 @@ from github_issue_worker.ports.agents import (
 )
 from github_issue_worker.ports.claims import ClaimStore
 from github_issue_worker.ports.presence import PresenceStore
+from github_issue_worker.ports.repository import RepositoryHost
 
 log = logging.getLogger(__name__)
 
@@ -117,6 +118,10 @@ class RepositoryRun:
     create_missing_labels: bool = False
 
     @property
+    def merge_train(self) -> bool:
+        return self.merge_method in ("train", "auto")
+
+    @property
     def gate(self) -> CommitGate:
         return CommitGate(
             forbidden_words=self.forbidden_words, max_prose_lines=self.max_prose_lines
@@ -143,6 +148,14 @@ def repository_run(config: Configuration, repository: RepositorySettings) -> Rep
         split_issues=bool(pick("split_issues")),
         create_missing_labels=bool(pick("create_missing_labels")),
     )
+
+
+def merge_method(wanted: str, allowed: tuple[str, ...], host: RepositoryHost) -> str:
+    """How a repository's pull requests are merged: ``train`` by its merge train, else the method
+    the repository allows (F7.6, F7.9)."""
+    if wanted == "auto":
+        wanted = "train" if host.has_merge_train() else "squash"
+    return wanted if wanted == "train" or wanted in allowed else allowed[0]
 
 
 def make_adapter(
@@ -347,6 +360,7 @@ class Runtime:
                 ClaimPolicy(fleet.claim_validity, fleet.claim_grace, fleet.max_takeovers),
             )
             host = GitHubHost(self.api, name, dry_run=self.dry_run)
+            run = repository_run(self.config, settings)
             watch = RepositoryWatch(
                 name=name,
                 host=host,
@@ -361,7 +375,9 @@ class Runtime:
                     if settings.process_backlog is not None
                     else self.config.defaults.process_backlog
                 ),
-                settings=repository_run(self.config, settings),
+                settings=run,
+                merge_train=run.merge_train,
+                base_branch=run.base_branch,
                 max_active_issues_per_repository=(
                     settings.max_active_issues_per_repository
                     if settings.max_active_issues_per_repository is not None
@@ -390,9 +406,7 @@ class Runtime:
         if isinstance(adapter, ObservableAgent) and slot.worked is None:
             slot.worked = False
         info = watch.host.info()
-        method = (
-            run.merge_method if run.merge_method in info.merge_methods else info.merge_methods[0]
-        )
+        method = merge_method(run.merge_method, info.merge_methods, watch.host)
 
         def wait(seconds: float) -> None:
             watch.stopping.wait(seconds)
@@ -670,12 +684,15 @@ class Runtime:
                 self.watches.pop(name, None)
         self.config = config
         manager.trusted_users = tuple(config.trusted_users)
+        manager.order = config.fleet.order
         manager.manager_tags = frozenset(config.manager.tags)
 
         for name, settings in wanted.items():
             if name in self.watches:
                 watch = self.watches[name]
-                watch.settings = repository_run(config, settings)
+                run = repository_run(config, settings)
+                watch.settings = run
+                watch.merge_train, watch.base_branch = run.merge_train, run.base_branch
                 watch.mode = settings.mode or config.defaults.mode
                 watch.issues = _switch(settings.issues, config.defaults.issues)
                 watch.process_backlog = _switch(
@@ -832,11 +849,13 @@ class Runtime:
             spawn=lambda job: threading.Thread(target=job, daemon=True).start(),
             on_finished=self.record,
             sweep=self._sweep,
+            clean=lambda watch, issue, branch: self.workspace.remove(watch.name, issue, branch),
             refresh_workers=self.refresh_workers,
             refresh_accounts=self.refresh_accounts,
             worker_limit=self.worker_limit,
             reserve=self.reserve_worker,
             memory_low=self.memory_low,
+            order=self.config.fleet.order,
             paused=self.state.paused,
         )
 
