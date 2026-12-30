@@ -23,6 +23,7 @@ OUTCOME_SCHEMA: dict[str, Any] = {
         "restatement",
         "subIssues",
         "threads",
+        "waitFor",
     ],
     "properties": {
         "outcome": {"type": "string", "enum": list(_KINDS)},
@@ -30,6 +31,7 @@ OUTCOME_SCHEMA: dict[str, Any] = {
         "scenarios": {"type": "array", "items": {"type": "string"}},
         "labels": {"type": "array", "items": {"type": "string"}},
         "restatement": {"type": "string"},
+        "waitFor": {"type": "integer"},
         "questions": {
             "type": "array",
             "items": {
@@ -118,6 +120,8 @@ class Outcome:
     """Independent parts the understanding run split a large issue into (F4.6); empty: no split."""
     threads: tuple[ThreadAnswer, ...] = ()
     """On a pull request, the answer to each unresolved review thread it was given (F16.8)."""
+    wait_for: int | None = None
+    """The open pull request a new issue has to wait for (F4.7); 0 in the file means none."""
 
     @staticmethod
     def parse(text: str) -> Outcome:
@@ -168,6 +172,9 @@ class Outcome:
         )
         if any(not answer.id or not answer.reply for answer in threads):
             raise OutcomeError("every thread answer needs the thread's id and a reply")
+        wait_for = data.get("waitFor") or 0
+        if type(wait_for) is not int or wait_for < 0:
+            raise OutcomeError("waitFor must be the number of a pull request, or 0")
         return Outcome(
             kind=kind,
             summary=summary,
@@ -177,4 +184,5 @@ class Outcome:
             restatement=str(data.get("restatement") or "").strip(),
             sub_issues=sub_issues,
             threads=threads,
+            wait_for=wait_for or None,
         )

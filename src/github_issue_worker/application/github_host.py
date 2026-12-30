@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 from github_issue_worker.application.dry_run import would
 from github_issue_worker.application.poller import parse_comment, parse_issue
+from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.pull_request import ReviewActivity
 from github_issue_worker.ports.github import GitHubApi, GitHubError, Response, next_link
@@ -89,6 +90,43 @@ def _activity(node: dict[str, Any]) -> ReviewActivity:
         own=MARKER_PREFIX in str(node.get("body") or ""),
         state=str(node.get("state") or ""),
         body=str(node.get("body") or ""),
+    )
+
+
+OPEN_PULLS = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(
+      states: OPEN, first: 50, after: $after, orderBy: {field: CREATED_AT, direction: ASC}
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title mergeable isCrossRepository headRefName headRefOid baseRefName
+        baseRef { target { oid } }
+        author { login }
+        files(first: 40) { totalCount nodes { path } }
+      }
+    }
+  }
+}
+"""
+_CONFLICTS = {"CONFLICTING": True, "MERGEABLE": False}
+
+
+def _open_pull(node: dict[str, Any]) -> OpenPull:
+    files = node.get("files") or {}
+    return OpenPull(
+        number=int(node["number"]),
+        head_ref=str(node["headRefName"]),
+        head_sha=str(node["headRefOid"]),
+        base_ref=str(node["baseRefName"]),
+        base_sha=str(((node.get("baseRef") or {}).get("target") or {}).get("oid") or ""),
+        conflict=_CONFLICTS.get(str(node.get("mergeable"))),
+        same_repository=not node.get("isCrossRepository"),
+        title=str(node.get("title") or ""),
+        author=str((node.get("author") or {}).get("login") or ""),
+        files=tuple(str(file["path"]) for file in files.get("nodes") or []),
+        file_count=int(files.get("totalCount") or 0),
     )
 
 
@@ -339,6 +377,21 @@ class GitHubHost:
 
     def pull_request(self, number: int) -> PullRequest:
         return _pull(self.api.request("GET", self._path(f"pulls/{number}")).body)
+
+    def open_pulls(self) -> list[OpenPull]:
+        owner, name = self.repository.split("/", 1)
+        found: list[OpenPull] = []
+        after: str | None = None
+        while True:
+            data = self._graphql(OPEN_PULLS, {"owner": owner, "name": name, "after": after})
+            pulls = (data.get("repository") or {}).get("pullRequests")
+            if pulls is None:
+                raise GitHubError(404, f"{self.repository} not found")
+            found += [_open_pull(node) for node in pulls.get("nodes") or []]
+            page = pulls.get("pageInfo") or {}
+            if not page.get("hasNextPage"):
+                return found
+            after = page.get("endCursor")
 
     def review_state(self, number: int) -> ReviewState:
         """The review decision and the unresolved review threads (F16.2)."""

@@ -109,6 +109,16 @@ class RunEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class ConflictRepair:
+    """The last attempt to resolve a pull request's conflicts with its base (F16.13)."""
+
+    head: str
+    base: str
+    attempts: int = 0
+    """Attempts in a row that left it conflicting; 0 once it could be merged again."""
+
+
+@dataclass(frozen=True, slots=True)
 class Claim:
     """The content of ``refs/ghiw/claims/<issue>``."""
 
@@ -125,6 +135,9 @@ class Claim:
     consumed_through: ConsumedThrough = ConsumedThrough()
     takeovers: int = 0
     merge_conflict: bool = False
+    conflict_repair: ConflictRepair | None = None
+    wait_for: int | None = None
+    """The open pull request a released issue waits for before it is started (F4.7)."""
     wait_reason: str = ""
     model: str = ""
     """The model the holder runs, normalised, so other managers can show it."""
@@ -137,6 +150,12 @@ class Claim:
     def to_json(self) -> dict[str, Any]:
         return {
             **({"mergeConflict": True} if self.merge_conflict else {}),
+            **(
+                {"conflictRepair": dataclasses.asdict(self.conflict_repair)}
+                if self.conflict_repair
+                else {}
+            ),
+            **({"waitFor": self.wait_for} if self.wait_for else {}),
             **({"waitReason": self.wait_reason} if self.wait_reason else {}),
             **({"model": self.model} if self.model else {}),
             **({"runs": [run.to_json() for run in self.runs]} if self.runs else {}),
@@ -162,8 +181,17 @@ class Claim:
     def from_json(data: dict[str, Any]) -> Claim:
         paused_until = data.get("pausedUntil")
         consumed = data.get("consumedThrough") or {}
+        repair = data.get("conflictRepair")
         return Claim(
             merge_conflict=data.get("mergeConflict", False),
+            conflict_repair=ConflictRepair(
+                head=str(repair.get("head", "")),
+                base=str(repair.get("base", "")),
+                attempts=int(repair.get("attempts", 0)),
+            )
+            if repair
+            else None,
+            wait_for=data.get("waitFor"),
             wait_reason=data.get("waitReason", ""),
             model=str(data.get("model", "")),
             runs=tuple(RunEntry.from_json(run) for run in data.get("runs") or ()),
@@ -248,6 +276,7 @@ class ClaimPolicy:
             renewed_at=now,
             expires_at=now + self.validity,
             paused_until=None,
+            wait_for=None,
             wait_reason="",
             takeovers=claim.takeovers + (1 if self.is_abandoned(claim, now) else 0),
         )

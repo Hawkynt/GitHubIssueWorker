@@ -11,6 +11,7 @@ from github_issue_worker.domain.claim import (
     Claim,
     ClaimPolicy,
     ClaimState,
+    ConflictRepair,
     Holder,
     RunEntry,
 )
@@ -105,7 +106,24 @@ class Coordinator:
         """Checkpoint display state without changing the claim's ownership or lifecycle."""
         if handle.claim.merge_conflict == conflict:
             return handle
-        return self._write(handle, handle.claim.replace(merge_conflict=conflict))
+        repair = handle.claim.conflict_repair
+        if repair is not None and not conflict:
+            repair = replace(repair, attempts=0)  # resolved: the next conflict is a new one
+        return self._write(
+            handle, handle.claim.replace(merge_conflict=conflict, conflict_repair=repair)
+        )
+
+    def begin_repair(self, handle: ClaimHandle, head: str, base: str, anew: bool) -> ClaimHandle:
+        """Record the attempt to resolve the conflict of ``head`` with ``base`` before it starts,
+        so it is made once (F16.13). ``anew``: a person spoke, and the count starts over."""
+        last = handle.claim.conflict_repair
+        attempts = 1 if anew or last is None else last.attempts + 1
+        return self._write(
+            handle,
+            handle.claim.replace(
+                merge_conflict=True, conflict_repair=ConflictRepair(head, base, attempts)
+            ),
+        )
 
     def pause(self, handle: ClaimHandle, until: datetime | None, reason: str = "") -> ClaimHandle:
         now = self.clock.now()
@@ -176,9 +194,11 @@ class Coordinator:
         *,
         review: int | None = None,
         head: str | None = None,
+        wait_for: int | None = None,
     ) -> ClaimHandle:
-        """Free the issue at once. ``step`` says what it waits for (e.g. ``needs-input``)."""
-        return self._finish(handle, ClaimState.RELEASED, step, consumed, review, head)
+        """Free the issue at once. ``step`` says what it waits for (e.g. ``needs-input``), and
+        ``wait_for`` which pull request has to be closed first (F4.7)."""
+        return self._finish(handle, ClaimState.RELEASED, step, consumed, review, head, wait_for)
 
     def complete(
         self,
@@ -198,6 +218,7 @@ class Coordinator:
         consumed: int | None,
         review: int | None = None,
         head: str | None = None,
+        wait_for: int | None = None,
     ) -> ClaimHandle:
         """``consumed`` advances consumedThrough in the same write that ends the run (F11.7), and
         so do a pull request's newest review and its head (F16.2).
@@ -217,6 +238,7 @@ class Coordinator:
             step=step or claim.step,
             renewed_at=self.clock.now(),
             paused_until=None,
+            wait_for=wait_for,
             consumed_through=through,
             takeovers=0,
         )

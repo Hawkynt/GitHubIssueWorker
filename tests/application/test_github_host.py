@@ -715,3 +715,49 @@ def test_given_dry_run_when_a_review_thread_is_answered_and_resolved_then_nothin
     assert "graphql addPullRequestReviewThreadReply" in caplog.text
     assert "graphql resolveReviewThread" in caplog.text
     assert '"thread": "T1"' in caplog.text
+
+
+def test_open_pull_requests_are_listed_with_their_conflicts_and_files_page_by_page() -> None:
+    def node(number: int, mergeable: str, **changes: object) -> dict[str, object]:
+        return {
+            "number": number,
+            "title": f"Change {number}",
+            "mergeable": mergeable,
+            "isCrossRepository": False,
+            "headRefName": f"b{number}",
+            "headRefOid": f"h{number}",
+            "baseRefName": "main",
+            "baseRef": {"target": {"oid": "m1"}},
+            "author": {"login": "Hawkynt"},
+            "files": {"totalCount": 3, "nodes": [{"path": "a.py"}, {"path": "b.py"}]},
+            **changes,
+        }
+
+    pages = [
+        ([node(7, "CONFLICTING"), node(8, "MERGEABLE")], True),
+        (
+            [node(9, "UNKNOWN", author=None, baseRef=None, files=None, isCrossRepository=True)],
+            False,
+        ),
+    ]
+    asked: list[object] = []
+
+    class Pages:
+        def request(self, method: str, path: str, **sent: Any) -> Response:
+            asked.append(sent["body"]["variables"]["after"])
+            nodes, more = pages[len(asked) - 1]
+            info = {"hasNextPage": more, "endCursor": "c1"}
+            pulls = {"pageInfo": info, "nodes": nodes}
+            return Response(200, {}, {"data": {"repository": {"pullRequests": pulls}}})
+
+    first, second, third = GitHubHost(Pages(), REPO).open_pulls()  # type: ignore[arg-type]
+    assert asked == [None, "c1"]
+    assert (first.conflict, second.conflict, third.conflict) == (True, False, None)
+    assert (first.head_ref, first.head_sha, first.base_ref, first.base_sha) == (
+        "b7",
+        "h7",
+        "main",
+        "m1",
+    )
+    assert first.files == ("a.py", "b.py") and first.file_count == 3 and first.same_repository
+    assert third.base_sha == "" and third.author == "" and not third.same_repository

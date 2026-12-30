@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from github_issue_worker.adapters.workspace import CommitInfo, PushRejected
+from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Actor, Comment, Issue
 from github_issue_worker.ports.agents import JOURNAL_FILE, AgentRun, RunReport
 from github_issue_worker.ports.repository import (
@@ -34,6 +35,9 @@ class FakeHost:
     posted: list[tuple[int, str]] = field(default_factory=list)
     pulls: dict[int, PullRequest] = field(default_factory=dict)
     reviews: dict[int, ReviewState] = field(default_factory=dict)
+    listing: list[OpenPull] = field(default_factory=list)
+    """The open pull requests as ``open_pulls`` lists them."""
+    listed: int = 0
     job_logs: dict[int, str] = field(default_factory=dict)
     thread_replies: list[tuple[str, str]] = field(default_factory=list)
     resolved_threads: list[str] = field(default_factory=list)
@@ -121,6 +125,10 @@ class FakeHost:
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
         branch = self.pull_bodies[number][0]
         return replace(self.pulls[number], mergeable_state=state, head_sha=self.head_of[branch])
+
+    def open_pulls(self) -> list[OpenPull]:
+        self.listed += 1
+        return list(self.listing)
 
     def review_state(self, number: int) -> ReviewState:
         return self.reviews.get(number, ReviewState(""))
