@@ -439,9 +439,18 @@ request that closes them all.
   issues and issues that wait for an answer never are, and large ones do not fit.
 - When the first issue turns into a question, a split or a wait before any work began, the others go
   back to the queue at once. So they do when the first issue is closed or labelled `worker:skip`.
-- Once the work has begun the bundle stays together: a question, a pause or the merge train holds
-  all of its issues, each with the label and a comment that says where to answer. A trusted comment
-  on any of them continues the work.
+- A question about a candidate is posted on that candidate. Nobody has started on it, so its claim is
+  released at once, and after the answer any worker on any machine may take it, with the question,
+  the answer and what was said before in its brief.
+- An issue that raises a question or cannot be done during the work leaves the bundle: it gets the
+  question or the reason as a comment, `worker:needs-input` or `worker:failed`, and its claim is
+  released. Its commits are taken out before anything is pushed, and the others go on.
+- When that is the first issue, whose branch the run works on, the others return to the queue
+  together: the next of them leads, on a branch of its own, and their restatements are kept. Once
+  their pull request is open they stay together instead and wait for the answer.
+- Whatever concerns the whole run holds all of its issues: a pause, the merge train, a used-up
+  budget, checks that stay red. Each gets the label and a comment that says where to answer, and a
+  trusted comment on any of them continues the work.
 - `worker:skip` on one of the others takes only that one out: the run stops, and the next one removes
   its commits and its `Closes` line before anything else is pushed.
 
@@ -620,7 +629,8 @@ Every agent is driven through the same contract, so agents are interchangeable m
 - **Output:** `.ghiw/outcome.json` in the worktree (`outcome`: `done` / `needs-input` / `impossible`
   / `blocked`, `summary`, `scenarios`, `questions[]` with options and a recommendation, and on a
   pull request `threads[]`, the answer to each review thread, and `waitFor`, the open pull request a
-  new issue waits for, else 0). Questions
+  new issue waits for, else 0; with several issues in one run also `bundle[]`, which of the others
+  fit or have to leave, and their questions). Questions
   go to the issue, so they are about the issue only. A problem of the machine (a missing tool, an
   interpreter on PATH) is `blocked`: it stays in the manager's log and UI, the issue is only
   labelled `worker:paused`, and the run tries again an hour later, doubling the wait after
@@ -1318,7 +1328,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
   pull requests, sub-issues, `priority:high`, issues that were started before.
 - [ ] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
   and the others go on. One nobody has started on is released at once with its question posted, and
-  whoever takes it after the answer gets both in the brief.
+  whoever takes it after the answer gets both in the brief. When the first issue leaves before a pull
+  request is open, the next one leads the others; afterwards its question holds the bundle.
 - [ ] 🟧 **F4.10** Bundled issues that touch different files get a pull request each, all pushed after
   one common build and test run, so that the merge train can take them in one batch.
 - [ ] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
