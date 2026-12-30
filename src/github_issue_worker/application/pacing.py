@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Protocol
 
+from github_issue_worker.domain.presence import AccountPresence
 from github_issue_worker.domain.quota import (
     DECIDE_EVERY,
     Pace,
@@ -56,12 +57,17 @@ class Pacer:
     read: Callable[[str, datetime], QuotaReading | None]
     store: PaceStore
     clock: Clock
+    others: Callable[[str], Sequence[AccountPresence]] = lambda account: ()
+    """The account on the other managers that are online (F13.11)."""
 
     def refresh(self) -> None:
         """Read and decide for every account whose last decision is half an hour old."""
-        for account, pace in self.paces().items():
+        for account in self.paces():
+            pace = self._pace(account)
+            if pace is None:
+                continue
             now = self.clock.now()
-            state = self.store.pace(account)
+            state = self._follow(account, now)
             if state is not None and abs(now - state.decided_at) < DECIDE_EVERY:
                 continue
             reading = self.read(account, now)
@@ -75,16 +81,44 @@ class Pacer:
                 used = f"{reading.used:.0%} of the week used" if reading else "weekly use unknown"
                 log.info("account %s: %d workers at once (%s)", account, workers, used)
 
-    def limit(self, account: str) -> int | None:
-        """How many workers of ``account`` may run at once; ``None`` when it is not paced."""
+    def _pace(self, account: str) -> Pace | None:
+        """The account's pace, with the lowest maximum of the managers that share it."""
         pace = self.paces().get(account)
+        if pace is None:
+            return None
+        shared = [other.maximum for other in self.others(account) if other.maximum is not None]
+        maximum = min([pace.maximum, *shared])
+        return replace(pace, minimum=min(pace.minimum, maximum), maximum=maximum)
+
+    def _follow(self, account: str, now: datetime) -> PaceState | None:
+        """The decision made on the latest reading, whichever manager made it.
+
+        A number no reading stands behind is only that manager's minimum and moves nobody.
+        """
+        state = self.store.pace(account)
+        followed = state
+        for other in self.others(account):
+            if other.workers is None or other.reading is None:
+                continue
+            readings = followed.readings if followed else ()
+            if not readings or other.reading.at > readings[-1].at:
+                earlier = recent(state.readings if state else (), now)
+                followed = PaceState(other.workers, other.reading.at, (*earlier, other.reading))
+        if followed is not None and followed is not state:
+            self.store.set_pace(account, followed)
+        return followed
+
+    def limit(self, account: str) -> int | None:
+        """How many workers of ``account`` may run at once, on all managers together; ``None``
+        when it is not paced."""
+        pace = self._pace(account)
         if pace is None:
             return None
         state = self.store.pace(account)
         return pace.clamp(state.workers if state else pace.minimum)
 
     def view(self, account: str) -> AccountPace | None:
-        pace, workers = self.paces().get(account), self.limit(account)
+        pace, workers = self._pace(account), self.limit(account)
         if pace is None or workers is None:
             return None
         state = self.store.pace(account)
