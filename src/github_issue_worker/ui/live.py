@@ -200,6 +200,7 @@ class RuntimeBackend:
             self._issues(now),
             self._accounts(now),
             self._runtime.state.paused(),
+            self._manager.stopping(),
         )
 
     def _accounts(self, now: datetime) -> tuple[AccountUsage, ...]:
@@ -440,6 +441,12 @@ class RuntimeBackend:
 
     def set_paused(self, paused: bool) -> None:
         self._runtime.state.set_paused(paused)
+
+    def draining(self) -> bool:
+        return self._manager.stopping()
+
+    def drain(self) -> None:
+        self._manager.drain()
 
     def portable_profiles(self, root: str) -> list[dict[str, object]]:
         return list(preview_portable(root, self._runtime.home))
