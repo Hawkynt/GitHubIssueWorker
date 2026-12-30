@@ -219,12 +219,15 @@ class RuntimeBackend:
     def _issues(self, now: datetime) -> tuple[IssueView, ...]:
         claims = {(claim.repository, claim.issue): claim for claim in self._claims}
         slots = {slot.current: slot for slot in self._manager.workers if slot.current}
+        places = {(place.repository, place.number): place for place in self._manager.places}
         found = []
         for repository, issues in self._open.items():
             for issue in issues:
                 claim = claims.get((repository, issue.number))
                 checkpoint = self._checkpoints.get((repository, issue.number))
                 slot = slots.get((repository, issue.number))
+                held = slot is not None or claim is not None
+                place = None if held else places.get((repository, issue.number))
                 local = slot is not None or (claim is not None and claim.mine)
                 manager = worker = None
                 if claim is not None:
@@ -263,6 +266,8 @@ class RuntimeBackend:
                         paused_until=claim.paused_until if claim and not slot else None,
                         body=issue.body,
                         pull_request=issue.is_pull_request,
+                        place=place.position if place else None,
+                        place_reason=place.reason if place else "",
                     )
                 )
         return tuple(found)

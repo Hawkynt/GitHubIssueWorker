@@ -2384,6 +2384,9 @@ def _issue_row(issue: IssueView, workers: Mapping[str, WorkerView], now: datetim
         status += f" <span class=quiet>{e(issue.wait_reason)}</span>"
     if issue.paused_until:
         status += f" <span class=quiet>resets {when(issue.paused_until, now)}</span>"
+    if issue.place is not None:
+        turn = "next" if issue.place == 1 else f"place {issue.place}"
+        status += f"<br><small class=quiet>{turn}: {e(issue.place_reason)}</small>"
     if issue.merge_conflict:
         step += ' <span class="flag conflict">Merge conflict</span>'
     worker = workers.get(issue.worker or "") if issue.local else None
@@ -2429,7 +2432,15 @@ def issues_fragment(snapshot: Snapshot) -> str:
     else:
         workers = {worker.name: worker for worker in snapshot.workers}
         order = sorted(
-            issues, key=lambda i: (not i.local, i.worker is None, i.repository, i.number)
+            issues,
+            key=lambda i: (
+                not i.local,
+                i.worker is None,
+                i.place is None,
+                i.place or 0,
+                i.repository,
+                i.number,
+            ),
         )
         rows = "".join(_issue_row(issue, workers, snapshot.now) for issue in order)
         listed = (
@@ -2438,7 +2449,8 @@ def issues_fragment(snapshot: Snapshot) -> str:
         )
     board = _panel(
         "Open issues",
-        "Worked on this machine first, then by other managers, then the ones nobody works yet.",
+        "Worked on this machine first, then by other managers, then the ones waiting for a "
+        "worker in their order, then the rest.",
         listed,
         "Open issues",
     )

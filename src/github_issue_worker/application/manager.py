@@ -12,9 +12,10 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Iterable, MutableMapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -47,7 +48,15 @@ from github_issue_worker.domain.pull_request import (
     wake,
     wanted_work,
 )
-from github_issue_worker.domain.queue import queue_key, queue_rank
+from github_issue_worker.domain.queue import (
+    FleetOrder,
+    QueuePlace,
+    Waiting,
+    in_order,
+    queue_key,
+    queue_rank,
+    reason,
+)
 from github_issue_worker.domain.split import (
     SPLIT_LABEL,
     merged_pull,
@@ -100,6 +109,8 @@ class Limits(Protocol):
 MANAGER_BRANCH_PREFIX = "issue/"
 """The manager's own branches; their pull requests are worked through their issue."""
 UNSERVED_LABEL = "worker:unserved"
+NEEDS_REPAIR = frozenset({"conflict", "checks-failed", "changes-requested", "review-threads"})
+"""What a pull request asks for that makes it more urgent than an issue (F3.10)."""
 
 PULLS_EVERY = timedelta(minutes=10)
 """How often the open pull requests are looked at when no event asks for it: a push to the base
@@ -189,6 +200,25 @@ RunIssue = Callable[
 Poll = Callable[[str, PollState, bool], tuple[PollResult, PollState]]
 
 
+@dataclass(frozen=True, slots=True)
+class _Offer:
+    """A waiting item of this pass and what starting it takes (F3.10)."""
+
+    watch: RepositoryWatch
+    item: Waiting
+    eligible: tuple[WorkerSlot, ...]
+    since: datetime
+    """From when on the repository's issues count as new, for looking at it once more."""
+    label: bool = True
+    """False at the merge train, where the item is found again by the label it has (F7.9)."""
+
+
+def _by_urgency(offers: list[_Offer], now: datetime) -> list[_Offer]:
+    offer_of = {(offer.item.repository, offer.item.issue.number): offer for offer in offers}
+    items = in_order((offer.item for offer in offers), now)
+    return [offer_of[(item.repository, item.issue.number)] for item in items]
+
+
 def _model_of(slot: WorkerSlot) -> str:
     """The model a worker runs, normalised; empty while nobody knows it yet."""
     known = slot.observed_model or slot.model
@@ -228,6 +258,9 @@ class Manager:
     saw waits until it is resumed (F10.10). A run already going finishes."""
     """A graceful shutdown stops scheduling, while existing jobs keep their claims and finish."""
     refresh_workers: Callable[[], None] | None = None
+    order: FleetOrder = "weight"
+    places: tuple[QueuePlace, ...] = field(default=(), init=False)
+    """The queue as the last pass left it, replaced as a whole, so the UI reads it unlocked."""
     _lock: threading.RLock = field(default_factory=threading.RLock)
     _known: dict[tuple[str, int], Issue] = field(default_factory=dict)
     _pending: dict[str, set[int]] = field(default_factory=dict)
@@ -258,6 +291,17 @@ class Manager:
     """Per repository, the serial number of the last issue it started; lower waited longer."""
     _passed: set[str] = field(default_factory=set, init=False)
     """Repositories that had a pass; one that had none yet may want work nobody has seen."""
+    _first: dict[str, int] = field(default_factory=dict, init=False)
+    """Per repository, the first item that waited in its last pass (F3.11)."""
+    _offers: list[_Offer] = field(default_factory=list, init=False)
+    """With ``fewest-issues``, everything that waits for a worker in this pass."""
+    _full: set[str] = field(default_factory=set, init=False)
+    """Repositories found at their limit of active issues in this pass."""
+    _open_counts: dict[str, int] = field(default_factory=dict, init=False)
+    _counted: set[str] = field(default_factory=set, init=False)
+    """Repositories whose open-issue count still holds: no issue changed since."""
+    _recount: set[str] = field(default_factory=set, init=False)
+    """Repositories GitHub did not count in the last pass: asked again in the next."""
     _serial: int = field(default=0, init=False)
     _rotation: int = field(default=0, init=False)
 
@@ -329,6 +373,12 @@ class Manager:
             start = self._rotation % len(watches)
             watches = watches[start:] + watches[:start]
             self._rotation += 1
+        self._offers = []
+        self._counted -= self._recount
+        self._recount.clear()
+        self._full.clear()
+        if self.order == "fewest-issues":
+            self._start_waiting(watches)
         for watch in watches:
             if self.stopping():
                 return
@@ -343,18 +393,102 @@ class Manager:
                     )
                 else:
                     log.exception("%s: poll cycle failed", watch.name)
+        if self.order == "fewest-issues":
+            self._hand_out()
+        else:
+            self._show_shares()
+
+    def _start_waiting(self, watches: list[RepositoryWatch]) -> None:
+        """Repositories new to this order start to wait at the same moment, so none is ahead."""
+        now = self.clock.now()
+        for watch in watches:
+            state = self.poll_states.get(watch.name, PollState())
+            if state.waiting_since is None:
+                self.poll_states[watch.name] = replace(state, waiting_since=now)
+
+    def _hand_out(self) -> None:
+        """Give the free workers to the most urgent items of all repositories (F3.10)."""
+        offers, self._offers = self._offers, []
+        left: list[_Offer] = []
+        while offers and not self.stopping():
+            with self._lock:
+                now = self.clock.now()
+                free = {slot.name for slot in self._free(self.workers, now)}
+                able = [o for o in offers if any(slot.name in free for slot in o.eligible)]
+                if not able:
+                    break
+                first = _by_urgency(able, now)[0]
+                watch, number = first.watch, first.item.issue.number
+                rest = [offer for offer in offers if offer.watch is not watch]
+                if watch.stopping.is_set() or watch.suspension_reason:
+                    offers = rest
+                    continue
+                same = [o for o in offers if o.watch is watch and o is not first]
+                started = self._serial
+                # A fresh look: another manager may have taken it since this pass began.
+                deferred = self._attempt(
+                    watch, number, partial(self._consider, watch, number, first.since)
+                )
+                if self._serial != started:
+                    offers = rest + [self._renewed(offer) for offer in same]
+                elif deferred or watch.name in self._full:
+                    left += [first, *same]
+                    offers = rest
+                else:
+                    if number in self._pending.get(watch.name, ()):
+                        left.append(first)  # it alone failed; the others need not wait for it
+                    offers = rest + same
+        now = self.clock.now()
+        ordered = _by_urgency(offers + left, now)
+        self.places = tuple(
+            QueuePlace(o.item.repository, o.item.issue.number, position, reason(o.item, now))
+            for position, o in enumerate(ordered, start=1)
+        )
+        for offer in ordered:
+            if self.stopping():
+                return
+            if not offer.label:
+                continue
+            watch, number = offer.watch, offer.item.issue.number
+            with self._lock:
+                if not (watch.stopping.is_set() or watch.suspension_reason):
+                    self._attempt(
+                        watch, number, partial(self._label, watch, number, "worker:queued")
+                    )
+
+    def _show_shares(self) -> None:
+        """Say why each waiting repository's first item stands where it does (F3.11)."""
+        waiting = sorted(
+            (watch for watch in self.repositories if watch.name in self._first), key=self._share
+        )
+        self.places = tuple(
+            QueuePlace(
+                watch.name,
+                self._first[watch.name],
+                position,
+                f"{running} issue{'' if running == 1 else 's'} running here, "
+                f"priority {watch.priority}",
+            )
+            for position, watch in enumerate(waiting, start=1)
+            for running in (self._running(watch),)
+        )
 
     def _tick(self, watch: RepositoryWatch) -> None:
         # Recomputed by this pass; a repository whose pass fails waits for nobody.
         self._waiting.pop(watch.name, None)
+        self._first.pop(watch.name, None)
         self._passed.add(watch.name)
         if not self.prepare(watch):
             return
         if watch.name not in self._adopted and not self.paused():
             self._adopt(watch)
         state = self.poll_states.get(watch.name, PollState())
+        waiting_since = state.waiting_since
         result, state = self.poll(watch.name, state, watch.process_backlog)
+        state = replace(state, waiting_since=waiting_since)
         self.poll_states[watch.name] = state
+        if result.issues:
+            self._counted.discard(watch.name)
         # The streams advance independently; a comment-only update needs fresh issue state.
         for comment in result.comments:
             self._known.pop((watch.name, comment.issue), None)
@@ -386,22 +520,32 @@ class Manager:
         for number in self._in_turn(watch, candidates):
             if self.stopping():
                 return
-            try:
-                self._consider(watch, number, since)
-            except Exception as error:
-                if transient(error):
-                    # Kept for the next poll, which no longer reports the event that brought it.
-                    self._pending.setdefault(watch.name, set()).add(number)
-                    log.warning(
-                        "%s#%d: deferred to the next poll, GitHub unreachable: %s",
-                        watch.name,
-                        number,
-                        first_line(error),
-                    )
-                else:
-                    log.exception("%s#%d: could not be considered", watch.name, number)
+            self._attempt(
+                watch,
+                number,
+                partial(self._consider, watch, number, since, self.order == "weight"),
+            )
         if not self.stopping():
             self._housekeeping(watch)
+
+    def _attempt(self, watch: RepositoryWatch, number: int, step: Callable[[], object]) -> bool:
+        """Do one step for an issue; a failure costs the other issues nothing. True when GitHub
+        was unreachable, so the next poll has to try again."""
+        try:
+            step()
+        except Exception as error:
+            if transient(error):
+                # Kept for the next poll, which no longer reports the event that brought it.
+                self._pending.setdefault(watch.name, set()).add(number)
+                log.warning(
+                    "%s#%d: deferred to the next poll, GitHub unreachable: %s",
+                    watch.name,
+                    number,
+                    first_line(error),
+                )
+                return True
+            log.exception("%s#%d: could not be considered", watch.name, number)
+        return False
 
     def _new_conflicts(self, watch: RepositoryWatch, result: PollResult) -> set[int]:
         """What to work on because of a conflict, when the open pull requests had to be listed
@@ -536,7 +680,11 @@ class Manager:
 
     # --- one issue -----------------------------------------------------------------------------
 
-    def _consider(self, watch: RepositoryWatch, number: int, since: datetime) -> None:
+    def _consider(
+        self, watch: RepositoryWatch, number: int, since: datetime, start: bool = True
+    ) -> None:
+        """Continue, finish or start the issue; without ``start``, one that wants a worker is
+        only offered, to be compared with those of the other repositories (F3.10)."""
         now = self.clock.now()
         issue = self._issue(watch, number)
         parent = parent_of(issue)
@@ -601,7 +749,7 @@ class Manager:
             and watch.coordinator.policy.may_claim(claim, now)
             and SKIP_LABEL not in issue.labels
         )
-        needed = False
+        needed = repair = False
         if at_train and stored:
             pull = pull_of(watch.host, issue, stored.claim.branch)
             if pull is not None and not issue.is_pull_request:
@@ -612,6 +760,7 @@ class Manager:
                 self._left_train(watch, issue, ClaimHandle(stored.version, stored.claim), pull)
                 return
             needed = pull is None or self._train_needs(watch, pull, context)
+            repair = needed and pull is not None and not new_input(context)
         if at_train and claim and (needed or not issue.is_pull_request):
             if not needed or issue.state != "open":
                 self._pending[watch.name].discard(number)
@@ -621,14 +770,15 @@ class Manager:
             else:
                 kind = RunKind.REWORK if new_input(context) else RunKind.CONTINUATION
         elif issue.is_pull_request:
-            head_branch = self._pull_request_branch(watch, issue, context, trusted)
-            if head_branch is None:
+            work = self._pull_request_work(watch, issue, context, trusted)
+            if work is None:
                 return
+            head_branch, repair = work
             kind = RunKind.PULL_REQUEST
         else:
             kind = pending_run(context)
             if kind is None and self._own_conflict(watch, context):
-                kind = RunKind.REWORK
+                kind, repair = RunKind.REWORK, True
         if kind is RunKind.CONTINUATION and claim and watch.coordinator.policy.stalled(claim, now):
             self._give_up(watch, number)
             return
@@ -665,16 +815,13 @@ class Manager:
                 self._label(watch, number, "worker:unserved")
             return
 
+        if not start:
+            self._offer(watch, context, kind, repair, eligible, label=not at_train)
+            return
+
         with self._lock:
-            free = [
-                slot
-                for slot in eligible
-                if slot.enabled
-                and not slot.auth_error
-                and self._idle(slot)
-                and not self._limited(slot, now)
-            ]
-            if not free or not self._turn(watch, free):
+            free = self._free(eligible, now)
+            if not free or (self.order == "weight" and not self._turn(watch, free)):
                 self._wait(watch, number, eligible, label=not at_train)
                 return
             if (
@@ -686,6 +833,7 @@ class Manager:
                 )
                 >= watch.max_active_issues_per_repository
             ):
+                self._full.add(watch.name)
                 self._pending[watch.name].add(number)
                 if not at_train:
                     self._label(watch, number, "worker:queued")
@@ -710,7 +858,68 @@ class Manager:
                     conflict.base_sha,
                     anew=answered or bool(new_input(context)),
                 )
+            self.poll_states[watch.name] = replace(
+                self.poll_states.get(watch.name, PollState()), waiting_since=now
+            )
             self._start(watch, slot, handle, issue, new_input(context), kind)
+
+    def _offer(
+        self,
+        watch: RepositoryWatch,
+        context: WorkContext,
+        kind: RunKind,
+        repair: bool,
+        eligible: list[WorkerSlot],
+        label: bool = True,
+    ) -> None:
+        """Let the item compete for a worker once every repository had its pass (F3.10)."""
+        issue, claim = context.issue, context.claim
+        self._pending[watch.name].add(issue.number)
+        answers = [comment.created_at for comment in new_input(context)]
+        written = max(answers, default=None)
+        if written is None and kind is RunKind.FIRST and parent_of(issue) is None:
+            written = issue.created_at
+        queued = min(answers, default=claim.renewed_at if claim else issue.created_at)
+        item = Waiting(
+            watch.name,
+            issue,
+            max(queued, self._waiting_since(watch)),
+            self._open_issues(watch),
+            repair,
+            written,
+        )
+        self._offers.append(_Offer(watch, item, tuple(eligible), context.watched_since, label))
+
+    def _renewed(self, offer: _Offer) -> _Offer:
+        since = max(offer.item.since, self._waiting_since(offer.watch))
+        return replace(offer, item=replace(offer.item, since=since))
+
+    def _waiting_since(self, watch: RepositoryWatch) -> datetime:
+        state = self.poll_states.get(watch.name, PollState())
+        return state.waiting_since or self.clock.now()
+
+    def _open_issues(self, watch: RepositoryWatch) -> int:
+        """The repository's open issues, counted again only after one of them changed."""
+        if watch.name not in self._counted:
+            self._counted.add(watch.name)  # one attempt per pass, also when it fails
+            try:
+                self._open_counts[watch.name] = watch.host.open_issue_count()
+            except Exception as error:
+                self._recount.add(watch.name)
+                log.warning(
+                    "%s: open issues could not be counted: %s", watch.name, first_line(error)
+                )
+        return self._open_counts.get(watch.name, len(self._pending[watch.name]))
+
+    def _free(self, slots: Iterable[WorkerSlot], now: datetime) -> list[WorkerSlot]:
+        return [
+            slot
+            for slot in slots
+            if slot.enabled
+            and not slot.auth_error
+            and self._idle(slot)
+            and not self._limited(slot, now)
+        ]
 
     def _own_conflict(self, watch: RepositoryWatch, context: WorkContext) -> bool:
         """Whether the pull request the manager opened for the issue conflicts and nothing else
@@ -822,6 +1031,7 @@ class Manager:
         """Queue an issue that wants a worker, and let the scheduler know whom it could use. One
         at the merge train keeps its label, which is how it is found again."""
         self._waiting.setdefault(watch.name, set()).update(slot.name for slot in eligible)
+        self._first.setdefault(watch.name, number)
         self._pending[watch.name].add(number)
         if label:
             self._label(watch, number, "worker:queued")
@@ -846,23 +1056,21 @@ class Manager:
             or other.name not in self._passed
             or self._waiting.get(other.name, set()) & names
         ]
-        first = min(
-            contenders,
-            key=lambda other: (
-                self._running(other) / max(other.priority, 1),
-                self._served.get(other.name, 0),
-            ),
-        )
-        return first is watch
+        return min(contenders, key=self._share) is watch
 
-    def _pull_request_branch(
+    def _share(self, watch: RepositoryWatch) -> tuple[float, int]:
+        """What a repository has of its share; the smallest goes first (F3.9)."""
+        return self._running(watch) / max(watch.priority, 1), self._served.get(watch.name, 0)
+
+    def _pull_request_work(
         self,
         watch: RepositoryWatch,
         issue: Issue,
         context: WorkContext,
         trusted: Callable[[Actor], bool],
-    ) -> str | None:
-        """The branch of an open pull request that asks for work now (F16.3, F16.4), or None."""
+    ) -> tuple[str, bool] | None:
+        """The branch of an open pull request that asks for work now (F16.3, F16.4) and whether
+        it needs repair, or None."""
         number = issue.number
         pending = self._pending.setdefault(watch.name, set())
         if not watch.pull_requests:
@@ -932,7 +1140,7 @@ class Manager:
         if not wanted:
             pending.add(number)  # its checks still run: look again next poll
             return None
-        return pull.head_ref
+        return pull.head_ref, not NEEDS_REPAIR.isdisjoint(wanted)
 
     def _give_up(self, watch: RepositoryWatch, number: int) -> None:
         """Mark an issue failed that crashed every holder it met (F11.12)."""

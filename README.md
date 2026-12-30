@@ -288,6 +288,7 @@ every open issue in the watched repositories, what is happening with it in words
 pause, stop & release (the agent is killed and the issue freed) or watch, or a worker of another
 manager, marked remote. Where a repository works pull requests, each one a worker took up (claimed,
 or carrying a `worker:` label) is listed beside the issues, marked PR and linked to the pull request.
+Issues waiting for a worker come in the order they are taken, each with its place and the reason for it.
 
 ![Issues page with local and remote workers and waiting issues](docs/screenshots/issues.png)
 
@@ -348,7 +349,8 @@ applies the change live.
 Every watched issue is in exactly one state, and every state except *idle* and *done* is visible as a
 label on the issue. *Queued* means unclaimed: any idle, eligible worker may take it. Within a
 repository, queued issues labelled `priority:high` are taken first and those labelled `priority:low`
-last; within each band the oldest pending event goes first. The labels only reorder, they never
+last; within each band the oldest pending event goes first (`fleet.order: "fewest-issues"` orders
+across [repositories](#-fleet-coordination) instead). The labels only reorder, they never
 queue an issue by themselves.
 
 ```mermaid
@@ -877,7 +879,27 @@ have issues it could run, the one with the fewest running issues per priority go
 tie the one that started an issue longest ago. A repository with priority 2 gets about twice the
 workers of one with priority 1, yet every waiting repository gets its turn, and a repository whose
 issues the free worker cannot run holds nothing back. A repository alone with work takes every
-worker.
+worker. This is `fleet.order: "weight"`, the default.
+
+**Few open issues first** is the other order, `fleet.order: "fewest-issues"`; `priority` then has no
+effect. Each pass first collects what every repository has waiting, then hands the free workers out
+over all of it, in this order:
+
+1. issues and pull requests labelled `priority:high`;
+2. what a trusted person wrote within the last day: a new issue, or an answer on an issue or pull
+   request. A sub-issue the manager split off is not new, and neither is anything `priority:low`;
+3. the backlog.
+
+Within each of the three the most urgent goes first. The urgency is the waiting time divided by
+`1 + log2(1 + open issues)`, where the open issues are those of the repository without
+`worker:skip`. The waiting time runs from the event that queued the item or from the last time its
+repository was given a worker, whichever is later, and survives a restart. So a repository with
+1500 open issues waits about six times as long as one with a single issue, but its turn comes. A
+pull request that needs repair (a conflict, red checks, requested changes, open review threads) is
+three times as urgent as an issue of the same repository that waited as long. A repository's
+`priority:low` items come after the rest of its backlog. On a tie the repository with fewer open
+issues goes first.
+
 Merges need no lock, because each one is guarded by its
 expected head `sha` and conflicts go back through rebase and re-verification.
 
@@ -1029,6 +1051,7 @@ first, and a moved UI listener reopens on its new address.
     "checkpointInterval": "00:05:00",
     "releaseBrokenAfter": "01:00:00",
     "maxTakeovers": 3,
+    "order": "weight",
     "stopClaimingAt": 0.9,
     "localHandOff": true,
     "handOffWhenPausedLongerThan": null
@@ -1081,6 +1104,7 @@ first, and a moved UI listener reopens on its new address.
 | `fleet.checkpointInterval` | 5 min | Checkpoint cadence during a run. |
 | `fleet.releaseBrokenAfter` | 1 h | How long a worker may be unavailable while holding a claim before it is released. |
 | `fleet.maxTakeovers` | 3 | Takeovers without progress (no run ended in between) before an issue is marked failed. |
+| `fleet.order` | `weight` | Which repository gets a free worker: `weight` shares them by `priority`, `fewest-issues` prefers repositories with few open issues and long waits (F3.10). |
 | `fleet.stopClaimingAt` | 0.9 | Reported utilisation at which a worker takes no new issue. |
 | `fleet.localHandOff` | `true` | On a usage limit, pass the issue to an idle local worker on another account. |
 | `fleet.handOffWhenPausedLongerThan` | off | Release a paused issue to the fleet when its reset is further away than this. |
@@ -1092,7 +1116,7 @@ first, and a moved UI listener reopens on its new address.
 | `ciRepairAttempts` | 3 | Red-CI repair rounds before asking. |
 | `processBacklog` | `false` | Also queue issues that were already open before the repository was watched, including when switched on later: they are listed once per start and whenever it is switched on. Off, so adding a repository never starts a flood. |
 | `createMissingLabels` | `false` | Let triage create a label that does not exist yet. The `worker:*` labels are always created. |
-| `priority` | 1 | The repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
+| `priority` | 1 | With `fleet.order: "weight"`, the repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
 | `maxActiveIssuesPerRepository` | 4 | Fleet-wide soft limit of live working and paused claims in one repository, including takeover grace. Defaults to 4; a repository override takes precedence. |
 | `runTimeout` | 2 h | Wall-clock limit of one agent run. A run that reaches it is stopped and the issue parked with what was finished and what was not (F6.7). |
 | `checksTimeout` | 2 h | How long a mergeable-looking pull request may wait for required checks or a review before it is labelled `worker:awaiting-review` and released. |
@@ -1274,6 +1298,13 @@ operational items, demonstrated on a real repository. Commits that implement an 
   one repository further, a free worker goes to the waiting repository with the fewest running
   issues per `priority` (then the one served longest ago), a repository not yet seen since the start
   counts as waiting, and one whose issues the free worker cannot run does not compete.
+- [x] 🟧 **F3.10** `fleet.order: "fewest-issues"` replaces the weights of F3.9: over all repositories
+  `priority:high` goes first, then what a trusted person wrote within the last day, then the
+  backlog; within each, the largest waiting time divided by `1 + log2(1 + open issues)`, issues
+  labelled `worker:skip` not counted and a pull request that needs repair counting three times. The
+  waiting time restarts when the repository is given a worker, so none is shut out.
+- [x] 🟧 **F3.11** The Issues page numbers the waiting items in the order they are taken and says why
+  each stands where it does; with `weight` it does so for the first item of each repository.
 
 ### F4 — Triage
 
