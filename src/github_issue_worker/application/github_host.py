@@ -19,6 +19,7 @@ from github_issue_worker.domain.merge_train import (
     pulls_in_batch,
 )
 from github_issue_worker.domain.pull_request import FAILED_CONCLUSIONS, ReviewActivity
+from github_issue_worker.domain.work import SKIP_LABEL
 from github_issue_worker.ports.github import GitHubApi, GitHubError, Response, next_link
 from github_issue_worker.ports.repository import (
     CREATED_LABEL_COLOR,
@@ -101,6 +102,16 @@ def _activity(node: dict[str, Any]) -> ReviewActivity:
         state=str(node.get("state") or ""),
         body=str(node.get("body") or ""),
     )
+
+
+OPEN_ISSUE_COUNT = """
+query($owner: String!, $name: String!, $skip: [String!]) {
+  repository(owner: $owner, name: $name) {
+    issues(states: OPEN) { totalCount }
+    skipped: issues(states: OPEN, labels: $skip) { totalCount }
+  }
+}
+"""
 
 
 OPEN_PULLS = """
@@ -310,6 +321,14 @@ class GitHubHost:
             if page is None:
                 return found
             response = self.api.request("GET", page)
+
+    def open_issue_count(self) -> int:
+        owner, name = self.repository.split("/", 1)
+        data = self._graphql(OPEN_ISSUE_COUNT, {"owner": owner, "name": name, "skip": [SKIP_LABEL]})
+        repository = data.get("repository")
+        if not repository:
+            raise GitHubError(404, f"{self.repository} not found")
+        return int(repository["issues"]["totalCount"]) - int(repository["skipped"]["totalCount"])
 
     def comments(self, number: int) -> list[Comment]:
         found: list[Comment] = []

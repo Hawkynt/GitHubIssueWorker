@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from github_issue_worker.adapters.folders import FolderListing
 from github_issue_worker.application.accounts import account_usage
 from github_issue_worker.application.history import RunRecord
+from github_issue_worker.application.pacing import AccountPace
 from github_issue_worker.configuration import (
     Configuration,
     ExecutableInstallation,
@@ -48,7 +49,7 @@ CONFIG = {
     "pollInterval": "00:01:00",
     "trustedUsers": ["release-bot-owner"],
     "accounts": {
-        "anthropic-max": {},
+        "anthropic-max": {"workers": {"min": 1, "max": 4}},
         "openai-plus": {},
         "google-pro": {},
         "local-gpu": {},
@@ -121,7 +122,7 @@ CONFIG = {
         },
         {"name": "opencode", "agent": "opencode", "account": "local-gpu", "priority": 10},
     ],
-    "fleet": {"claimValidity": "7.00:00:00", "maxTakeovers": 3},
+    "fleet": {"claimValidity": "7.00:00:00", "maxTakeovers": 3, "order": "fewest-issues"},
     "defaults": {"mergeMethod": "squash", "checksTimeout": "01:00:00"},
     "repositories": [
         {"repository": "acme/telemetry-gateway", "test": "pytest -q"},
@@ -438,7 +439,20 @@ ISSUES: tuple[IssueView, ...] = (
         pull_request=True,
     ),
     IssueView(
-        "acme/design-tokens", 12, "Rename the colour tokens to their roles", "waiting for a worker"
+        "acme/design-tokens",
+        12,
+        "Rename the colour tokens to their roles",
+        "waiting for a worker",
+        place=2,
+        place_reason="waited 7 h, 4 open issues",
+    ),
+    IssueView(
+        "acme/billing-cli",
+        102,
+        "Totals are wrong for credit notes",
+        "waiting for a worker",
+        place=1,
+        place_reason="newly written; waited 12 min, 38 open issues",
     ),
     IssueView(
         "acme/design-tokens",
@@ -759,6 +773,7 @@ class DemoBackend:
         self._config = validate(json.loads(json.dumps(CONFIG)))
         self._workers = list(WORKERS)
         self._paused = False
+        self._draining = False
         self.stopped: list[str] = []
         self.opened: list[str] = []
         self.approved: list[str] = []
@@ -793,8 +808,10 @@ class DemoBackend:
                     if claim.mine and claim.state == "paused"
                 ),
                 NOW,
+                {"anthropic-max": AccountPace(workers=2, maximum=4, used=0.46)}.get,
             ),
             paused=self._paused,
+            draining=self._draining,
         )
 
     def config(self) -> Configuration:
@@ -845,6 +862,12 @@ class DemoBackend:
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
+
+    def draining(self) -> bool:
+        return self._draining
+
+    def drain(self) -> None:
+        self._draining = True
 
     def portable_profiles(self, root: str) -> list[dict[str, object]]:
         if root.rstrip("/\\") not in ("~/ClaudeCodePortable", "/home/me/Agents/ClaudePortable"):

@@ -24,6 +24,7 @@ from github_issue_worker.adapters.git_claims import GitClaimStore
 from github_issue_worker.adapters.history_evidence import HistoryEvidence
 from github_issue_worker.adapters.home import account_home
 from github_issue_worker.adapters.installations import EXECUTABLES, Unavailable, resolve
+from github_issue_worker.adapters.memory import available_memory_gb
 from github_issue_worker.adapters.process import run_invocation, terminate
 from github_issue_worker.adapters.state_store import JsonStateStore
 from github_issue_worker.adapters.verifier import Verifier
@@ -39,6 +40,7 @@ from github_issue_worker.application.manager import (
     RepositoryWatch,
     WorkerSlot,
 )
+from github_issue_worker.application.pacing import Pacer
 from github_issue_worker.application.poller import Poller, PollState
 from github_issue_worker.application.repository_removal import release_repository
 from github_issue_worker.configuration import (
@@ -52,6 +54,7 @@ from github_issue_worker.domain.claim import ClaimPolicy, RunEntry
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate
 from github_issue_worker.domain.issue import Actor, Comment, Issue
 from github_issue_worker.domain.model_name import display_model
+from github_issue_worker.domain.quota import Pace, QuotaReading
 from github_issue_worker.domain.run_limit import RunCutOff, duration_text
 from github_issue_worker.domain.trust import is_trusted
 from github_issue_worker.domain.work import RunKind
@@ -60,6 +63,7 @@ from github_issue_worker.ports.agents import (
     AgentRun,
     AuthenticatedAgent,
     Invocation,
+    MeteredAgent,
     ObservableAgent,
     RunObservation,
     RunReport,
@@ -334,6 +338,9 @@ class Runtime:
     """Proves a worker's installation exists and says its version; replaceable in tests."""
     dry_run: bool = False
     """Write nothing outside the cache and log each write left out (F10.4)."""
+    available_memory: Callable[[], float] = available_memory_gb
+    """This machine's available memory in GB; replaceable in tests."""
+    _memory_low: bool = field(default=False, init=False, repr=False)
     log_root: Path | None = None
     """Where run transcripts go, when not beside the state (a dry run keeps them in the cache)."""
 
@@ -514,6 +521,55 @@ class Runtime:
             elif status.authenticated is True:
                 self._set_auth(worker, None)
 
+    def refresh_workers(self) -> None:
+        """Before each pass: who is signed in, and how many workers each account runs."""
+        self.refresh_auth()
+        self.pacer.refresh()
+
+    @property
+    def pacer(self) -> Pacer:
+        return Pacer(self._paces, self._weekly_quota, self.state, self.api.clock)
+
+    def _paces(self) -> dict[str, Pace]:
+        return {
+            name: Pace(
+                account.workers.min,
+                account.workers.max,
+                account.use_up_before.earliest,
+                account.use_up_before.latest,
+            )
+            for name, account in self.config.accounts.items()
+            if account.workers.max is not None
+        }
+
+    def _weekly_quota(self, account: str, now: datetime) -> QuotaReading | None:
+        """The first answer of a signed-in worker on the account whose agent can tell (F13.9)."""
+        groups = dict.fromkeys(
+            slot.group
+            for slot in self.slots
+            if slot.account == account and slot.available and not slot.auth_error
+        )
+        for group in groups:
+            adapter = self.adapters.get(group)
+            if isinstance(adapter, MeteredAgent) and (reading := adapter.weekly_quota(now)):
+                return reading
+        return None
+
+    def memory_low(self) -> bool:
+        """Whether too little memory is available for another run (F13.10); logged on change."""
+        needed = self.config.manager.min_available_memory_gb
+        available = self.available_memory() if needed else 0.0
+        low = available < needed
+        if low != self._memory_low:
+            self._memory_low = low
+            if low:
+                log.warning(
+                    "no new runs: %.1f GB memory available, %g GB needed", available, needed
+                )
+            else:
+                log.info("enough memory available again; new runs start")
+        return low
+
     def _refresh_versions(self, now: float) -> None:
         """At most once a minute per worker, so an agent that updated itself shows its new
         version; an unchanged executable costs one stat (F15.9)."""
@@ -596,6 +652,7 @@ class Runtime:
                 self.watches.pop(name, None)
         self.config = config
         manager.trusted_users = tuple(config.trusted_users)
+        manager.order = config.fleet.order
         manager.manager_tags = frozenset(config.manager.tags)
 
         for name, settings in wanted.items():
@@ -767,7 +824,10 @@ class Runtime:
             on_finished=self.record,
             sweep=self._sweep,
             clean=lambda watch, issue, branch: self.workspace.remove(watch.name, issue, branch),
-            refresh_workers=self.refresh_auth,
+            refresh_workers=self.refresh_workers,
+            worker_limit=lambda account: self.pacer.limit(account),
+            memory_low=self.memory_low,
+            order=self.config.fleet.order,
             paused=self.state.paused,
         )
 

@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from github_issue_worker.configuration import Configuration, RepositorySettings, WorkerSettings
+from github_issue_worker.configuration import (
+    AccountSettings,
+    Configuration,
+    RepositorySettings,
+    WorkerSettings,
+)
 from github_issue_worker.ui.app import create_app
 from github_issue_worker.ui.demo import DemoBackend
 from github_issue_worker.ui.pages import STYLE
@@ -91,6 +97,7 @@ def test_every_configuration_key_has_a_field_on_some_page(client: TestClient) ->
     } <= worker
     assert schema_paths(RepositorySettings) - repository == set()
     assert "accounts[0].name" in settings
+    assert {f"accounts[0].{path}" for path in schema_paths(AccountSettings)} <= settings
     assert not any("maxConcurrentRuns" in name for name in settings)
 
 
@@ -799,6 +806,33 @@ def test_given_pause_when_resumed_then_every_page_says_so_and_offers_resume(
     assert 'action="/pause"' in client.get("/").text
 
 
+def test_given_a_running_manager_when_the_cockpit_drains_it_then_every_page_says_so(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    html = client.get("/workers").text
+    assert 'action="/drain"' in html and "Finishing" not in html
+    assert 'action="/drain"' not in client.get("/workers?fragment=1").text  # stays open
+
+    # Answered itself, not by a redirect: an idle manager is gone before one could be followed.
+    response = client.post("/drain", follow_redirects=False)
+    assert response.status_code == 200 and "acme/telemetry-gateway#214" in response.text
+    assert backend.draining() is True
+    for page in (
+        "/",
+        "/workers",
+        "/repositories",
+        "/fleet",
+        "/settings",
+        "/workers/new",
+        "/workers/claude",
+        "/workers/claude/log",
+        "/issues/acme/telemetry-gateway/214",
+    ):
+        html = client.get(page).text
+        assert "<strong>Finishing.</strong>" in html, page
+        assert 'action="/drain"' not in html, page
+
+
 def test_given_found_installations_when_adding_then_each_shows_its_version_or_why_not(
     client: TestClient,
 ) -> None:
@@ -1004,3 +1038,47 @@ def test_the_size_of_a_bundle_is_set_for_all_and_for_one_repository(
         saved = next(r for r in backend.config().repositories if r.repository == name)
         assert saved.bundle.max == expected
     assert "Issues per run" in client.get("/repositories").text
+
+
+def test_given_a_paced_account_when_saved_and_renamed_then_it_keeps_its_settings(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    form = _settings_form(client)
+    assert (form["accounts[0].name"], form["accounts[0].workers.max"]) == ("anthropic-max", "4")
+    form["accounts[0].name"] = "anthropic-renamed"
+    form["accounts[1].workers.max"] = "3"
+    form["accounts[1].useUpBefore.from"] = "48:00:00"
+    config = backend.config()
+    for worker in config.workers:
+        if worker.account == "anthropic-max":
+            worker.account = "anthropic-renamed"
+    response = client.post("/settings", data=form, follow_redirects=False)
+    assert response.status_code == 303, response.text
+    accounts = backend.config().accounts
+    assert accounts["anthropic-renamed"].workers.max == 4
+    assert accounts["openai-plus"].workers.max == 3
+    assert accounts["openai-plus"].use_up_before.earliest == timedelta(days=2)
+    assert not accounts["openai-plus"].use_up_before.is_set("latest")
+    assert not accounts["google-pro"].model_fields_set  # untouched defaults are not written
+
+
+def test_given_an_account_bound_that_is_refused_then_what_was_typed_stays(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    before = backend.config()
+    form = _settings_form(client)
+    form["accounts[0].workers.min"] = "7"
+    response = client.post("/settings", data=form)
+    assert response.status_code == 422
+    assert "accounts.anthropic-max.workers.max" in response.text
+    assert re.search(r'name="accounts\[0\]\.workers\.min" value="7"', response.text)
+    assert backend.config() is before
+
+
+def test_given_waiting_issues_when_shown_then_the_next_comes_first_and_says_why(
+    client: TestClient,
+) -> None:
+    # F3.11
+    html = client.get("/").text
+    following, later = html.index("next: newly written; waited 12 min"), html.index("place 2: ")
+    assert following < later
