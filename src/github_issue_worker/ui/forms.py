@@ -57,7 +57,10 @@ HELP: dict[str, str] = {
     "fleet.handOffWhenPausedLongerThan": "Hand a paused issue to other machines after this.",
     "defaults.mode": "all: every trusted issue. labeled: only issues labelled worker.",
     "defaults.baseBranch": "Branch work starts from and merges into. Default: the repository's.",
-    "defaults.mergeMethod": "Used when the repository allows it.",
+    "defaults.mergeMethod": (
+        "squash, merge, rebase: used when the repository allows it. train: hand the pull request "
+        "to the merge train. auto: train where the repository has one, else squash."
+    ),
     "defaults.ciRepairAttempts": "Rounds of fixing red CI before asking.",
     "defaults.processBacklog": "Also work issues that were open before the repository was added.",
     "defaults.createMissingLabels": "Let triage create labels the repository does not have.",

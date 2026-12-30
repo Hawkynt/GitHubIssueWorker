@@ -79,6 +79,7 @@ def test_released_and_abandoned_claims_are_queued_not_busy() -> None:
         (ClaimState.PAUSED, "implement", "paused"),
         (ClaimState.RELEASED, "needs-input", "needs-input"),
         (ClaimState.RELEASED, "awaiting-review", "awaiting-review"),
+        (ClaimState.RELEASED, "train", "train"),
         (ClaimState.RELEASED, "failed", "failed"),
         (ClaimState.RELEASED, "split", "split"),
         (ClaimState.DONE, "done", "queued"),

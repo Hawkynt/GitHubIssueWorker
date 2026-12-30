@@ -106,13 +106,17 @@ class HistoryStore:
     def load(self) -> list[RunRecord]:
         if not self.path.exists():
             return []
-        records = []
+        # A merge the train made is appended later for the same run (F7.12): the last line counts.
+        records: dict[tuple[str, int, str, str], RunRecord] = {}
         for line in self.path.read_text(encoding="utf-8").splitlines():
             try:
-                records.append(RunRecord.from_json(line))
+                record = RunRecord.from_json(line)
             except (ValueError, TypeError, KeyError):
                 continue
-        return self._enrich(records) if self._enrich is not None else records
+            records.pop(_identity(record), None)
+            records[_identity(record)] = record
+        found = list(records.values())
+        return self._enrich(found) if self._enrich is not None else found
 
 
 def _key(record: RunRecord, by: SplitBy) -> str:

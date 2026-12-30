@@ -107,6 +107,12 @@ class Coordinator:
             return handle
         return self._write(handle, handle.claim.replace(merge_conflict=conflict))
 
+    def set_repairs(self, handle: ClaimHandle, repairs: int) -> ClaimHandle:
+        """Remember how many repair rounds the pull request had, beyond this run (F7.9)."""
+        if handle.claim.repairs == repairs:
+            return handle
+        return self._write(handle, handle.claim.replace(repairs=repairs))
+
     def pause(self, handle: ClaimHandle, until: datetime | None, reason: str = "") -> ClaimHandle:
         now = self.clock.now()
         paused = self.policy.renewed(
