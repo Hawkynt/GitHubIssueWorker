@@ -130,6 +130,9 @@ class Claim:
     """The model the holder runs, normalised, so other managers can show it."""
     runs: tuple[RunEntry, ...] = ()
     """Every finished run on the issue, by any manager, oldest first."""
+    repairs: int = 0
+    """Repair rounds since the last trusted input, across the runs of a pull request that waits
+    at the merge train in between (F7.9)."""
 
     def replace(self, **changes: Any) -> Claim:
         return dataclasses.replace(self, **changes)
@@ -139,6 +142,7 @@ class Claim:
             **({"mergeConflict": True} if self.merge_conflict else {}),
             **({"waitReason": self.wait_reason} if self.wait_reason else {}),
             **({"model": self.model} if self.model else {}),
+            **({"repairs": self.repairs} if self.repairs else {}),
             **({"runs": [run.to_json() for run in self.runs]} if self.runs else {}),
             "issue": self.issue,
             "holder": {"manager": self.holder.manager, "worker": self.holder.worker},
@@ -166,6 +170,7 @@ class Claim:
             merge_conflict=data.get("mergeConflict", False),
             wait_reason=data.get("waitReason", ""),
             model=str(data.get("model", "")),
+            repairs=int(data.get("repairs", 0)),
             runs=tuple(RunEntry.from_json(run) for run in data.get("runs") or ()),
             issue=int(data["issue"]),
             holder=Holder(manager=data["holder"]["manager"], worker=data["holder"]["worker"]),
