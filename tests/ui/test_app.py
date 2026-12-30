@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from github_issue_worker.configuration import Configuration, RepositorySettings, WorkerSettings
+from github_issue_worker.configuration import (
+    AccountSettings,
+    Configuration,
+    RepositorySettings,
+    WorkerSettings,
+)
 from github_issue_worker.ui.app import create_app
 from github_issue_worker.ui.demo import DemoBackend
 from github_issue_worker.ui.pages import STYLE
@@ -91,6 +97,7 @@ def test_every_configuration_key_has_a_field_on_some_page(client: TestClient) ->
     } <= worker
     assert schema_paths(RepositorySettings) - repository == set()
     assert "accounts[0].name" in settings
+    assert {f"accounts[0].{path}" for path in schema_paths(AccountSettings)} <= settings
     assert not any("maxConcurrentRuns" in name for name in settings)
 
 
@@ -989,3 +996,38 @@ def test_a_worked_pull_request_is_marked_and_links_to_the_pull_request() -> None
 
 def test_the_issues_page_demo_shows_a_pull_request(client: TestClient) -> None:
     assert ">PR<" in client.get("/").text
+
+
+def test_given_a_paced_account_when_saved_and_renamed_then_it_keeps_its_settings(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    form = _settings_form(client)
+    assert (form["accounts[0].name"], form["accounts[0].workers.max"]) == ("anthropic-max", "4")
+    form["accounts[0].name"] = "anthropic-renamed"
+    form["accounts[1].workers.max"] = "3"
+    form["accounts[1].useUpBefore.from"] = "48:00:00"
+    config = backend.config()
+    for worker in config.workers:
+        if worker.account == "anthropic-max":
+            worker.account = "anthropic-renamed"
+    response = client.post("/settings", data=form, follow_redirects=False)
+    assert response.status_code == 303, response.text
+    accounts = backend.config().accounts
+    assert accounts["anthropic-renamed"].workers.max == 4
+    assert accounts["openai-plus"].workers.max == 3
+    assert accounts["openai-plus"].use_up_before.earliest == timedelta(days=2)
+    assert not accounts["openai-plus"].use_up_before.is_set("latest")
+    assert not accounts["google-pro"].model_fields_set  # untouched defaults are not written
+
+
+def test_given_an_account_bound_that_is_refused_then_what_was_typed_stays(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    before = backend.config()
+    form = _settings_form(client)
+    form["accounts[0].workers.min"] = "7"
+    response = client.post("/settings", data=form)
+    assert response.status_code == 422
+    assert "accounts.anthropic-max.workers.max" in response.text
+    assert re.search(r'name="accounts\[0\]\.workers\.min" value="7"', response.text)
+    assert backend.config() is before

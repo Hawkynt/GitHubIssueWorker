@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 
 from github_issue_worker.application.accounts import AccountUsage, account_usage
 from github_issue_worker.application.manager import WorkerSlot
+from github_issue_worker.application.pacing import AccountPace
 from github_issue_worker.domain.claim import Claim, ClaimPolicy, ClaimState
 from github_issue_worker.domain.issue import Issue
 from github_issue_worker.domain.model_name import display_model
@@ -203,7 +204,7 @@ def _accounts(usage: Sequence[AccountUsage], now: datetime) -> list[str]:
     lines = ["Accounts"]
     if not usage:
         return [*lines, "  no accounts configured"]
-    rows = [["ACCOUNT", "STATE", "RESETS", "WAITING"]]
+    rows = [["ACCOUNT", "STATE", "RESETS", "WAITING", "WEEKLY QUOTA"]]
     for account in usage:
         rows.append(
             [
@@ -211,6 +212,7 @@ def _accounts(usage: Sequence[AccountUsage], now: datetime) -> list[str]:
                 account.state,
                 when(account.limited_until, now) if account.limited_until else "-",
                 ", ".join(f"{repo}#{issue}" for repo, issue in account.waiting) or "-",
+                account.pace.text if account.pace else "-",
             ]
         )
     return lines + table(rows, "  ")
@@ -224,6 +226,7 @@ def render_status(
     policy: ClaimPolicy,
     now: datetime,
     accounts: Sequence[str] = (),
+    pace: Callable[[str], AccountPace | None] = lambda account: None,
 ) -> str:
     """The whole ``status`` output, one section per block, blocks separated by a blank line."""
     sections = [["Manager", f"  {manager_id}"]]
@@ -244,7 +247,8 @@ def render_status(
         if claim.state is ClaimState.PAUSED and claim.holder.manager == manager_id
     )
     account_of = {slot.name: slot.account for slot in slots}
-    sections.append(_accounts(account_usage(accounts, account_of, limited_until, paused, now), now))
+    usage = account_usage(accounts, account_of, limited_until, paused, now, pace)
+    sections.append(_accounts(usage, now))
     for repository in repositories:
         sections.append(_repository(repository, manager_id, policy, now, slots))
     if not repositories:

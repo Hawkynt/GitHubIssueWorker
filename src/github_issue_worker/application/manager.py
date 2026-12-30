@@ -194,6 +194,10 @@ class Manager:
     saw waits until it is resumed (F10.10). A run already going finishes."""
     """A graceful shutdown stops scheduling, while existing jobs keep their claims and finish."""
     refresh_workers: Callable[[], None] | None = None
+    worker_limit: Callable[[str], int | None] = lambda account: None
+    """How many workers of an account may run at once (F13.8); None for all of them."""
+    memory_low: Callable[[], bool] = lambda: False
+    """Too little memory is available for another run (F13.10); running work goes on."""
     _lock: threading.RLock = field(default_factory=threading.RLock)
     _known: dict[tuple[str, int], Issue] = field(default_factory=dict)
     _pending: dict[str, set[int]] = field(default_factory=dict)
@@ -499,6 +503,7 @@ class Manager:
                 and not slot.auth_error
                 and self._idle(slot)
                 and not self._limited(slot, now)
+                and self._may_start(slot)
             ]
             if not free or not self._turn(watch, free):
                 self._wait(watch, number, eligible)
@@ -666,6 +671,8 @@ class Manager:
             self._own[(watch.name, issue.number)] = claim.holder.worker
             if slot is None or not slot.available or slot.busy or slot.auth_error:
                 return
+            if not self._may_start(slot):
+                return
             if claim.state is ClaimState.PAUSED:
                 if self._limited(slot, self.clock.now()):
                     return
@@ -712,6 +719,15 @@ class Manager:
 
     def _idle(self, slot: WorkerSlot) -> bool:
         return not slot.busy and slot.name not in self._own.values()
+
+    def _may_start(self, slot: WorkerSlot) -> bool:
+        """Its account's number of workers and the machine's memory leave room for a run."""
+        limit = self.worker_limit(slot.account)
+        if limit is not None:
+            running = sum(1 for s in self.workers if s.busy and s.account == slot.account)
+            if running >= limit:
+                return False
+        return not self.memory_low()
 
     def _limited(self, slot: WorkerSlot, now: datetime) -> bool:
         until = self.limits.limited_until(slot.account)

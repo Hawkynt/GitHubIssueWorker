@@ -522,6 +522,7 @@ class StatusRuntime:
         self.slots = [WorkerSlot(name="alpha", agent="claude", account="personal")]
         self.state = Limits()
         self.api = SimpleNamespace(clock=Clock())
+        self.pacer = SimpleNamespace(view=lambda account: None)
         self._store = Store(claims)
 
     def watch(self, settings: object) -> SimpleNamespace:

@@ -24,6 +24,7 @@ from github_issue_worker.application.history import (
     weekly_mix,
 )
 from github_issue_worker.configuration import (
+    AccountSettings,
     ClaudeCodePortableInstallation,
     Configuration,
     DefaultsSettings,
@@ -1489,12 +1490,13 @@ def _usage(snapshot: Snapshot) -> str:
         rows.append(
             f'<tr data-account="{e(account.name)}"><td class=nowrap>{e(account.name)}</td>'
             f"<td>{state}</td><td class=nowrap>{reset}</td>"
+            f"<td>{e(account.pace.text) if account.pace else '<span class=quiet>-</span>'}</td>"
             f"<td>{waiting or '<span class=quiet>-</span>'}</td></tr>"
         )
     count = sum(1 for account in snapshot.accounts if account.state == "limited")
     content = (
         "<div class=scroll><table><thead><tr><th>Account</th><th>State</th><th>Resets</th>"
-        f"<th>Waiting</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+        f"<th>Weekly quota</th><th>Waiting</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
         if rows
         else '<p class=empty>No accounts yet. Add one under <a href="/settings">Settings</a>.</p>'
     )
@@ -1980,7 +1982,7 @@ def settings_page(
         for title, inputs in groups.items()
         if inputs
     )
-    accounts = _accounts(config)
+    accounts = _accounts(config, submitted)
     page_body = (
         "<h1>Settings</h1>"
         "<p class=lede>Everything here is also in the configuration file; saving writes the file "
@@ -1993,12 +1995,36 @@ def settings_page(
     return page("Settings", "/settings", snapshot_id, page_body, paused=paused)
 
 
-def _accounts(config: Configuration) -> str:
+ACCOUNT_FIELDS = fields_of(AccountSettings)
+"""The columns of the accounts table: every key of an account (F14.8)."""
+_ACCOUNT_COLUMNS = {
+    "workers.min": "Fewest workers",
+    "workers.max": "Most workers",
+    "useUpBefore.from": "Use up from",
+    "useUpBefore.to": "Use up to",
+}
+
+
+def _accounts(config: Configuration, submitted: Mapping[str, str] | None = None) -> str:
     rows = []
     for index, name in enumerate([*config.accounts, ""]):
+        settings = config.accounts.get(name, AccountSettings())
+        cells = []
+        for field in ACCOUNT_FIELDS:
+            key = f"accounts[{index}].{field.path}"
+            saved = display(value_at(settings, field.path))
+            value = saved if submitted is None else submitted.get(key, saved)
+            kind = "number min=1" if field.kind == "number" else "text"
+            hint = ' placeholder="all"' if field.optional else ""
+            label = _ACCOUNT_COLUMNS.get(field.path, field.label)
+            cells.append(
+                f'<td><input type={kind} style="width:7rem;min-width:0" name="{key}" value="{e(value)}"{hint} '
+                f'aria-label="{e(label)}"{_saved(saved, value)}></td>'
+            )
         rows.append(
             f'<tr><td><input name="accounts[{index}].name" value="{e(name)}" '
             f'placeholder="{"new account" if not name else ""}" aria-label="Account name"{_saved(name, name)}></td>'
+            + "".join(cells)
             + (
                 f'<td><label><input type=checkbox name="accounts[{index}].remove" value=true{_saved("false", "false")}> remove</label></td>'
                 if name
@@ -2010,8 +2036,11 @@ def _accounts(config: Configuration) -> str:
         '<fieldset class="panel wide"><legend>Accounts</legend>'
         "<p class=quiet>What workers bill against. Usage limits are tracked per account, so "
         "every worker on one account pauses together. Each worker runs one issue at a time: "
-        "add an agent again on the Workers page to run more at once.</p>"
-        "<div class=scroll><table><thead><tr><th>Name</th><th></th></tr>"
+        "add an agent again on the Workers page to run more at once. With a highest "
+        "number of workers set, how many run follows the weekly quota, so it is used up between the two "
+        "times before its reset.</p>"
+        "<div class=scroll><table><thead><tr><th>Name</th>"
+        f"{''.join(f'<th>{e(_ACCOUNT_COLUMNS.get(f.path, f.label))}</th>' for f in ACCOUNT_FIELDS)}<th></th></tr>"
         f"</thead><tbody>{''.join(rows)}</tbody></table></div></fieldset>"
     )
 

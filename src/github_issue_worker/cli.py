@@ -432,6 +432,7 @@ def _status(
             ClaimPolicy(fleet.claim_validity, fleet.claim_grace),
             runtime.api.clock.now(),
             tuple(config.accounts),
+            runtime.pacer.view,
         ),
         end="",
     )
