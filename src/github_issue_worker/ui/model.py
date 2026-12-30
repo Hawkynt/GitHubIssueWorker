@@ -108,6 +108,10 @@ class IssueView:
     paused_until: datetime | None = None
     pull_request: bool = False
     """An open pull request somebody else opened, worked like an issue (F16.10)."""
+    place: int | None = None
+    """Its place in the queue, 1 is next; None when it waits for no worker (F3.11)."""
+    place_reason: str = ""
+    """Why it stands there."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -61,6 +61,12 @@ class FakeHost:
     """Sub-issue numbers per parent, in the order they were attached."""
     links: dict[int, list[str]] = field(default_factory=dict)
     """The branches in each issue's Development panel."""
+    open_count: int | None = None
+    """What GitHub counts as open; None counts ``issues``."""
+    counted: int = 0
+    """How often GitHub answered that count."""
+    count_errors: list[Exception] = field(default_factory=list)
+    """Raised by the next counts, one each."""
     link_calls: list[tuple[int, str, str]] = field(default_factory=list)
     link_errors: list[Exception] = field(default_factory=list)
     """Raised by the next ``link_branch`` calls, one each, before anything is linked."""
@@ -96,6 +102,14 @@ class FakeHost:
             for number, issue in self.issues.items()
             if number not in self.closed and (pull_requests or not issue.is_pull_request)
         ]
+
+    def open_issue_count(self) -> int:
+        if self.count_errors:
+            raise self.count_errors.pop(0)
+        self.counted += 1
+        if self.open_count is not None:
+            return self.open_count
+        return sum("worker:skip" not in issue.labels for issue in self.open_issues())
 
     def comments(self, number: int) -> list[Comment]:
         return [comment for comment in self.issue_comments if comment.issue == number]

@@ -11,6 +11,7 @@ import pytest
 
 from github_issue_worker.application.history import RunRecord
 from github_issue_worker.application.manager import WorkerSlot
+from github_issue_worker.domain.queue import QueuePlace
 from github_issue_worker.ports.github import Response
 from github_issue_worker.ui.live import AGENT_NAMES, RuntimeBackend, issue_state, worker_model
 
@@ -139,7 +140,7 @@ def test_live_issue_shows_checkpoint_conflict_even_after_claim_release() -> None
 
     backend = object.__new__(RuntimeBackend)
     backend._runtime = SimpleNamespace(manager_id="m")
-    backend._manager = SimpleNamespace(workers=[])
+    backend._manager = SimpleNamespace(workers=[], places=())
     backend._claims = ()
     backend._checkpoints = {
         ("o/r", 42): ClaimView(
@@ -151,6 +152,22 @@ def test_live_issue_shows_checkpoint_conflict_even_after_claim_release() -> None
     assert view.worker is None and view.merge_conflict
 
 
+def test_given_a_queued_issue_when_listed_then_it_has_its_place_and_the_reason() -> None:
+    # F3.11
+    from tests.application.test_issue_run import ISSUE, T0
+
+    backend = object.__new__(RuntimeBackend)
+    backend._runtime = SimpleNamespace(manager_id="m")
+    backend._manager = SimpleNamespace(
+        workers=[], places=(QueuePlace("o/r", 42, 2, "waited 1 h, 1 open issue"),)
+    )
+    backend._claims = ()
+    backend._checkpoints = {}
+    backend._open = {"o/r": [ISSUE]}
+    (view,) = backend._issues(T0)
+    assert (view.place, view.place_reason) == (2, "waited 1 h, 1 open issue")
+
+
 def test_resumed_local_work_clears_wait_details_before_the_claim_cache_refreshes() -> None:
     from github_issue_worker.ui.model import ClaimView
     from tests.application.test_issue_run import ISSUE, T0
@@ -158,7 +175,8 @@ def test_resumed_local_work_clears_wait_details_before_the_claim_cache_refreshes
     backend = object.__new__(RuntimeBackend)
     backend._runtime = SimpleNamespace(manager_id="m")
     backend._manager = SimpleNamespace(
-        workers=[WorkerSlot("w", "codex", "a", busy=True, current=("o/r", 42))]
+        workers=[WorkerSlot("w", "codex", "a", busy=True, current=("o/r", 42))],
+        places=(QueuePlace("o/r", 42, 1, "waited 1 h, 1 open issue"),),
     )
     waiting = ClaimView(
         "o/r", 42, "m/w", True, "paused", "implement", T0, T0, "issue/42", T0, True, "Rate control"
@@ -169,6 +187,7 @@ def test_resumed_local_work_clears_wait_details_before_the_claim_cache_refreshes
     (view,) = backend._issues(T0)
     assert view.state == "worked here"
     assert view.wait_reason == "" and view.paused_until is None
+    assert view.place is None
     assert not view.merge_conflict
 
 
@@ -224,7 +243,7 @@ def _issue_backend(tmp_path: Path):  # type: ignore[no-untyped-def]
     slot = WorkerSlot("w", "claude", "a")
     backend = object.__new__(RuntimeBackend)
     backend._runtime = runtime
-    backend._manager = SimpleNamespace(workers=[slot])
+    backend._manager = SimpleNamespace(workers=[slot], places=())
     backend._history = []
     backend._history_at = 0.0
     backend._claims_at = time.monotonic()

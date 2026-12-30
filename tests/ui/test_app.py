@@ -1016,3 +1016,12 @@ def test_a_worked_pull_request_is_marked_and_links_to_the_pull_request() -> None
 
 def test_the_issues_page_demo_shows_a_pull_request(client: TestClient) -> None:
     assert ">PR<" in client.get("/").text
+
+
+def test_given_waiting_issues_when_shown_then_the_next_comes_first_and_says_why(
+    client: TestClient,
+) -> None:
+    # F3.11
+    html = client.get("/").text
+    following, later = html.index("next: newly written; waited 12 min"), html.index("place 2: ")
+    assert following < later
