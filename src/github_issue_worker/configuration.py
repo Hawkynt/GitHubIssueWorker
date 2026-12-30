@@ -43,8 +43,10 @@ def _parse_duration(value: object) -> object:
     if not match:
         raise ValueError("expected a duration as [days.]hh:mm:ss")
     hours, minutes, seconds = (int(match[name]) for name in ("hours", "minutes", "seconds"))
-    if hours > 23 or minutes > 59 or seconds > 59:
-        raise ValueError("hours must be below 24, minutes and seconds below 60")
+    if minutes > 59 or seconds > 59:
+        raise ValueError("minutes and seconds must be below 60")
+    if hours > 23 and match["days"] is not None:
+        raise ValueError("hours must be below 24 when days are given")
     return timedelta(days=int(match["days"] or 0), hours=hours, minutes=minutes, seconds=seconds)
 
 
@@ -62,7 +64,7 @@ Duration = Annotated[
     BeforeValidator(_parse_duration),
     PlainSerializer(_format_duration, return_type=str, when_used="json"),
 ]
-"""A ``[days.]hh:mm:ss`` duration, e.g. ``00:05:00`` or ``7.00:00:00``."""
+"""A ``[days.]hh:mm:ss`` duration, e.g. ``00:05:00``, ``24:00:00`` or ``7.00:00:00``."""
 
 AgentKind = Literal["claude", "codex", "copilot", "antigravity", "opencode", "command", "remote"]
 RepositoryName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
@@ -90,6 +92,8 @@ class ManagerSettings(_Settings):
     portable_roots: list[str] = Field(default_factory=list)
     """ClaudeCodePortable folders worker detection searches besides ``~/ClaudeCodePortable`` and the
     portable session this manager may run in."""
+    min_available_memory_gb: float = Field(default=6, ge=0)
+    """No new run starts with less memory available (F13.10); 0 switches the check off."""
 
 
 class UiSettings(_Settings):
@@ -98,9 +102,27 @@ class UiSettings(_Settings):
     token: str | None = None
 
 
+class WorkerCount(_Settings):
+    """How many of an account's workers run at once, following its weekly quota (F13.8)."""
+
+    min: int = Field(default=1, ge=1)
+    max: int | None = Field(default=None, ge=1)
+    """``None``: the account is not paced and every one of its workers runs."""
+
+
+class UseUpBefore(_Settings):
+    """When before its reset the weekly quota of a paced account shall be used up."""
+
+    earliest: Duration = Field(default=timedelta(hours=24), alias="from")
+    latest: Duration = Field(default=timedelta(hours=6), alias="to")
+
+
 class AccountSettings(_Settings):
     """What a worker bills against: usage limits are shared by every worker on one account. Each
     worker runs one issue at a time; more at once means adding the agent again (F12.11)."""
+
+    workers: WorkerCount = Field(default_factory=WorkerCount)
+    use_up_before: UseUpBefore = Field(default_factory=UseUpBefore)
 
 
 class HueSegment(_Settings):
@@ -308,6 +330,19 @@ def _json_path(location: tuple[int | str, ...]) -> str:
 
 def _semantic_problems(config: Configuration) -> list[Problem]:
     problems: list[Problem] = []
+    for name, account in config.accounts.items():
+        at = f"accounts.{name}"
+        if account.workers.max is not None and account.workers.max < account.workers.min:
+            problems.append(
+                Problem(path=f"{at}.workers.max", message="must not be below workers.min")
+            )
+        if account.use_up_before.earliest <= account.use_up_before.latest:
+            problems.append(
+                Problem(
+                    path=f"{at}.useUpBefore.from",
+                    message="must be longer before the reset than useUpBefore.to",
+                )
+            )
     seen: set[str] = set()
     for index, worker in enumerate(config.workers):
         at = f"workers[{index}]"

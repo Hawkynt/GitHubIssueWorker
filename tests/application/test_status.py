@@ -4,6 +4,7 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from github_issue_worker.application.manager import WorkerSlot
+from github_issue_worker.application.pacing import AccountPace
 from github_issue_worker.application.status import (
     RepositoryClaims,
     known_managers,
@@ -207,8 +208,14 @@ def test_the_same_claims_and_clock_render_the_same_text() -> None:
 
 def account_rows(text: str) -> dict[str, list[str]]:
     rows = section(text, "Accounts")
-    assert re.split(r"\s{2,}", rows[0].strip()) == ["ACCOUNT", "STATE", "RESETS", "WAITING"]
-    return {cells[0]: cells[1:] for cells in (re.split(r"\s{2,}", r.strip()) for r in rows[1:])}
+    assert re.split(r"\s{2,}", rows[0].strip()) == [
+        "ACCOUNT",
+        "STATE",
+        "RESETS",
+        "WAITING",
+        "WEEKLY QUOTA",
+    ]
+    return {cells[0]: cells[1:-1] for cells in (re.split(r"\s{2,}", r.strip()) for r in rows[1:])}
 
 
 def anthropic_slots() -> list[WorkerSlot]:
@@ -369,3 +376,13 @@ def test_given_open_unserved_issues_when_rendered_then_each_is_listed_with_routi
         "    #7     needs:windows            Windows installer path",
         "    #19    agent:claude, needs:gpu  GPU benchmark fails",
     ]
+
+
+def test_a_paced_account_shows_its_weekly_use_and_number_of_workers() -> None:
+    pace = {"anthropic-max": AccountPace(workers=2, maximum=4, used=0.46)}
+    text = render_status(
+        ME, anthropic_slots(), {}.get, [], POLICY, NOW, ("anthropic-max", "openai-plus"), pace.get
+    )
+    rows = section(text, "Accounts")
+    assert rows[1].endswith("46% of the week used, 2 of 4 workers")
+    assert rows[2].endswith("-")

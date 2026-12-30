@@ -215,6 +215,7 @@ class RuntimeBackend:
             self._runtime.state.limited_until,
             paused,
             now,
+            self._runtime.pacer.view,
         )
 
     def _issues(self, now: datetime) -> tuple[IssueView, ...]:

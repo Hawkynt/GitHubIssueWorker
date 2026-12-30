@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from github_issue_worker.application.dry_run import would
+from github_issue_worker.application.pacing import PaceState
 from github_issue_worker.application.poller import PollState
+from github_issue_worker.domain.quota import QuotaReading
 
 
 def _time(value: str | None) -> datetime | None:
@@ -116,6 +118,37 @@ class JsonStateStore:
     def set_limited(self, account: str, until: datetime | None) -> None:
         with self._lock:
             self._data.setdefault("accounts", {})[account] = _stamp(until)
+            self._save()
+
+    def pace(self, account: str) -> PaceState | None:
+        """The number of workers a paced account runs, and the readings behind it (F13.8)."""
+        raw = self._data.get("pace", {}).get(account)
+        if not raw:
+            return None
+        return PaceState(
+            workers=int(raw["workers"]),
+            decided_at=datetime.fromisoformat(raw["decidedAt"]),
+            readings=tuple(
+                QuotaReading(
+                    datetime.fromisoformat(reading["at"]),
+                    float(reading["used"]),
+                    datetime.fromisoformat(reading["resetsAt"]),
+                )
+                for reading in raw["readings"]
+            ),
+        )
+
+    def set_pace(self, account: str, state: PaceState) -> None:
+        raw = {
+            "workers": state.workers,
+            "decidedAt": _stamp(state.decided_at),
+            "readings": [
+                {"at": _stamp(r.at), "used": r.used, "resetsAt": _stamp(r.resets_at)}
+                for r in state.readings
+            ],
+        }
+        with self._lock:
+            self._data.setdefault("pace", {})[account] = raw
             self._save()
 
     def paused(self) -> bool:
