@@ -201,6 +201,7 @@ class RuntimeBackend:
             self._accounts(now),
             self._runtime.state.paused(),
             self._manager.stopping(),
+            self._manager.low_disk,
         )
 
     def _accounts(self, now: datetime) -> tuple[AccountUsage, ...]:

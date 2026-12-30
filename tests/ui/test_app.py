@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from github_issue_worker.configuration import Configuration, RepositorySettings, WorkerSettings
+from github_issue_worker.ui import pages
 from github_issue_worker.ui.app import create_app
 from github_issue_worker.ui.demo import DemoBackend
 from github_issue_worker.ui.pages import STYLE
@@ -1025,3 +1026,11 @@ def test_given_waiting_issues_when_shown_then_the_next_comes_first_and_says_why(
     html = client.get("/").text
     following, later = html.index("next: newly written; waited 12 min"), html.index("place 2: ")
     assert following < later
+
+
+def test_given_low_disk_space_then_the_issues_and_cockpit_pages_say_why_nothing_starts() -> None:
+    snapshot = DemoBackend().snapshot()
+    low = replace(snapshot, low_disk="1.0 GB free, 5 GB needed")
+    for text in (pages.issues_page(low), pages.cockpit_page(low, [])):
+        assert "Low disk space" in text and "1.0 GB free, 5 GB needed" in text
+    assert "Low disk space" not in pages.issues_page(snapshot)

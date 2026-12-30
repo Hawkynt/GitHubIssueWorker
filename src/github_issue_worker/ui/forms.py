@@ -21,7 +21,7 @@ from github_issue_worker.configuration import ModelColorsSettings, _format_durat
 FieldKind = Literal["bool", "number", "text", "duration", "choice", "list", "secret", "env"]
 
 SECRETS = frozenset({"ui.token"})
-ACRONYMS = {"Ci": "CI", "ci": "CI", "usd": "USD"}
+ACRONYMS = {"Ci": "CI", "ci": "CI", "usd": "USD", "gb": "GB"}
 
 HELP: dict[str, str] = {
     "manager.name": "Shown in logs, in the fleet view and in claims. Default: the host name.",
@@ -29,6 +29,10 @@ HELP: dict[str, str] = {
     "manager.home": "Home directory gh and git run with. Default: your account's home.",
     "manager.portableRoots": (
         "ClaudeCodePortable folders searched for agents besides ~/ClaudeCodePortable."
+    ),
+    "manager.minFreeDiskGb": (
+        "With less free disk space, in GB, finished worktrees are removed, then no run starts "
+        "until there is room. 0 switches the check off."
     ),
     "pollInterval": "Time between polls of one repository.",
     "trustedUsers": "Logins trusted in addition to everyone with write access.",
