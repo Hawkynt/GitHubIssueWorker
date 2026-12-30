@@ -121,7 +121,7 @@ Write `.ghiw/outcome.json`, following the JSON schema in `.ghiw/outcome.schema.j
   id: the `reply` posted to it (what you changed, or why you did not), and `resolved` true when your
   change settles it; otherwise an empty list;
 - `waitFor`: 0;
-- `bundle`: an empty list.
+- `bundle`: an empty list, unless a section below says otherwise.
 """
 
 TOGETHER = """\
@@ -132,6 +132,13 @@ applies to each of them. Make one commit per issue, with its specification, test
 documentation, and put the issue's number at the end of the subject, like
 `+ retries are counted (#{example})`. No commit may contain or name two issues. Run the whole build
 and test suite once, after the last issue.
+
+One of {others} that needs an answer, or cannot be done, must not hold up the rest: take its commits
+out of the branch, finish the others, and answer `done` with an entry for it in `bundle`: its number
+in `issue`, `fits` false, the `reason` in one or two sentences, and its `questions`, if an answer
+would help. The reason and the questions are posted on that issue. `outcome` and the `questions`
+beside it are about #{leader}. If only that one cannot go on, answer `needs-input` or `impossible`:
+the others are then worked without it.
 """
 
 
@@ -170,7 +177,8 @@ with this issue saves a build, a test run and a pull request each. Put one entry
 
 A candidate fits when it is small and clear, and either changes the same area or files as this issue
 or does not get in its way at all. It does not fit when it is large, when it needs a decision or an
-answer first, when it depends on something that is not merged yet, or when this issue is large
+answer first (put what has to be answered in its `questions`, like your own; they are posted on that
+issue), when it depends on something that is not merged yet, or when this issue is large
 itself. If in doubt it does not fit: it is then worked on its own, and nothing is lost.
 
 For each candidate that fits, `restatement` restates it in the same way as this issue; without one
@@ -238,10 +246,12 @@ def build_prompt(
     may_wait: bool = False,
     companions: Iterable[Companion] = (),
     bundle_labels: Iterable[str] = (),
+    asked: Iterable[Comment] = (),
 ) -> str:
     """``may_split`` offers the understanding run to split the issue into sub-issues (F4.6), and
     ``may_wait`` to put it off until one of ``open_pulls`` is closed (F4.7). ``companions`` are
-    the issues worked in the same run; to the understanding run they are candidates (F4.8)."""
+    the issues worked in the same run; to the understanding run they are candidates (F4.8).
+    ``asked`` are the questions that ``comments`` answer (F4.9)."""
     others = list(companions)
     numbers = {other.issue.number for other in others}
     parts = [
@@ -260,6 +270,12 @@ def build_prompt(
         for comment in comments:
             where = f" on #{comment.issue}" if comment.issue in numbers else ""
             parts += [f"**{comment.author.login}** wrote{where}:", "", comment.body.strip(), ""]
+    questions = list(asked)
+    if questions:
+        parts += ["", "## Asked before", "", "The newest comments above answer this:", ""]
+        for question in questions:
+            where = f"On #{question.issue}:\n\n" if question.issue in numbers else ""
+            parts += [where + question.body.strip(), ""]
 
     choices = sorted(label_choices) if label_choices is not None else None
     if understanding:
@@ -316,7 +332,14 @@ def build_prompt(
         parts += ["", CONTRACT]
         if others:
             listing = ", ".join(f"#{number}" for number in (issue.number, *sorted(numbers)))
-            parts.append(TOGETHER.format(issues=listing, example=others[0].issue.number))
+            parts.append(
+                TOGETHER.format(
+                    issues=listing,
+                    others=", ".join(f"#{number}" for number in sorted(numbers)),
+                    leader=issue.number,
+                    example=others[0].issue.number,
+                )
+            )
     if choices:
         parts += [
             "## Labels",

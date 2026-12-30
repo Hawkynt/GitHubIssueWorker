@@ -1326,7 +1326,7 @@ operational items, demonstrated on a real repository. Commits that implement an 
   pull request, with at least one commit per issue that names it and a `Closes` line for each, and
   are closed with it, also by the merge train. A takeover takes the whole bundle. Never bundled:
   pull requests, sub-issues, `priority:high`, issues that were started before.
-- [ ] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
+- [x] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
   and the others go on. One nobody has started on is released at once with its question posted, and
   whoever takes it after the answer gets both in the brief. When the first issue leaves before a pull
   request is open, the next one leads the others; afterwards its question holds the bundle.

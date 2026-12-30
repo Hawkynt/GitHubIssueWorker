@@ -750,7 +750,7 @@ class Manager:
         """Claim further queued issues for a run that starts on a new one (F4.8), and return what
         was said on them. Whether they fit is for the understanding run to say."""
         leader = context.issue
-        if watch.max_bundle < 2 or not may_join(leader):
+        if watch.max_bundle < 2 or not may_join(leader) or handle.claim.bundle is not None:
             return handle, ()
         queued = self._pending.get(watch.name, set()) | set(self._turns.get(watch.name, ()))
         known = [self._known.get((watch.name, n)) for n in self._in_turn(watch, queued)]
