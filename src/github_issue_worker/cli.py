@@ -386,6 +386,7 @@ def _watch(
             while any(slot.busy for slot in manager.workers):
                 # `stop` is already set: waiting on it would spin until the jobs finish.
                 threading.Event().wait(_DRAIN_WAIT_SECONDS)
+                manager.show_presence()
             if server is not None:
                 server.stop()
             return 0
