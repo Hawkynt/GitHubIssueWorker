@@ -122,7 +122,7 @@ CONFIG = {
         },
         {"name": "opencode", "agent": "opencode", "account": "local-gpu", "priority": 10},
     ],
-    "fleet": {"claimValidity": "7.00:00:00", "maxTakeovers": 3},
+    "fleet": {"claimValidity": "7.00:00:00", "maxTakeovers": 3, "order": "fewest-issues"},
     "defaults": {"mergeMethod": "squash", "checksTimeout": "01:00:00"},
     "repositories": [
         {"repository": "acme/telemetry-gateway", "test": "pytest -q"},
@@ -439,7 +439,20 @@ ISSUES: tuple[IssueView, ...] = (
         pull_request=True,
     ),
     IssueView(
-        "acme/design-tokens", 12, "Rename the colour tokens to their roles", "waiting for a worker"
+        "acme/design-tokens",
+        12,
+        "Rename the colour tokens to their roles",
+        "waiting for a worker",
+        place=2,
+        place_reason="waited 7 h, 4 open issues",
+    ),
+    IssueView(
+        "acme/billing-cli",
+        102,
+        "Totals are wrong for credit notes",
+        "waiting for a worker",
+        place=1,
+        place_reason="newly written; waited 12 min, 38 open issues",
     ),
     IssueView(
         "acme/design-tokens",

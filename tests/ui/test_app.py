@@ -1031,3 +1031,12 @@ def test_given_an_account_bound_that_is_refused_then_what_was_typed_stays(
     assert "accounts.anthropic-max.workers.max" in response.text
     assert re.search(r'name="accounts\[0\]\.workers\.min" value="7"', response.text)
     assert backend.config() is before
+
+
+def test_given_waiting_issues_when_shown_then_the_next_comes_first_and_says_why(
+    client: TestClient,
+) -> None:
+    # F3.11
+    html = client.get("/").text
+    following, later = html.index("next: newly written; waited 12 min"), html.index("place 2: ")
+    assert following < later

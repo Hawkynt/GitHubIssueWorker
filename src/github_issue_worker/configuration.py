@@ -29,6 +29,7 @@ from pydantic.alias_generators import to_camel
 
 from github_issue_worker.domain.agent_options import effort_levels
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS
+from github_issue_worker.domain.queue import FleetOrder
 
 _DURATION = re.compile(
     r"^(?:(?P<days>\d+)\.)?(?P<hours>\d{1,2}):(?P<minutes>\d{2}):(?P<seconds>\d{2})$"
@@ -223,6 +224,8 @@ class FleetSettings(_Settings):
     checkpoint_interval: Duration = timedelta(minutes=5)
     release_broken_after: Duration = timedelta(hours=1)
     max_takeovers: int = Field(default=3, ge=1)
+    order: FleetOrder = "weight"
+    """Which repository gets a free worker (F3.9, F3.10)."""
     stop_claiming_at: float = Field(default=0.9, ge=0, le=1)
     local_hand_off: bool = True
     hand_off_when_paused_longer_than: Duration | None = None

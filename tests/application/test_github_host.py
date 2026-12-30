@@ -717,6 +717,21 @@ def test_given_dry_run_when_a_review_thread_is_answered_and_resolved_then_nothin
     assert '"thread": "T1"' in caplog.text
 
 
+def test_open_issues_are_counted_without_the_skipped_ones_in_one_request() -> None:
+    # F3.10; the answer's shape as GitHub sends it
+    counted = {"issues": {"totalCount": 1500}, "skipped": {"totalCount": 40}}
+    gh, api = host({("POST", "graphql"): {"data": {"repository": counted}}})
+    assert gh.open_issue_count() == 1460
+    ((_, _, sent),) = api.calls
+    assert sent["variables"]["skip"] == ["worker:skip"]
+
+
+def test_counting_the_issues_of_a_repository_that_is_gone_fails() -> None:
+    gh, _ = host({("POST", "graphql"): {"data": {"repository": None}}})
+    with pytest.raises(GitHubError):
+        gh.open_issue_count()
+
+
 def test_open_pull_requests_are_listed_with_their_conflicts_and_files_page_by_page() -> None:
     def node(number: int, mergeable: str, **changes: object) -> dict[str, object]:
         return {

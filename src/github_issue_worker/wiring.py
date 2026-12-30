@@ -638,6 +638,7 @@ class Runtime:
                 self.watches.pop(name, None)
         self.config = config
         manager.trusted_users = tuple(config.trusted_users)
+        manager.order = config.fleet.order
         manager.manager_tags = frozenset(config.manager.tags)
 
         for name, settings in wanted.items():
@@ -806,6 +807,7 @@ class Runtime:
             refresh_workers=self.refresh_workers,
             worker_limit=lambda account: self.pacer.limit(account),
             memory_low=self.memory_low,
+            order=self.config.fleet.order,
             paused=self.state.paused,
         )
 
