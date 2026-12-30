@@ -53,6 +53,7 @@ from github_issue_worker.domain.work import (
 from github_issue_worker.ports.claims import ClaimStore, ClaimStoreError
 from github_issue_worker.ports.clock import Clock
 from github_issue_worker.ports.github import GhUnavailable, GitHubError, RateLimited
+from github_issue_worker.ports.presence import PresenceStore
 from github_issue_worker.ports.repository import Blocker, RepositoryHost, RepositorySuspended
 
 log = logging.getLogger(__name__)
@@ -133,6 +134,8 @@ class RepositoryWatch:
     store: ClaimStore
     mode: Literal["all", "labeled"] = "all"
     process_backlog: bool = False
+    presence: PresenceStore | None = None
+    """Where the managers of this repository show themselves to each other (F11.10)."""
     issues: bool = True
     """False: issue events are ignored, nothing is labelled or claimed; held work finishes."""
     pull_requests: bool = False
@@ -195,7 +198,11 @@ class Manager:
     """A graceful shutdown stops scheduling, while existing jobs keep their claims and finish."""
     refresh_workers: Callable[[], None] | None = None
     worker_limit: Callable[[str], int | None] = lambda account: None
-    """How many workers of an account may run at once (F13.8); None for all of them."""
+    """How many workers of an account may run here at once (F13.8); None for all of them."""
+    refresh_accounts: Callable[[list[RepositoryWatch]], None] | None = None
+    """Exchanges presence through the repositories with confirmed access, then paces (F13.11)."""
+    reserve: Callable[[str], bool] = lambda account: True
+    """Take one of the workers an account shares with other managers, just before a start."""
     memory_low: Callable[[], bool] = lambda: False
     """Too little memory is available for another run (F13.10); running work goes on."""
     _lock: threading.RLock = field(default_factory=threading.RLock)
@@ -282,12 +289,23 @@ class Manager:
             self._initialized.add(watch.name)
         return True
 
+    def _accessible(self, watch: RepositoryWatch) -> bool:
+        checked = self._access_checked.get(watch.name)
+        return (
+            checked is not None
+            and checked[0] is watch
+            and not watch.suspension_reason
+            and not watch.stopping.is_set()
+        )
+
     def tick(self) -> None:
         if self.stopping():
             return
         if self.refresh_workers is not None:
             self.refresh_workers()
         watches = list(self.repositories)
+        if self.refresh_accounts is not None:
+            self.refresh_accounts([w for w in watches if self._accessible(w)])
         if watches:
             # Round robin: each pass starts one repository further, so none is always first.
             start = self._rotation % len(watches)
@@ -520,8 +538,12 @@ class Manager:
                 self._pending[watch.name].add(number)
                 self._label(watch, number, "worker:queued")
                 return
-            slot = min(free, key=lambda candidate: candidate.priority)
             if self.stopping():
+                return
+            by_priority = sorted(free, key=lambda candidate: candidate.priority)
+            slot = next((s for s in by_priority if self.reserve(s.account)), None)
+            if slot is None:
+                self._wait(watch, number, eligible)
                 return
             self._serial += 1
             self._served[watch.name] = self._serial
@@ -678,6 +700,9 @@ class Manager:
                     return
                 if claim.paused_until and claim.paused_until > self.clock.now():
                     return
+            if not self.reserve(slot.account):
+                return
+            if claim.state is ClaimState.PAUSED:
                 handle = watch.coordinator.resume(handle)
             kind = RunKind.PULL_REQUEST if issue.is_pull_request else RunKind.CONTINUATION
             self._start(watch, slot, handle, issue, new_input(context), kind)
