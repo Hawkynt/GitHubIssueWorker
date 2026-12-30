@@ -12,7 +12,13 @@ from github_issue_worker.application.dry_run import would
 from github_issue_worker.application.poller import parse_comment, parse_issue
 from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
-from github_issue_worker.domain.pull_request import ReviewActivity
+from github_issue_worker.domain.merge_train import (
+    TRAIN_BRANCH,
+    TRAIN_STATUS,
+    TRAIN_WORKFLOW,
+    pulls_in_batch,
+)
+from github_issue_worker.domain.pull_request import FAILED_CONCLUSIONS, ReviewActivity
 from github_issue_worker.ports.github import GitHubApi, GitHubError, Response, next_link
 from github_issue_worker.ports.repository import (
     CREATED_LABEL_COLOR,
@@ -22,6 +28,7 @@ from github_issue_worker.ports.repository import (
     RepositoryInfo,
     ReviewState,
     ReviewThread,
+    TrainStatus,
     WaitingRun,
 )
 from github_issue_worker.product import MARKER_PREFIX
@@ -70,7 +77,8 @@ def _pull(data: dict[str, Any]) -> PullRequest:
         head_sha=data["head"]["sha"],
         url=data.get("html_url", ""),
         mergeable_state=str(data.get("mergeable_state") or "unknown"),
-        merged=bool(data.get("merged")),
+        # A listing has no ``merged``, only the time of the merge.
+        merged=bool(data.get("merged") or data.get("merged_at")),
         title=str(data.get("title") or ""),
         state=str(data.get("state") or "open"),
         head_ref=str(data["head"].get("ref") or ""),
@@ -80,6 +88,8 @@ def _pull(data: dict[str, Any]) -> PullRequest:
         maintainer_can_modify=bool(data.get("maintainer_can_modify")),
         author=str((data.get("user") or {}).get("login") or ""),
         body=str(data.get("body") or ""),
+        labels=frozenset(str(label["name"]) for label in data.get("labels") or []),
+        merge_sha=str(data.get("merge_commit_sha") or "") if data.get("merged") else "",
     )
 
 
@@ -529,6 +539,85 @@ class GitHubHost:
             params={"head": f"{owner}:{branch}", "state": "all", "per_page": "100"},
         ).body
         return [_pull(data) for data in pulls or []]
+
+    def has_merge_train(self) -> bool:
+        try:
+            self.api.request("GET", self._path(f"contents/{TRAIN_WORKFLOW}"))
+        except GitHubError as error:
+            if error.status != 404:
+                raise
+            return False
+        return True
+
+    def labelled(self, label: str) -> list[Issue]:
+        found: list[Issue] = []
+        response = self.api.request(
+            "GET",
+            self._path("issues"),
+            params={"state": "all", "labels": label, "per_page": "100"},
+        )
+        while True:
+            found += [parse_issue(item) for item in response.body or []]
+            page = next_link(response.headers)
+            if page is None:
+                return found
+            response = self.api.request("GET", page)
+
+    def train_batch(self) -> frozenset[int]:
+        base = quote(self.info().default_branch, safe="")
+        try:
+            data = self.api.request("GET", self._path(f"compare/{base}...{TRAIN_BRANCH}")).body
+        except GitHubError as error:
+            if error.status != 404:
+                raise
+            return frozenset()  # no batch is running
+        commits = (data or {}).get("commits") or []
+        return pulls_in_batch(str(entry["commit"]["message"]) for entry in commits)
+
+    def train_status(self, sha: str) -> TrainStatus | None:
+        # Newest first, by GitHub's documented order.
+        listed = self.api.request(
+            "GET", self._path(f"commits/{sha}/statuses"), params={"per_page": "100"}
+        ).body
+        for status in listed or []:
+            if status.get("context") == TRAIN_STATUS:
+                return TrainStatus(
+                    str(status.get("state") or ""),
+                    str(status.get("description") or ""),
+                    str(status.get("target_url") or ""),
+                )
+        return None
+
+    def failed_jobs(self, run_url: str) -> list[Check]:
+        run = re.search(r"/actions/runs/(\d+)", run_url)
+        if run is None:
+            return []
+        jobs: list[dict[str, Any]] = []
+        try:
+            response = self.api.request(
+                "GET", self._path(f"actions/runs/{run[1]}/jobs"), params={"per_page": "100"}
+            )
+            while True:
+                jobs += (response.body or {}).get("jobs") or []
+                page = next_link(response.headers)
+                if page is None:
+                    break
+                response = self.api.request("GET", page)
+        except GitHubError as error:
+            if error.status not in (404, 410):  # the run was deleted
+                raise
+        return [
+            Check(str(job["name"]), str(job["status"]), job["conclusion"], id=int(job["id"]))
+            for job in jobs
+            if job.get("conclusion") in FAILED_CONCLUSIONS
+        ]
+
+    def behind(self, base: str, sha: str) -> bool:
+        data = self.api.request("GET", self._path(f"compare/{quote(base, safe='')}...{sha}")).body
+        return int((data or {}).get("behind_by") or 0) > 0
+
+    def retarget(self, number: int, base: str) -> None:
+        self._write("PATCH", self._path(f"pulls/{number}"), body={"base": base})
 
     def create_sub_issue(self, parent: int, title: str, body: str, labels: list[str]) -> int:
         data = self._write(

@@ -16,6 +16,7 @@ ISSUE_STATES = (
     "shipping",
     "needs-input",
     "awaiting-review",
+    "train",
     "failed",
     "split",
     "skipped",
@@ -39,6 +40,7 @@ def issue_state(issue: Issue, claim: Claim | None, policy: ClaimPolicy, now: dat
         if claim.state is ClaimState.RELEASED and claim.step in (
             "needs-input",
             "awaiting-review",
+            "train",
             "failed",
             "split",
         ):

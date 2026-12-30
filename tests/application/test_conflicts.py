@@ -22,6 +22,7 @@ from github_issue_worker.ports.repository import PullRequest
 from github_issue_worker.ports.workspace import CommitInfo
 from tests.application.test_issue_run import Harness, done, ok, step
 from tests.application.test_manager import ME, OWNER, POLICY, T0, Fixture, Recorded, issue, slot
+from tests.application.test_merge_train import TrainFixture
 from tests.application.test_pull_request_run import BRANCH, GREEN, RED, pull_harness
 
 REPO = "Hawkynt/ShiftDiff"
@@ -484,3 +485,42 @@ def test_given_issues_switched_off_when_a_conflict_finds_no_free_worker_then_it_
     f.manager.workers[0].enabled = True
     f.manager.tick()
     assert [run.issue for run in f.runs] == [8]
+
+
+# --- together with a merge train (F7.9) ---------------------------------------------------------
+
+
+def at_train(f: TrainFixture, step: str) -> None:
+    f.watch.pull_requests = True
+    own(f, step)
+    f.host.branch_pulls["issue/3-retry"] = [f.host.pulls[9]]
+    f.host.states = ["dirty"]
+    f.workspace.rebase_ok = False
+    f.workspace.trees[3] = [CommitInfo("h9", "+ part 0\n\n+ done")]
+    f.workspace.remote["issue/3-retry"] = "h9"
+
+
+def test_given_a_parked_conflict_and_a_train_when_repaired_then_it_is_handed_over(
+    tmp_path: Path,
+) -> None:
+    f = TrainFixture(tmp_path)
+    at_train(f, "awaiting-review")
+    f.manager.tick()
+    ((number, prompt),) = f.prompts
+    assert number == 3 and "conflicts with `main`" in prompt and "command that generates" in prompt
+    claim = f.store.current(3)
+    assert claim is not None and claim.step == "train"
+    assert claim.conflict_repair == ConflictRepair("h9", "m1", 1)
+
+
+def test_given_a_conflict_at_the_train_when_repaired_then_only_the_trains_rounds_count(
+    tmp_path: Path,
+) -> None:
+    f = TrainFixture(tmp_path)
+    at_train(f, "train")
+    f.host.issues[3] = replace(f.host.issues[3], labels=frozenset({"worker:train"}))
+    f.manager.tick()
+    assert [number for number, _ in f.prompts] == [3]
+    claim = f.store.current(3)
+    assert claim is not None and claim.step == "train"
+    assert (claim.repairs, claim.conflict_repair) == (1, None)
