@@ -872,7 +872,7 @@ verified, gate-checked commits.
 view, the *unserved* check, and shared account limits. It never decides a takeover, only the claim
 does. A manager not seen for an hour shows as offline, and its presence ref is pruned after 30 days.
 It is published as soon as the manager has confirmed access to the repository, also while the manager
-is paused. Per account it holds the number of running workers and, for a
+is paused or finishes its last runs before it exits. Per account it holds the number of running workers and, for a
 [paced](#-usage-limits) account, `workers.max`, the current number and the latest weekly reading:
 
 ```json

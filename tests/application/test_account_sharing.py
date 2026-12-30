@@ -325,6 +325,27 @@ def test_given_no_reservation_then_an_issue_at_the_train_keeps_its_label(tmp_pat
     assert len(f.prompts) == 2
 
 
+def test_given_a_drain_then_the_presence_is_still_renewed_and_a_failure_does_not_end_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    f = Fixture([slot("one")])
+    f.manager.tick()
+    seen: list[list[str]] = []
+    f.manager.refresh_accounts = lambda watches: seen.append([w.name for w in watches])
+    f.manager.stopping = lambda: True
+    f.manager.tick()
+    assert seen == []
+    f.manager.show_presence()
+    assert seen == [[f.watch.name]]
+
+    def broken(watches: object) -> None:
+        raise OSError("disk full")
+
+    f.manager.refresh_accounts = broken
+    f.manager.show_presence()
+    assert "presence not renewed" in caplog.text
+
+
 def test_accounts_are_exchanged_only_through_repositories_with_confirmed_access() -> None:
     f = Fixture([slot("one")])
     seen: list[list[str]] = []

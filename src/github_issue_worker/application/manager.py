@@ -422,6 +422,16 @@ class Manager:
         else:
             self._show_shares()
 
+    def show_presence(self) -> None:
+        """While the last runs finish without further passes, the other managers still count them,
+        and hear when one ends (F13.11). A failure never ends the waiting for them."""
+        if self.refresh_accounts is None:
+            return
+        try:
+            self.refresh_accounts([w for w in self.repositories if self._accessible(w)])
+        except Exception:
+            log.exception("presence not renewed while the last runs finish")
+
     def _start_waiting(self, watches: list[RepositoryWatch]) -> None:
         """Repositories new to this order start to wait at the same moment, so none is ahead."""
         now = self.clock.now()
