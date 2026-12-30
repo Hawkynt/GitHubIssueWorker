@@ -56,6 +56,42 @@ def configuration_identity(configuration: Path) -> str:
     return hashlib.sha256(os.fsencode(canonical)).hexdigest()
 
 
+def _open_files(
+    files: ExitStack, configuration: Path, directory: Path | None
+) -> tuple[BinaryIO, BinaryIO]:
+    """The publication file, locked, and the owner file, not yet: until the first is closed
+    nobody else acquires, publishes or probes."""
+    key = configuration_identity(configuration)
+    directory = directory or Path(tempfile.gettempdir()) / "GitHubIssueWorker-locks"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    publication = files.enter_context((directory / f"{key}.guard").open("a+b"))
+    deadline = time.monotonic() + 2
+    while not _try_lock(publication):
+        if time.monotonic() >= deadline:
+            raise ManagerLockError(f"{configuration}: timed out publishing manager lock")
+        time.sleep(0.01)
+    return publication, files.enter_context((directory / f"{key}.lock").open("a+b"))
+
+
+def _owner_pid(owner: BinaryIO) -> int:
+    owner.seek(1)
+    pid = int(owner.read().decode("ascii").strip())
+    if pid <= 0:
+        raise ValueError("invalid owner PID")
+    return pid
+
+
+def manager_pid(configuration: Path, directory: Path | None = None) -> int | None:
+    """The PID of the manager that owns this configuration, or None, without becoming its owner:
+    a manager starting meanwhile waits for the answer instead of being refused."""
+    with ExitStack() as files:
+        try:
+            _, owner = _open_files(files, configuration, directory)
+            return None if _try_lock(owner) else _owner_pid(owner)
+        except (OSError, ValueError) as error:
+            raise ManagerLockError(f"{configuration}: cannot read manager lock: {error}") from error
+
+
 @contextmanager
 def manager_lock(configuration: Path, directory: Path | None = None) -> Iterator[Path]:
     """Acquire exclusive ownership or report the existing PID; fail closed on I/O errors.
@@ -65,22 +101,9 @@ def manager_lock(configuration: Path, directory: Path | None = None) -> Iterator
     with ExitStack() as files:
         try:
             target = configuration.resolve()
-            key = configuration_identity(target)
-            directory = directory or Path(tempfile.gettempdir()) / "GitHubIssueWorker-locks"
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            publication = files.enter_context((directory / f"{key}.guard").open("a+b"))
-            deadline = time.monotonic() + 2
-            while not _try_lock(publication):
-                if time.monotonic() >= deadline:
-                    raise ManagerLockError(f"{configuration}: timed out publishing manager lock")
-                time.sleep(0.01)
-            owner = files.enter_context((directory / f"{key}.lock").open("a+b"))
+            publication, owner = _open_files(files, target, directory)
             if not _try_lock(owner):
-                owner.seek(1)
-                pid = int(owner.read().decode("ascii").strip())
-                if pid <= 0:
-                    raise ValueError("invalid owner PID")
-                raise AlreadyRunning(configuration, pid)
+                raise AlreadyRunning(configuration, _owner_pid(owner))
             # Do not use append writes: the PID must replace stale metadata. Byte zero is the
             # Windows lock sentinel; keeping metadata after it allows reads by contenders.
             owner.seek(0)

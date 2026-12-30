@@ -98,6 +98,7 @@ nav a { display: block; padding: .4rem .6rem; border-radius: 4px; color: var(--i
   text-decoration: none; }
 nav a[aria-current="page"] { background: var(--steel-soft); color: var(--steel); font-weight: 600; }
 nav .pause-all { margin: -1rem 0 1.25rem; }
+.drain { margin: 0 0 1.75rem; }
 .paused-all { background: var(--amber-soft); color: var(--amber);
   border: 1px solid currentColor; padding: .6rem 1rem; border-radius: 4px; margin: 0 0 1rem; }
 main { padding: 1.75rem 2.25rem 3rem; max-width: 70rem; }
@@ -823,7 +824,13 @@ def _out(href: str, text: str, attributes: str = "") -> str:
 
 
 def page(
-    title: str, path: str, snapshot_id: str, body: str, live: bool = False, paused: bool = False
+    title: str,
+    path: str,
+    snapshot_id: str,
+    body: str,
+    live: bool = False,
+    paused: bool = False,
+    draining: bool = False,
 ) -> str:
     links = "".join(
         f'<a href="{href}"{" aria-current=page" if href == path else ""}>{name}</a>'
@@ -843,6 +850,11 @@ def page(
             '<form method=post action="/pause" class=pause-all>'
             '<button title="Claim, label and start nothing until resumed">Pause all</button>'
             "</form>"
+        )
+    if draining:
+        body = (
+            "<p class=paused-all role=status><strong>Finishing.</strong> Nothing new is started; "
+            "the manager exits once the running work is done.</p>" + body
         )
     return (
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
@@ -1620,6 +1632,39 @@ def cockpit_fragment(
     )
 
 
+DRAIN = (
+    '<details class=drain><summary>Finish and exit</summary><form method=post action="/drain">'
+    "<p class=quiet>For a restart or an update: starts nothing new, finishes the running work and "
+    "ends this manager. This page is gone with it.</p>"
+    "<button class=danger>Finish the running work and exit</button></form></details>"
+)
+"""Outside the live part of the page, so a refresh does not close it (F10.11)."""
+
+
+def draining_page(snapshot: Snapshot) -> str:
+    """The answer to a drain, complete in itself: the manager may be gone right after it."""
+    running = "".join(
+        f'<li>{e(worker.name)}: <a href="{e(issue_href(worker.repository, worker.issue))}">'
+        f"{e(worker.repository)}#{worker.issue}</a></li>"
+        for worker in snapshot.workers
+        if worker.since and worker.repository and worker.issue  # busy, whatever else it is
+    )
+    body = "<h1>Finishing</h1>" + (
+        f"<p>Still running:</p><ul>{running}</ul>"
+        '<p><a href="/workers">Back to the cockpit</a>, which answers until they are done.</p>'
+        if running
+        else "<p>Nothing is running, so the manager exits now and its pages stop answering.</p>"
+    )
+    return page(
+        "Finishing",
+        "/workers",
+        snapshot.manager_id,
+        body,
+        paused=snapshot.paused,
+        draining=True,
+    )
+
+
 def cockpit_page(
     snapshot: Snapshot,
     history: list[RunRecord],
@@ -1631,10 +1676,18 @@ def cockpit_page(
         "<h1>Cockpit</h1>"
         "<p class=lede>The crew at work right now, and everything this manager has finished: "
         "kept across restarts in its state directory.</p>"
-        f"{_notice(notice)}"
+        f"{_notice(notice)}{'' if snapshot.draining else DRAIN}"
         f"<div id=live>{cockpit_fragment(snapshot, history, view, model_colors)}</div>"
     )
-    return page("Cockpit", "/workers", snapshot.manager_id, body, live=True, paused=snapshot.paused)
+    return page(
+        "Cockpit",
+        "/workers",
+        snapshot.manager_id,
+        body,
+        live=True,
+        paused=snapshot.paused,
+        draining=snapshot.draining,
+    )
 
 
 # --- repositories --------------------------------------------------------------------------------
@@ -1709,7 +1762,14 @@ def repositories_page(
         "is only added when your account can push to it.</p>"
         f"{_notice(notice)}{_problems(problems)}{readouts}<div class=deck-grid>{add}{listed}</div>"
     )
-    return page("Repositories", "/repositories", snapshot.manager_id, body, paused=snapshot.paused)
+    return page(
+        "Repositories",
+        "/repositories",
+        snapshot.manager_id,
+        body,
+        paused=snapshot.paused,
+        draining=snapshot.draining,
+    )
 
 
 def _override_form(repository: RepositorySettings, defaults: DefaultsSettings) -> str:
@@ -1823,7 +1883,15 @@ def fleet_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = (
         "other. A claim nobody renews for its validity plus grace is free for others.</p>"
         f"{_notice(notice)}{_problems(problems)}<div id=live>{fleet_fragment(snapshot)}</div>"
     )
-    return page("Fleet", "/fleet", snapshot.manager_id, body, live=True, paused=snapshot.paused)
+    return page(
+        "Fleet",
+        "/fleet",
+        snapshot.manager_id,
+        body,
+        live=True,
+        paused=snapshot.paused,
+        draining=snapshot.draining,
+    )
 
 
 # --- settings and worker forms -------------------------------------------------------------------
@@ -1933,6 +2001,7 @@ def settings_page(
     error_paths: frozenset[str] = frozenset(),
     submitted: Mapping[str, str] | None = None,
     paused: bool = False,
+    draining: bool = False,
 ) -> str:
     fields = fields_of(Configuration, skip=frozenset({"workers", "repositories", "accounts"}))
     defaults = Configuration()
@@ -1992,7 +2061,7 @@ def settings_page(
         f'<form class=deck-grid method=post action="/settings" data-unsaved>{body}{accounts}'
         f"<p><button class=primary>Save settings</button></p></form>{UNSAVED}"
     )
-    return page("Settings", "/settings", snapshot_id, page_body, paused=paused)
+    return page("Settings", "/settings", snapshot_id, page_body, paused=paused, draining=draining)
 
 
 ACCOUNT_FIELDS = fields_of(AccountSettings)
@@ -2184,6 +2253,7 @@ def worker_page(
     detected: list[dict[str, Any]] | None = None,
     problems: Iterable[str] = (),
     paused: bool = False,
+    draining: bool = False,
     root: str = "",
     profiles: list[dict[str, Any]] | None = None,
     notice: str = "",
@@ -2293,7 +2363,7 @@ def worker_page(
         f"<p><button class=primary>Save worker</button></p></form>{remove}</div>"
         f"{AGENT_OPTIONS_SCRIPT}"
     )
-    return page(title, "/", snapshot_id, body, paused=paused)
+    return page(title, "/", snapshot_id, body, paused=paused, draining=draining)
 
 
 def _per_agent(table: Callable[[str], tuple[str, ...]]) -> str:
@@ -2494,7 +2564,15 @@ def issues_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = 
         "machine can be paused, stopped or watched.</p>"
         f"{_notice(notice)}{_problems(problems)}<div id=live>{issues_fragment(snapshot)}</div>"
     )
-    return page("Issues", "/", snapshot.manager_id, body, live=True, paused=snapshot.paused)
+    return page(
+        "Issues",
+        "/",
+        snapshot.manager_id,
+        body,
+        live=True,
+        paused=snapshot.paused,
+        draining=snapshot.draining,
+    )
 
 
 # --- the agent's log -----------------------------------------------------------------------------
@@ -2536,6 +2614,7 @@ def log_page(snapshot: Snapshot, worker: WorkerView, text: str | None) -> str:
         body,
         live=True,
         paused=snapshot.paused,
+        draining=snapshot.draining,
     )
 
 
@@ -2778,6 +2857,7 @@ def issue_page(
     notice: str = "",
     problems: Iterable[str] = (),
     paused: bool = False,
+    draining: bool = False,
 ) -> str:
     issue = detail.issue
     title = _out(
@@ -2791,4 +2871,12 @@ def issue_page(
         f"{_notice(notice)}{_problems(problems)}{_issue_actions(detail, pull_request)}"
         f"<div id=live>{issue_fragment(detail, now)}</div>"
     )
-    return page(f"#{issue.number} {issue.title}", "/", manager_id, body, live=True, paused=paused)
+    return page(
+        f"#{issue.number} {issue.title}",
+        "/",
+        manager_id,
+        body,
+        live=True,
+        paused=paused,
+        draining=draining,
+    )

@@ -253,10 +253,12 @@ class Manager:
     train_every: timedelta = timedelta(minutes=5)
     """How often the pull requests at a merge train are looked at."""
     stopping: Callable[[], bool] = lambda: False
+    """A graceful shutdown stops scheduling, while existing jobs keep their claims and finish."""
+    drain: Callable[[], None] = lambda: None
+    """Begins that shutdown; the process ends once the last job has finished (F10.11)."""
     paused: Callable[[], bool] = lambda: False
     """While paused the manager polls and shows, but claims, labels and starts nothing; what it
     saw waits until it is resumed (F10.10). A run already going finishes."""
-    """A graceful shutdown stops scheduling, while existing jobs keep their claims and finish."""
     refresh_workers: Callable[[], None] | None = None
     worker_limit: Callable[[str], int | None] = lambda account: None
     """How many workers of an account may run at once (F13.8); None for all of them."""

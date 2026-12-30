@@ -772,6 +772,7 @@ class DemoBackend:
         self._config = validate(json.loads(json.dumps(CONFIG)))
         self._workers = list(WORKERS)
         self._paused = False
+        self._draining = False
         self.stopped: list[str] = []
         self.opened: list[str] = []
         self.approved: list[str] = []
@@ -809,6 +810,7 @@ class DemoBackend:
                 {"anthropic-max": AccountPace(workers=2, maximum=4, used=0.46)}.get,
             ),
             paused=self._paused,
+            draining=self._draining,
         )
 
     def config(self) -> Configuration:
@@ -859,6 +861,12 @@ class DemoBackend:
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
+
+    def draining(self) -> bool:
+        return self._draining
+
+    def drain(self) -> None:
+        self._draining = True
 
     def portable_profiles(self, root: str) -> list[dict[str, object]]:
         if root.rstrip("/\\") not in ("~/ClaudeCodePortable", "/home/me/Agents/ClaudePortable"):
