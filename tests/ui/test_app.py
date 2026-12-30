@@ -219,6 +219,21 @@ def test_repository_overrides_and_removal(client: TestClient, backend: DemoBacke
     assert "acme/design-tokens" not in {r.repository for r in backend.config().repositories}
 
 
+def test_given_unset_switches_when_overrides_are_saved_then_the_defaults_still_apply(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    html = client.get("/repositories").text
+    assert '<option value="" selected>default (true)</option>' in html
+    # What a browser sends for a form nobody touched but for one field.
+    untouched = {"issues": "", "pullRequests": "", "splitIssues": "false", "test": "npm test"}
+    client.post("/repositories/save", data={"repository": "acme/design-tokens", **untouched})
+    saved = next(r for r in backend.config().repositories if r.repository == "acme/design-tokens")
+    assert (saved.issues, saved.pull_requests, saved.split_issues) == (None, None, False)
+    client.post("/repositories/save", data={"repository": "acme/design-tokens", "splitIssues": ""})
+    saved = next(r for r in backend.config().repositories if r.repository == "acme/design-tokens")
+    assert saved.split_issues is None and saved.issues is None
+
+
 def test_workers_can_be_added_edited_paused_and_removed(
     client: TestClient, backend: DemoBackend
 ) -> None:

@@ -133,6 +133,9 @@ def fields_of(
         if path in SECRETS:
             kind: FieldKind = "secret"
             choices: tuple[str, ...] = ()
+        elif annotation is bool and optional:
+            # A checkbox cannot say "not set": saving would switch the repository's default off.
+            kind, choices = "choice", ("true", "false")
         elif annotation is bool:
             kind, choices = "bool", ()
         elif annotation in (int, float):
