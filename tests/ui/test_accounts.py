@@ -84,6 +84,7 @@ def test_the_live_backend_builds_each_account_from_its_limit_and_its_paused_clai
     from types import SimpleNamespace
 
     from github_issue_worker.application.manager import WorkerSlot
+    from github_issue_worker.application.pacing import AccountPace
     from github_issue_worker.configuration import validate
     from github_issue_worker.ui.live import RuntimeBackend
     from github_issue_worker.ui.model import ClaimView
@@ -93,7 +94,12 @@ def test_the_live_backend_builds_each_account_from_its_limit_and_its_paused_clai
     config = validate({"accounts": {"anthropic-max": {}, "openai-plus": {}, "spare": {}}})
     backend = object.__new__(RuntimeBackend)
     backend._runtime = SimpleNamespace(
-        manager_id="m", config=config, state=SimpleNamespace(limited_until=limits.get)
+        manager_id="m",
+        config=config,
+        state=SimpleNamespace(limited_until=limits.get),
+        pacer=SimpleNamespace(
+            view={"openai-plus": AccountPace(workers=2, maximum=4, used=0.46)}.get
+        ),
     )
     backend._manager = SimpleNamespace(
         workers=[
@@ -118,4 +124,16 @@ def test_the_live_backend_builds_each_account_from_its_limit_and_its_paused_clai
     assert accounts["anthropic-max"].waiting == (("o/r", 219),)
     assert accounts["openai-plus"].state == "available"  # its limit has passed
     assert accounts["openai-plus"].waiting == ()
+    assert accounts["openai-plus"].pace == AccountPace(2, 4, 0.46)
+    assert accounts["anthropic-max"].pace is None
     assert accounts["spare"].state == "available"
+
+
+def test_a_paced_account_shows_its_weekly_use_and_number_of_workers() -> None:
+    from github_issue_worker.application.pacing import AccountPace
+
+    paced = AccountUsage("anthropic-max", pace=AccountPace(workers=2, maximum=4, used=0.46))
+    unread = AccountUsage("openai-plus", pace=AccountPace(workers=1, maximum=3))
+    found = rows(pages.cockpit_fragment(snapshot(paced, unread), []))
+    assert "46% of the week used, 2 of 4 workers" in found["anthropic-max"]
+    assert "weekly use unknown, 1 of 3 workers" in found["openai-plus"]

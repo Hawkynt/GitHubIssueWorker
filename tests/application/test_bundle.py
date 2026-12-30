@@ -17,6 +17,7 @@ from github_issue_worker.domain.bundle import Bundle
 from github_issue_worker.domain.claim import Claim, ClaimState, Holder
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.outcome import BundleAnswer, Outcome, Question
+from github_issue_worker.domain.queue import FleetOrder
 from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import AgentRun, RunReport, UsageLimit
 from github_issue_worker.ports.github import GitHubError
@@ -566,10 +567,12 @@ def test_two_issues_with_a_file_in_common_share_a_pull_request(tmp_path: Path) -
     assert sorted(f.host.closed) == [2, 3] and f.claim(1).step == "train"
 
 
+@pytest.mark.parametrize("order", ["weight", "fewest-issues"])
 def test_without_a_train_separate_pull_requests_are_merged_without_another_agent_run(
-    tmp_path: Path,
+    tmp_path: Path, order: FleetOrder
 ) -> None:
     f = BundleFixture(tmp_path)
+    f.manager.order = order
     f.apart(i1="a", i2="b", i3="c")
     f.three()
     for _ in range(3):
@@ -669,3 +672,19 @@ def test_every_pull_request_has_the_scenarios_of_its_own_issues(tmp_path: Path) 
     body = f.host.pulls[100].body
     assert "- #2: given b" in body and "- given all" in body and "given a\n" not in body
     assert "- #1: given a\n" in f.host.pulls[102].body and "#2" not in f.host.pulls[102].body
+
+
+def test_given_fewest_issues_first_when_bundled_then_the_others_no_longer_wait(
+    tmp_path: Path,
+) -> None:
+    # F3.10, F3.11: they were offered in the same pass as the issue that took them along.
+    f = BundleFixture(tmp_path, most=2)
+    f.manager.order = "fewest-issues"
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    f.three()
+    assert len(jobs) == 1
+    assert f.claim(1).companions == (2,)
+    assert [(place.number, place.position) for place in f.manager.places] == [(3, 1)]
+    assert f.host.worker_label.get(2) != "worker:queued"
+    assert f.host.worker_label[3] == "worker:queued"
