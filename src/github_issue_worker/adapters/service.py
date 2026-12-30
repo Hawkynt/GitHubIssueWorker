@@ -72,6 +72,12 @@ class Service(Protocol):
 
     def status(self) -> ServiceStatus: ...
 
+    def start(self) -> None: ...
+
+    def stop(self) -> None:
+        """Stop it, installed as it is; returns once its processes are gone."""
+        ...
+
 
 def memory_limit(text: str) -> str:
     """A systemd memory size: ``80%``, ``12G``, bytes or ``infinity``."""
@@ -281,6 +287,12 @@ class SystemdService:
         ]
         return ServiceStatus(True, values.get("ActiveState") == "active", tuple(details))
 
+    def start(self) -> None:
+        self._steps.do("systemctl", "--user", "start", self._unit)
+
+    def stop(self) -> None:
+        self._steps.do("systemctl", "--user", "stop", self._unit)
+
 
 class ScheduledTask:
     def __init__(self, name: str, run: Run = run_command, dry_run: bool = False) -> None:
@@ -314,6 +326,12 @@ class ScheduledTask:
             f"(Get-ScheduledTask -TaskName '{self._name}').State.ToString()",
         ).output.strip()
         return ServiceStatus(True, state == "Running", (f"state: {state or 'unknown'}",))
+
+    def start(self) -> None:
+        self._steps.do("schtasks", "/Run", "/TN", self._name)
+
+    def stop(self) -> None:
+        self._steps.attempt("schtasks", "/End", "/TN", self._name)  # fails when it is not running
 
     def _installed(self) -> bool:
         return self._steps.ask("schtasks", "/Query", "/TN", self._name).exit_code == 0

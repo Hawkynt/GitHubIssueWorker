@@ -30,6 +30,8 @@ class PollState:
     issues_etag: str | None = None
     comments_etag: str | None = None
     last_polled_at: datetime | None = None
+    waiting_since: datetime | None = None
+    """When the repository was last given a worker, or first waited for one (F3.10)."""
 
 
 @dataclass(frozen=True, slots=True)

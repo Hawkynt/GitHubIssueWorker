@@ -156,9 +156,9 @@ def test_shutdown_during_polling_does_not_start_or_claim_work() -> None:
     f.new_issues(issue(1))
     stopped = False
 
-    def poll(repository: str, state: PollState, backlog: bool) -> tuple[PollResult, PollState]:
+    def poll(repository: str, state: PollState) -> tuple[PollResult, PollState]:
         nonlocal stopped
-        result = f.poll(repository, state, backlog)
+        result = f.poll(repository, state)
         stopped = True
         return result
 

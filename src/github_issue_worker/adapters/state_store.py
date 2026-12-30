@@ -95,6 +95,7 @@ class JsonStateStore:
             issues_etag=raw.get("issues_etag"),
             comments_etag=raw.get("comments_etag"),
             last_polled_at=_time(raw.get("last_polled_at")),
+            waiting_since=_time(raw.get("waiting_since")),
         )
 
     def set_poll_state(self, repository: str, state: PollState) -> None:

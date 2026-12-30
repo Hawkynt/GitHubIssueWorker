@@ -52,6 +52,10 @@ HELP: dict[str, str] = {
     "fleet.checkpointInterval": "How often a running issue is checkpointed.",
     "fleet.releaseBrokenAfter": "How long a broken worker may keep its issue.",
     "fleet.maxTakeovers": "Takeovers with no run ending in between before an issue fails.",
+    "fleet.order": (
+        "weight: repositories share the workers by priority. fewest-issues: those with few open "
+        "issues and long waits go first."
+    ),
     "fleet.stopClaimingAt": "Usage share at which a worker takes no new issue.",
     "fleet.localHandOff": "On a usage limit, let an idle worker of this machine continue.",
     "fleet.handOffWhenPausedLongerThan": "Hand a paused issue to other machines after this.",

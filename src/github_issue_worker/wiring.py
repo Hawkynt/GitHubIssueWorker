@@ -595,6 +595,7 @@ class Runtime:
                 self.watches.pop(name, None)
         self.config = config
         manager.trusted_users = tuple(config.trusted_users)
+        manager.order = config.fleet.order
         manager.manager_tags = frozenset(config.manager.tags)
 
         for name, settings in wanted.items():
@@ -762,6 +763,7 @@ class Runtime:
             sweep=self._sweep,
             clean=lambda watch, issue, branch: self.workspace.remove(watch.name, issue, branch),
             refresh_workers=self.refresh_auth,
+            order=self.config.fleet.order,
             paused=self.state.paused,
         )
 

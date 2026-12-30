@@ -799,6 +799,33 @@ def test_given_pause_when_resumed_then_every_page_says_so_and_offers_resume(
     assert 'action="/pause"' in client.get("/").text
 
 
+def test_given_a_running_manager_when_the_cockpit_drains_it_then_every_page_says_so(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    html = client.get("/workers").text
+    assert 'action="/drain"' in html and "Finishing" not in html
+    assert 'action="/drain"' not in client.get("/workers?fragment=1").text  # stays open
+
+    # Answered itself, not by a redirect: an idle manager is gone before one could be followed.
+    response = client.post("/drain", follow_redirects=False)
+    assert response.status_code == 200 and "acme/telemetry-gateway#214" in response.text
+    assert backend.draining() is True
+    for page in (
+        "/",
+        "/workers",
+        "/repositories",
+        "/fleet",
+        "/settings",
+        "/workers/new",
+        "/workers/claude",
+        "/workers/claude/log",
+        "/issues/acme/telemetry-gateway/214",
+    ):
+        html = client.get(page).text
+        assert "<strong>Finishing.</strong>" in html, page
+        assert 'action="/drain"' not in html, page
+
+
 def test_given_found_installations_when_adding_then_each_shows_its_version_or_why_not(
     client: TestClient,
 ) -> None:
@@ -989,3 +1016,12 @@ def test_a_worked_pull_request_is_marked_and_links_to_the_pull_request() -> None
 
 def test_the_issues_page_demo_shows_a_pull_request(client: TestClient) -> None:
     assert ">PR<" in client.get("/").text
+
+
+def test_given_waiting_issues_when_shown_then_the_next_comes_first_and_says_why(
+    client: TestClient,
+) -> None:
+    # F3.11
+    html = client.get("/").text
+    following, later = html.index("next: newly written; waited 12 min"), html.index("place 2: ")
+    assert following < later
