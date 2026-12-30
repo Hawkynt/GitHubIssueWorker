@@ -129,6 +129,11 @@ def test_an_issue_that_waited_for_a_pull_request_starts_with_a_first_run() -> No
     assert pending_run(context(claim=held(ClaimState.RELEASED, step="waiting"))) is RunKind.FIRST
 
 
+def test_a_shipped_issue_only_needs_its_pull_request_seen_through() -> None:
+    claim = held(ClaimState.RELEASED, "shipped")
+    assert pending_run(context(claim=claim)) is RunKind.REWORK
+
+
 def test_own_output_is_never_new_input() -> None:
     marker = comment(11, body="Question for you <!-- ghiw:question -->")
     assert new_input(context(comments=(marker, comment(12), comment(13, STRANGER)))) == (

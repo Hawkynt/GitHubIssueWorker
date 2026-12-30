@@ -27,7 +27,8 @@ class Bundle:
     agreed: bool = False
     """The understanding run chose them. Until then they are only candidates."""
     left: tuple[int, ...] = ()
-    """Issues taken out after the work began; their commits must not be shipped."""
+    """Issues no longer worked with it since the work began, taken out or shipped on their own
+    (F4.10); their commits must not be shipped here."""
 
     def without(self, numbers: Iterable[int]) -> Bundle | None:
         """The leader's bundle once ``numbers`` left it; None when nothing is left to remember."""
@@ -89,6 +90,33 @@ def _named(subject: str, numbers: Sequence[int]) -> list[int]:
 def foreign_commits(subjects: Iterable[str], left: Sequence[int]) -> list[str]:
     """The commits of issues that left the bundle, by their subjects."""
     return [subject for subject in subjects if _named(subject, left)]
+
+
+def separate(
+    commits: Iterable[tuple[str, frozenset[str]]], issues: Sequence[int]
+) -> tuple[tuple[int, ...], ...]:
+    """The issues that need a pull request together, from each commit's subject and the files it
+    changes (F4.10): those with a file in common, also through a third one. All of them when a
+    commit names none, because nobody knows whose it is."""
+    files: dict[int, set[str]] = {number: set() for number in issues}
+    for subject, changed in commits:
+        named = _named(subject, issues)
+        if len(named) != 1:
+            return (tuple(issues),)
+        files[named[0]] |= changed
+    groups: list[tuple[set[int], set[str]]] = []
+    for number, changed_here in files.items():
+        members, touched = {number}, set(changed_here)
+        rest = []
+        for group in groups:
+            if group[1] & touched:
+                members |= group[0]
+                touched |= group[1]
+            else:
+                rest.append(group)
+        groups = [*rest, (members, touched)]
+    found = [tuple(n for n in issues if n in members) for members, _ in groups]
+    return tuple(sorted(found, key=lambda group: issues.index(group[0])))
 
 
 def commit_problem(subjects: Sequence[str], issues: Sequence[int]) -> str | None:

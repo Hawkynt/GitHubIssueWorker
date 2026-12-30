@@ -108,6 +108,14 @@ class Coordinator:
             ClaimHandle(handle.version, handle.claim.replace(bundle=None)), step=step
         )
 
+    def ship(
+        self, handle: ClaimHandle, bundle: Bundle | None, step: str, consumed: int | None
+    ) -> ClaimHandle:
+        """Release a companion whose pull request is open, in one write with the ``bundle`` it
+        belongs to from now on (F4.10)."""
+        own = ClaimHandle(handle.version, handle.claim.replace(bundle=bundle))
+        return self.release(own, step=step, consumed=consumed)
+
     def set_bundle(self, handle: ClaimHandle, bundle: Bundle | None) -> ClaimHandle:
         if handle.claim.bundle == bundle:
             return handle

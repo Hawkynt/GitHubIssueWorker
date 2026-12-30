@@ -58,6 +58,7 @@ from github_issue_worker.domain.split import (
 from github_issue_worker.domain.trust import is_trusted
 from github_issue_worker.domain.work import (
     OPT_IN_LABEL,
+    SHIPPED_STEP,
     SKIP_LABEL,
     WAIT_STEP,
     WAITING_STEPS,
@@ -503,13 +504,14 @@ class Manager:
 
     def _adopt(self, watch: RepositoryWatch) -> None:
         """Claims this manager still holds from before a restart are continued (F3.4), and issues
-        that wait for a pull request are remembered (F4.7)."""
+        that wait for a pull request (F4.7), or whose own only has to be merged (F4.10), are
+        remembered."""
         for number in watch.store.issues():
             stored = watch.store.read(number)
             if (
                 stored
                 and stored.claim.state is ClaimState.RELEASED
-                and stored.claim.step == WAIT_STEP
+                and stored.claim.step in (WAIT_STEP, SHIPPED_STEP)
             ):
                 self._pending.setdefault(watch.name, set()).add(number)
             if stored and stored.claim.leader is not None:

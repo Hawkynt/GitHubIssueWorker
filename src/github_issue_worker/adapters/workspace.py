@@ -9,10 +9,11 @@ and with a lease (F7.2).
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from github_issue_worker.adapters.home import tool_environment
@@ -21,6 +22,8 @@ from github_issue_worker.ports.agents import JOURNAL_FILE
 from github_issue_worker.ports.workspace import CommitInfo
 
 __all__ = ["CommitInfo", "PushRejected", "Workspace", "WorkspaceError"]
+
+log = logging.getLogger(__name__)
 
 _IDENTITY = (
     "user.name",
@@ -286,6 +289,59 @@ class Workspace:
             self._try(worktree, "merge", "--abort")
             return False
         return True
+
+    def files(self, worktree: Path, sha: str) -> frozenset[str]:
+        out = self._git(
+            worktree,
+            "diff-tree",
+            "-r",
+            "-m",
+            "-z",
+            "--root",
+            "--no-commit-id",
+            "--no-renames",
+            "--name-only",
+            sha,
+        )
+        return frozenset(name for name in out.split(NUL) if name)
+
+    def cut(
+        self,
+        repository: str,
+        source: Path,
+        issue: int,
+        branch: str,
+        base: str,
+        commits: Sequence[str],
+    ) -> Path | None:
+        """A worktree left by an earlier attempt is made anew: its commits came from ``source``."""
+        clone = self._root(repository) / "clone"
+        path = self.worktree_path(repository, issue)
+        self._try(clone, "worktree", "remove", "--force", str(path))
+        self._git(clone, "worktree", "prune")
+        start = self.fork_point(source, base)
+        self._git(clone, "worktree", "add", "--quiet", "-B", branch, str(path), start)
+        if self._pick(path, commits):
+            return path
+        self._try(clone, "worktree", "remove", "--force", str(path))
+        self._try(clone, "branch", "-D", branch)
+        return None
+
+    def retain(self, worktree: Path, base: str, commits: Sequence[str]) -> bool:
+        before = self.head(worktree)
+        self._git(worktree, "reset", "--quiet", "--hard", self.fork_point(worktree, base))
+        if self._pick(worktree, commits):
+            return True
+        self._git(worktree, "reset", "--quiet", "--hard", before)
+        return False
+
+    def _pick(self, worktree: Path, commits: Sequence[str]) -> bool:
+        """Copy commits onto the branch, signed like any other; a conflict is aborted."""
+        picked = self._try(worktree, "cherry-pick", "--allow-empty", *commits)
+        if picked.returncode != 0:
+            log.warning("%s: commits not separated: %s", worktree, picked.stderr.strip())
+            self._try(worktree, "cherry-pick", "--abort")
+        return picked.returncode == 0
 
     def push_fast_forward(self, repository: str, worktree: Path, branch: str) -> str:
         if self.dry_run:

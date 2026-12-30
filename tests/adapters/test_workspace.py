@@ -506,3 +506,38 @@ def test_commits_others_pushed_are_taken_up_and_a_diverged_branch_stays(
     git("push", "-q", "origin", "HEAD", cwd=seed)
     workspace.take_up(tree, "issue/42-retry")
     assert workspace.head(tree) == own
+
+
+def test_commits_are_cut_onto_a_branch_of_their_own(workspace: Workspace, remote: Path) -> None:
+    tree = workspace.worktree(REPO, 1, "issue/1-a", "main")
+    one = commit(tree, "+ one (#1)", "a.txt")
+    two = commit(tree, "# two (#2)\n\n# a crash", "b.txt")
+    more = commit(tree, "+ more (#2)", "ü b.txt")
+    git("mv", "a.txt", "c.txt", cwd=tree)
+    moved = commit(tree, "* moved (#1)", "d.txt")
+    assert workspace.files(tree, more) == {"ü b.txt"}
+    assert workspace.files(tree, moved) == {"a.txt", "c.txt", "d.txt"}
+
+    part = workspace.cut(REPO, tree, 2, "issue/2-b", "main", [two, more])
+    assert part == workspace.worktree_path(REPO, 2)
+    again = workspace.cut(REPO, tree, 2, "issue/2-b", "main", [two, more])  # after a crash
+    assert again == part and git("branch", "--show-current", cwd=part) == "issue/2-b"
+    messages = [c.message for c in workspace.commits(part, "main")]
+    assert messages == ["# two (#2)\n\n# a crash", "+ more (#2)"]
+    assert not (part / "a.txt").exists() and (part / "b.txt").exists()
+
+    assert workspace.retain(tree, "main", [one, moved])
+    kept = [c.message for c in workspace.commits(tree, "main")]
+    assert kept == ["+ one (#1)", "* moved (#1)"] and not (tree / "b.txt").exists()
+    workspace.push(REPO, part, "issue/2-b", expected=None)
+    assert workspace.remote_head(REPO, "issue/2-b") == workspace.head(part)
+
+
+def test_commits_that_need_others_are_not_cut_and_nothing_is_lost(workspace: Workspace) -> None:
+    tree = workspace.worktree(REPO, 1, "issue/1-a", "main")
+    commit(tree, "+ one (#1)", "a.txt")
+    head = commit(tree, "+ two (#2)", "a.txt")
+    assert workspace.cut(REPO, tree, 2, "issue/2-b", "main", [head]) is None
+    assert not workspace.worktree_path(REPO, 2).exists()
+    assert not workspace.retain(tree, "main", [head])
+    assert workspace.head(tree) == head and git("status", "--porcelain", cwd=tree) == ""
