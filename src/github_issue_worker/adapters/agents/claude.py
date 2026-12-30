@@ -16,13 +16,15 @@ import tempfile
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from github_issue_worker.adapters.agents import prepare, read_outcome
-from github_issue_worker.adapters.process import agent_environment
+from github_issue_worker.adapters.process import agent_environment, run_invocation
 from github_issue_worker.domain.outcome import OUTCOME_SCHEMA
+from github_issue_worker.domain.quota import QuotaReading
 from github_issue_worker.domain.run_limit import RunCutOff
 from github_issue_worker.ports.agents import (
     OUTCOME_FILE,
@@ -52,6 +54,39 @@ _AUTH = re.compile(
     r"could not authenticate|refresh token.*(?:expired|invalid)",
     re.IGNORECASE,
 )
+
+
+_WEEK = re.compile(
+    r"^Current week \(all models\): (?P<used>\d+(?:\.\d+)?)% used\b.*?\bresets "
+    r"(?:(?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2}),? (?:(?P<year>\d{4}),? )?(?:at )?)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?P<half>am|pm) \((?P<zone>[^)]+)\)",
+    re.MULTILINE,
+)
+"""The weekly line of ``/usage`` (captured, 2.1.358). The year is named when it is another one."""
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def read_usage(text: str, now: datetime) -> QuotaReading | None:
+    """The weekly quota ``/usage`` shows; the five-hour line, if there is one, is not looked at."""
+    match = _WEEK.search(text)
+    if match is None:
+        return None
+    try:
+        zone = ZoneInfo(match["zone"])
+        local = now.astimezone(zone)
+        hour = int(match["hour"]) % 12 + (12 if match["half"] == "pm" else 0)
+        reset = local.replace(hour=hour, minute=int(match["minute"] or 0), second=0, microsecond=0)
+        if match["month"]:
+            reset = reset.replace(
+                year=int(match["year"] or local.year),
+                month=_MONTHS.index(match["month"]) + 1,
+                day=int(match["day"]),
+            )
+        elif reset <= local:
+            reset += timedelta(days=1)
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+    return QuotaReading(now, min(1.0, float(match["used"]) / 100), reset.astimezone(UTC))
 
 
 def _events(stdout: str) -> list[dict[str, Any]]:
@@ -248,6 +283,19 @@ class ClaudeAdapter:
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
         return AuthenticationStatus(None, "Could not determine Claude login status")
+
+    def weekly_quota(self, now: datetime) -> QuotaReading | None:
+        """``claude -p /usage``: answered by the CLI itself, at no cost and without a session."""
+        argv = [self._executable, "-p", "/usage", "--output-format", "json"]
+        argv.append("--no-session-persistence")
+        try:
+            with tempfile.TemporaryDirectory(prefix="ghiw-usage-") as empty:
+                result = run_invocation(Invocation(argv, Path(empty), env=self._env), timeout=30)
+            data = json.loads(result.stdout)
+        except (OSError, ValueError):
+            return None
+        text = data.get("result") if isinstance(data, dict) else None
+        return read_usage(text, now) if isinstance(text, str) else None
 
     def __init__(
         self,

@@ -200,6 +200,7 @@ class RuntimeBackend:
             self._issues(now),
             self._accounts(now),
             self._runtime.state.paused(),
+            self._manager.stopping(),
         )
 
     def _accounts(self, now: datetime) -> tuple[AccountUsage, ...]:
@@ -214,17 +215,21 @@ class RuntimeBackend:
             self._runtime.state.limited_until,
             paused,
             now,
+            self._runtime.pacer.view,
         )
 
     def _issues(self, now: datetime) -> tuple[IssueView, ...]:
         claims = {(claim.repository, claim.issue): claim for claim in self._claims}
         slots = {slot.current: slot for slot in self._manager.workers if slot.current}
+        places = {(place.repository, place.number): place for place in self._manager.places}
         found = []
         for repository, issues in self._open.items():
             for issue in issues:
                 claim = claims.get((repository, issue.number))
                 checkpoint = self._checkpoints.get((repository, issue.number))
                 slot = slots.get((repository, issue.number))
+                held = slot is not None or claim is not None
+                place = None if held else places.get((repository, issue.number))
                 local = slot is not None or (claim is not None and claim.mine)
                 manager = worker = None
                 if claim is not None:
@@ -263,6 +268,8 @@ class RuntimeBackend:
                         paused_until=claim.paused_until if claim and not slot else None,
                         body=issue.body,
                         pull_request=issue.is_pull_request,
+                        place=place.position if place else None,
+                        place_reason=place.reason if place else "",
                     )
                 )
         return tuple(found)
@@ -435,6 +442,12 @@ class RuntimeBackend:
 
     def set_paused(self, paused: bool) -> None:
         self._runtime.state.set_paused(paused)
+
+    def draining(self) -> bool:
+        return self._manager.stopping()
+
+    def drain(self) -> None:
+        self._manager.drain()
 
     def portable_profiles(self, root: str) -> list[dict[str, object]]:
         return list(preview_portable(root, self._runtime.home))

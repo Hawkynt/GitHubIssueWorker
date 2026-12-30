@@ -500,3 +500,19 @@ def test_candidates_nobody_judged_before_a_crash_are_let_go(tmp_path: Path) -> N
         f.later()
     assert f.host.pulls[100].body.endswith("\n\nCloses #1")
     assert sorted(f.host.closed) == [1, 2, 3]
+
+
+def test_given_fewest_issues_first_when_bundled_then_the_others_no_longer_wait(
+    tmp_path: Path,
+) -> None:
+    # F3.10, F3.11: they were offered in the same pass as the issue that took them along.
+    f = BundleFixture(tmp_path, most=2)
+    f.manager.order = "fewest-issues"
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    f.three()
+    assert len(jobs) == 1
+    assert f.claim(1).companions == (2,)
+    assert [(place.number, place.position) for place in f.manager.places] == [(3, 1)]
+    assert f.host.worker_label.get(2) != "worker:queued"
+    assert f.host.worker_label[3] == "worker:queued"
