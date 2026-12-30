@@ -200,6 +200,7 @@ github-issue-worker add https://github.com/Hawkynt/ShiftDiff  # verifies push ac
 github-issue-worker workers --detect                          # finds installed agents and proposes one worker each
 github-issue-worker watch                                     # runs until stopped; the UI is at http://127.0.0.1:8765
 github-issue-worker watch --paused                            # the same, but paused until resumed in the UI
+github-issue-worker watch --drain                             # the running manager finishes its work and exits
 github-issue-worker once                                      # one poll-and-work pass, for cron or a scheduler
 ```
 
@@ -226,6 +227,14 @@ such as the checks of a pull request it did not open.
 startup checks, exactly one poll-and-work pass, and it waits for the work that pass started before
 exiting — it never serves the UI.
 
+`github-issue-worker watch --drain` ends the running manager without interrupting anything, for a
+restart or an update: it starts nothing new, finishes the runs already going and exits with code 0.
+The command waits until that manager is gone and then exits with 0 as well, also when none was
+running, so `watch --drain && <update> && watch` works in a script; `Ctrl+C` ends the waiting, not
+the drain. Give it the same `--config` and `--state-dir` as the manager. **Finish and exit** on the
+Cockpit does the same, and every page then says that the manager is finishing. A drain cannot be
+taken back: start the manager again afterwards.
+
 `github-issue-worker service install` keeps the manager running without anybody looking after it, on
 Linux as a systemd user unit, on Windows as a scheduled task (F10.7). `service status` shows whether
 it is installed and running (exit code 0 only while it runs), `service remove` stops and removes it.
@@ -239,6 +248,7 @@ only one runs per configuration, and the service tries again until the other one
 | After a crash | again after 30 seconds, without a limit on the number of restarts | again within five minutes, also after you closed its window |
 | Memory of the manager and its agents | slowed down above 70 % of the machine's memory, the largest process killed above 80 %; `--memory-high` and `--memory-max` take `60%`, `12G` or `infinity`. A killed agent does not stop the manager | no limit |
 | Stopping | claims nothing new and waits two minutes for running agents, then ends them; the claims are kept and the next start continues | ends at once; the claims are kept and the next start continues |
+| After a drain (`watch --drain`) | stays stopped until `systemctl --user start github-issue-worker` or the next boot | again within five minutes |
 | Log | `journalctl --user -u github-issue-worker` | the task's console window |
 
 `install` writes the current `PATH` into the unit, because a systemd user unit does not see the one
@@ -934,7 +944,7 @@ not a second program: what the UI changes, the manager does, with the same check
 
 | Page | Shows | Lets you |
 | --- | --- | --- |
-| **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. |
+| **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. Finish the running work and exit (F10.11). |
 | **Repositories** | The watch list with last poll, push-access check, and issue counts per state. | Add a repository by URL (push access is verified before it is saved), with the box completing the owner and then, after the `/`, that owner's repositories your account can push to and does not watch yet; the list is read in the background and kept in memory for 10 minutes. Edit its per-repository overrides, remove one. |
 | **Settings** | Every other key of the configuration (see Configuration below): manager, polling, trusted users, UI, accounts, model colours, fleet behaviour, defaults. Each field shows its default and whether the current value comes from the file or the default. | Edit with inline validation; every value that differs from what the page loaded, so is not yet saved, has its own background until *Save*. *Save* writes the file atomically and applies the change live. Invalid values are refused with the same message the file would get, and what was typed stays marked as not yet saved. The model colours are edited on a colour wheel as well (F14.20). |
 | **Fleet** | Per repository: every claim with holder (manager and worker), state, step, renewal and expiry, paused issues with their reset, unserved issues. Other managers from presence, online or offline. | Release a claim of a worker you know is gone, after a typed confirmation. |
@@ -1450,6 +1460,11 @@ operational items, demonstrated on a real repository. Commits that implement an 
   polls, but creates no label, sets no issue label, adopts or claims nothing and starts no run;
   what it saw is worked once resumed. A run already going finishes. The pause is kept in the state
   file across restarts until resumed.
+- [x] 🟧 **F10.11** Drain: `watch --drain` and **Finish and exit** on the Cockpit make the running
+  manager finish its running work, start nothing new and exit with code 0, which the service of F10.7
+  does not take for a crash. The command reaches the manager through the authenticated local control
+  channel of F1.4 and returns once that manager is gone, at once when none runs. While it drains,
+  every UI page says so. The first `Ctrl+C` during a drain still only asks; the second aborts.
 
 ### F11 — Fleet coordination
 

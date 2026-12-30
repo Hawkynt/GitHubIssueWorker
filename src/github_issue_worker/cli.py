@@ -12,12 +12,18 @@ import re
 import signal
 import sys
 import threading
+import time
 import webbrowser
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from github_issue_worker.adapters.control import ControlError, ControlLease, ControlServer
+from github_issue_worker.adapters.control import (
+    ControlError,
+    ControlLease,
+    ControlServer,
+    request_drain,
+)
 from github_issue_worker.adapters.detection import (
     detect_workers,
     proposal,
@@ -27,6 +33,7 @@ from github_issue_worker.adapters.manager_lock import (
     ManagerLockError,
     configuration_identity,
     manager_lock,
+    manager_pid,
 )
 from github_issue_worker.adapters.service import (
     DEFAULT_MEMORY_HIGH,
@@ -187,6 +194,38 @@ def _workers(config: Configuration, path: Path, args: argparse.Namespace, home: 
     return 0
 
 
+def _drain(path: Path, args: argparse.Namespace, home: Path) -> int:
+    """Have the running manager finish its work and exit, and wait until it is gone (F10.11).
+
+    A manager with another PID is a new one, started by the service or by hand: not waited for.
+    """
+    locks = _dry_run_directory(args, home) / "locks" if args.dry_run else None
+    running = manager_pid(path, locks)
+    if running is None:
+        print(f"no manager is running for {path}")
+        return 0
+    try:
+        request_drain(_control_directory(args, home), path)
+    except ControlError:
+        if manager_pid(path, locks) == running:
+            raise
+        print("the manager has exited")  # it was on its way out already
+        return 0
+    print(
+        f"the manager with PID {running} finishes its running work, starts nothing new and exits; "
+        "waiting for it (Ctrl+C ends only the waiting)",
+        flush=True,
+    )
+    try:
+        while manager_pid(path, locks) == running:
+            time.sleep(_DRAIN_WAIT_SECONDS)
+    except KeyboardInterrupt:
+        print("no longer waiting; the manager still exits when its work is done", file=sys.stderr)
+        return 130
+    print("the manager has exited")
+    return 0
+
+
 def _watch(
     config: Configuration,
     args: argparse.Namespace,
@@ -228,11 +267,15 @@ def _watch(
     manager.start()
     stop = threading.Event()
     manager.stopping = stop.is_set
+    manager.drain = stop.set
+    # Apart from `stop`: after a drain the first signal still only asks, as without one.
+    interrupted = threading.Event()
 
     def interrupt(signum: int, frame: object) -> None:
-        if stop.is_set():
+        if interrupted.is_set():
             terminate_all()
             raise SystemExit(130)
+        interrupted.set()
         print(
             "stopping: no new work is claimed; Ctrl+C again to stop running agents", file=sys.stderr
         )
@@ -246,6 +289,7 @@ def _watch(
                 _control_directory(args, home),
                 path,
                 lambda repository: runtime.remove_repository(repository, path, manager),
+                stop.set,
             )
             if path is not None
             else contextlib.nullcontext()
@@ -624,6 +668,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="start paused: poll and show, but claim, label and start nothing until resumed",
     )
+    watch.add_argument(
+        "--drain",
+        action="store_true",
+        help="have the running manager finish its work, start nothing new and exit; wait for it",
+    )
     watch.add_argument("--config", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     watch.add_argument(
         "-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS
@@ -693,14 +742,19 @@ def main(
     home = home or account_home()
     path = args.config or default_path(home=home)
     args.config_path, args.home = path, home
+    draining = args.command == "watch" and args.drain
+    if draining and (args.once or args.paused or args.no_ui):
+        parser.error("--drain ends the running manager; it takes no option of a starting one")
     try:
+        if draining:
+            return _drain(path.resolve(), args, home)  # also with a broken configuration
         if args.command in {"watch", "once"}:
             locks = _dry_run_directory(args, home) / "locks" if args.dry_run else None
             with manager_lock(path, locks) as target:
                 # Use the exact target locked, even if a symlink is retargeted during startup.
                 return _run_command(args, parser, target, home, host_factory, runtime_factory)
         return _run_command(args, parser, path, home, host_factory, runtime_factory)
-    except ManagerLockError as error:
+    except (ManagerLockError, ControlError) as error:
         print(str(error), file=sys.stderr)
         return 2
 
