@@ -54,6 +54,15 @@ _AUTH = re.compile(
 )
 
 
+def _login_end(value: object) -> datetime | None:
+    """``loginExpiresAt`` of ``claude auth status`` (since 2.1.318): ISO 8601 in UTC, or null."""
+    try:
+        end = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return end if end and end.tzinfo else None
+
+
 def _events(stdout: str) -> list[dict[str, Any]]:
     events = []
     for line in stdout.splitlines():
@@ -244,7 +253,11 @@ class ClaudeAdapter:
             if isinstance(data, dict) and data.get("loggedIn") is False:
                 return AuthenticationStatus(False, self._login_help())
             if isinstance(data, dict) and data.get("loggedIn") is True and result.returncode == 0:
-                return AuthenticationStatus(True)
+                return AuthenticationStatus(
+                    True,
+                    "Open this installation and run 'claude auth login'.",
+                    _login_end(data.get("loginExpiresAt")),
+                )
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
         return AuthenticationStatus(None, "Could not determine Claude login status")

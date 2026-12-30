@@ -983,7 +983,7 @@ not a second program: what the UI changes, the manager does, with the same check
 
 | Page | Shows | Lets you |
 | --- | --- | --- |
-| **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. Finish the running work and exit (F10.11). |
+| **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), a login that ends within a week, current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. Finish the running work and exit (F10.11). |
 | **Repositories** | The watch list with last poll, push-access check, and issue counts per state. | Add a repository by URL (push access is verified before it is saved), with the box completing the owner and then, after the `/`, that owner's repositories your account can push to and does not watch yet; the list is read in the background and kept in memory for 10 minutes. Edit its per-repository overrides, remove one. |
 | **Settings** | Every other key of the configuration (see Configuration below): manager, polling, trusted users, UI, accounts, model colours, fleet behaviour, defaults. Each field shows its default and whether the current value comes from the file or the default. | Edit with inline validation; every value that differs from what the page loaded, so is not yet saved, has its own background until *Save*. *Save* writes the file atomically and applies the change live. Invalid values are refused with the same message the file would get, and what was typed stays marked as not yet saved. The model colours are edited on a colour wheel as well (F14.20). |
 | **Fleet** | Per repository: every claim with holder (manager and worker), state, step, renewal and expiry, paused issues with their reset, unserved issues. Other managers from presence, online or offline. | Release a claim of a worker you know is gone, after a typed confirmation. |
@@ -1203,7 +1203,8 @@ untrusted until proven otherwise:
   Agent credentials stay with the agent installations. Claude installations are checked with their
   native authentication status before scheduling and periodically thereafter. A logged-out profile
   pauses its workers without inventing a quota reset or failing its issues; signing in through that
-  installation allows scheduling to resume automatically.
+  installation allows scheduling to resume automatically. A login that ends within a week is
+  announced beforehand on the Cockpit and in the log; its end comes from the same status answer.
 - **The UI is local.** It binds to loopback unless you configure a token, and it can do nothing the
   CLI cannot.
 - **Claims are readable by anyone who can read the repository.** They carry manager names, worker
@@ -1601,6 +1602,10 @@ operational items, demonstrated on a real repository. Commits that implement an 
   `--resume=<id>`, `--model` and `workers[].effort` as `--reasoning-effort`, the prompt as a pointer
   to `.ghiw/prompt.md`, token usage from `--usage-output-file`, rate-limit and quota messages as
   usage limits. Tested against captured Copilot CLI 1.0.115 output.
+- [x] 🟧 **F12.14** A login that ends within seven days is shown on its worker's lane on the Cockpit
+  and written into the log as a warning, once for each day left; a new sign-in ends both. The end
+  comes from the agent where it can tell: `claude auth status` since 2.1.318 (`loginExpiresAt`). An
+  agent that names no end gets no warning. The worker goes on working.
 
 ### F13 — Usage limits
 
