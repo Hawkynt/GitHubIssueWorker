@@ -62,24 +62,24 @@ def poller(github: ScriptedGitHub, clock: FakeClock | None = None) -> Poller:
 
 def test_the_first_watch_records_the_position_and_reports_nothing() -> None:
     github = ScriptedGitHub({})
-    result, state = poller(github).poll(REPO, PollState(), process_backlog=False)
+    result, state = poller(github).poll(REPO, PollState())
     assert result.issues == () and result.comments == ()
     assert state.watched_since == NOW
     assert state.issues_since == NOW and state.comments_since == NOW
     assert github.requests == []
 
 
-def test_the_first_watch_with_backlog_reads_everything() -> None:
+def test_a_watch_that_once_read_everything_gets_a_real_start() -> None:
+    # F2.9: older versions stored the beginning of time for a watch begun with processBacklog.
     github = ScriptedGitHub(
         {
-            f"repos/{REPO}/issues": [Response(200, {"etag": '"i1"'}, [issue_json(1)])],
+            f"repos/{REPO}/issues": [Response(200, {"etag": '"i1"'}, [])],
             f"repos/{REPO}/issues/comments": [Response(200, {"etag": '"c1"'}, [])],
         }
     )
-    result, state = poller(github).poll(REPO, PollState(), process_backlog=True)
-    assert [issue.number for issue in result.issues] == [1]
-    assert state.watched_since == datetime.min.replace(tzinfo=UTC)
-    assert "since" not in github.requests[0][1]
+    old = PollState(watched_since=datetime.min.replace(tzinfo=UTC), issues_since=NOW)
+    _, state = poller(github).poll(REPO, old)
+    assert state.watched_since == NOW
 
 
 def test_a_poll_sends_since_and_etags_and_parses_issues_and_comments() -> None:
@@ -103,7 +103,7 @@ def test_a_poll_sends_since_and_etags_and_parses_issues_and_comments() -> None:
         issues_etag='"i1"',
         comments_etag='"c1"',
     )
-    result, new_state = poller(github).poll(REPO, state, process_backlog=False)
+    result, new_state = poller(github).poll(REPO, state)
 
     _path, params, headers = github.requests[0]
     assert params["since"] == "2026-10-30T11:59:00Z"
@@ -133,7 +133,7 @@ def test_not_modified_costs_one_request_reports_nothing_and_keeps_the_state() ->
         issues_etag='"i1"',
         comments_etag='"c1"',
     )
-    result, new_state = poller(github).poll(REPO, state, process_backlog=False)
+    result, new_state = poller(github).poll(REPO, state)
     assert result.issues == () and result.comments == ()
     from dataclasses import replace
 
@@ -153,7 +153,7 @@ def test_all_pages_are_read_and_only_the_first_is_conditional() -> None:
         }
     )
     state = PollState(watched_since=NOW, issues_since=NOW, comments_since=NOW, issues_etag='"p0"')
-    result, new_state = poller(github).poll(REPO, state, process_backlog=False)
+    result, new_state = poller(github).poll(REPO, state)
     assert [issue.number for issue in result.issues] == [1, 2]
     assert github.requests[1][2] == {}
     assert new_state.issues_etag == '"p1"'
@@ -175,7 +175,7 @@ def test_last_successful_poll_advances_on_unchanged_responses_and_survives_resta
     store = JsonStateStore(path)
     for _ in range(2):
         clock.advance(timedelta(minutes=5))
-        _, state = poller(api, clock).poll(REPO, state, False)
+        _, state = poller(api, clock).poll(REPO, state)
         store.set_poll_state(REPO, state)
         assert JsonStateStore(path).poll_state(REPO).last_polled_at == clock.now()
         assert state.watched_since == NOW and state.issues_since == NOW
@@ -192,11 +192,11 @@ def test_failed_poll_does_not_advance_last_successful_poll(tmp_path: Path) -> No
     api = ScriptedGitHub({f"repos/{REPO}/issues": [Response(200, {}, [issue_json(1)])]})
     clock = FakeClock(NOW + timedelta(minutes=5))
     with pytest.raises(KeyError):
-        _, updated = poller(api, clock).poll(REPO, state, False)
+        _, updated = poller(api, clock).poll(REPO, state)
         store.set_poll_state(REPO, updated)
     assert store.poll_state(REPO).last_polled_at == NOW
 
 
 def test_watch_initialization_is_not_reported_as_a_successful_poll() -> None:
-    _, state = poller(ScriptedGitHub({})).poll(REPO, PollState(), False)
+    _, state = poller(ScriptedGitHub({})).poll(REPO, PollState())
     assert state.last_polled_at is None

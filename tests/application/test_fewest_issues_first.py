@@ -17,6 +17,7 @@ from github_issue_worker.application.issue_run import Verdict
 from github_issue_worker.application.manager import RepositoryWatch, WorkerSlot
 from github_issue_worker.application.poller import PollResult, PollState
 from github_issue_worker.configuration import ConfigurationError, parse
+from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.claim import Holder
 from github_issue_worker.domain.issue import Comment
 from github_issue_worker.domain.pull_request import ReviewActivity
@@ -180,10 +181,10 @@ def test_given_a_repository_whose_poll_fails_when_ticked_then_it_holds_nobody_ba
     f, _, _ = fewest(workers(1), {"o/a": 1, "o/b": 9})
     poll = f.manager.poll
 
-    def failing(name: str, state: PollState, backlog: bool) -> tuple[PollResult, PollState]:
+    def failing(name: str, state: PollState) -> tuple[PollResult, PollState]:
         if name == "o/a":
             raise GhUnavailable("no network")
-        return poll(name, state, backlog)
+        return poll(name, state)
 
     f.manager.poll = failing
     f.manager.tick()
@@ -210,10 +211,10 @@ def test_given_an_issue_another_manager_took_meanwhile_when_handed_out_then_the_
     f, watches, _ = fewest(workers(1), {"o/a": 1, "o/b": 9})
     poll = f.manager.poll
 
-    def polled(name: str, state: PollState, backlog: bool) -> tuple[PollResult, PollState]:
+    def polled(name: str, state: PollState) -> tuple[PollResult, PollState]:
         if name == "o/b":  # the last repository of the pass
             watches["o/a"].coordinator.claim(1, Holder("laptop", "claude"), "issue/1")
-        return poll(name, state, backlog)
+        return poll(name, state)
 
     f.manager.poll = polled
     f.manager.tick()
@@ -338,6 +339,22 @@ def test_given_a_trusted_review_when_threads_are_open_then_the_pull_request_need
     waited(f, "o/r", HOUR)
     f.manager.tick()
     assert current(f) == {("o/r", 9)}
+
+
+# --- together with the backlog limit (F2.9) -------------------------------------------------------
+
+
+def test_given_a_backlog_limit_when_workers_are_free_then_only_so_many_are_offered() -> None:
+    f, watches, _ = fewest(workers(3), {"o/few": 3, "o/many": 9})
+    f.manager._pending.clear()  # nothing is queued yet: all of them are backlog
+    watches["o/few"].backlog = BacklogFilter(limit=1)
+    watches["o/many"].backlog = BacklogFilter(limit=2)
+    f.manager.tick()
+    f.manager.tick()
+    assert current(f) == {("o/few", 1), ("o/many", 1), ("o/many", 2)}
+    assert set(fake(watches["o/few"]).worker_label) <= {1}
+    assert set(fake(watches["o/many"]).worker_label) <= {1, 2}
+    assert not f.manager.places
 
 
 # --- together with the conflicts (F16.11, F16.12) and the merge train (F7.9) ---------------------

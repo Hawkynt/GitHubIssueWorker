@@ -6,6 +6,7 @@ import hashlib
 import secrets
 from collections.abc import Mapping
 from dataclasses import asdict
+from itertools import islice
 from typing import Annotated, Any
 from urllib.parse import parse_qsl, quote
 
@@ -16,11 +17,13 @@ from fastapi.responses import (
     PlainTextResponse,
     RedirectResponse,
 )
+from pydantic import BaseModel
 
 from github_issue_worker.application.history import SplitBy
 from github_issue_worker.application.repository_suggestions import suggest
 from github_issue_worker.cli import normalize_repository
 from github_issue_worker.configuration import (
+    AccountSettings,
     Configuration,
     ConfigurationError,
     ExecutableInstallation,
@@ -37,6 +40,15 @@ from github_issue_worker.watch_list import is_covered, without
 COOKIE = "ghiw_token"
 
 
+def _account(config: Configuration, index: int, submitted: Mapping[str, str]) -> dict[str, Any]:
+    """Row ``index`` of the accounts table; a renamed account keeps its settings."""
+    prefix = f"accounts[{index}]."
+    current = next(islice(config.accounts.values(), index, None), AccountSettings())
+    form = {key[len(prefix) :]: v for key, v in submitted.items() if key.startswith(prefix)}
+    fields = [f for f in fields_of(AccountSettings) if f.path in form]
+    return apply_form(_dump(current), fields, form, AccountSettings(), current)
+
+
 def _settings_fields() -> list[Any]:
     return fields_of(Configuration, skip=frozenset({"workers", "repositories", "accounts"}))
 
@@ -48,7 +60,7 @@ def _problems(error: ConfigurationError) -> tuple[list[str], frozenset[str]]:
     )
 
 
-def _dump(config: Configuration) -> dict[str, Any]:
+def _dump(config: BaseModel) -> dict[str, Any]:
     return config.model_dump(mode="json", by_alias=True, exclude_unset=True)
 
 
@@ -168,7 +180,7 @@ def create_app(backend: Backend) -> FastAPI:
         while f"accounts[{index}].name" in submitted:
             name = submitted[f"accounts[{index}].name"].strip()
             if name and submitted.get(f"accounts[{index}].remove") != "true":
-                accounts[name] = {}
+                accounts[name] = _account(config, index, submitted)
             index += 1
         if accounts or config.accounts:
             data["accounts"] = accounts

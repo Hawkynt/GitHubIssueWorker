@@ -46,6 +46,16 @@ def test_given_an_entry_of_its_own_when_expanded_then_its_keys_go_before_the_own
     assert len(watch_list(given, WRITABLE)) == 3
 
 
+def test_given_backlog_keys_on_an_owner_when_expanded_then_its_repositories_take_them() -> None:
+    given = config(
+        {"owner": "Hawkynt", "backlogLimit": 2, "backlogLabels": ["ready"]},
+        {"repository": "Hawkynt/a", "backlogLabels": []},
+    )
+    own, other, *_ = watch_list(given, WRITABLE)
+    assert (own.backlog_limit, own.backlog_labels) == (2, [])
+    assert (other.backlog_limit, other.backlog_labels) == (2, ["ready"])
+
+
 def test_given_an_excepted_repository_with_its_own_entry_then_the_owners_keys_do_not_apply() -> (
     None
 ):
