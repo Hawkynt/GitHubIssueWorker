@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from github_issue_worker.adapters.folders import FolderListing
 from github_issue_worker.application.accounts import account_usage
 from github_issue_worker.application.history import RunRecord
+from github_issue_worker.application.pacing import AccountPace
 from github_issue_worker.configuration import (
     Configuration,
     ExecutableInstallation,
@@ -48,7 +49,7 @@ CONFIG = {
     "pollInterval": "00:01:00",
     "trustedUsers": ["release-bot-owner"],
     "accounts": {
-        "anthropic-max": {},
+        "anthropic-max": {"workers": {"min": 1, "max": 4}},
         "openai-plus": {},
         "google-pro": {},
         "local-gpu": {},
@@ -806,6 +807,7 @@ class DemoBackend:
                     if claim.mine and claim.state == "paused"
                 ),
                 NOW,
+                {"anthropic-max": AccountPace(workers=2, maximum=4, used=0.46)}.get,
             ),
             paused=self._paused,
             draining=self._draining,

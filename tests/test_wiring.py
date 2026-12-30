@@ -24,6 +24,7 @@ from github_issue_worker.domain.claim import ClaimPolicy, Holder
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate, Rule
 from github_issue_worker.domain.issue import Actor, Issue
 from github_issue_worker.domain.outcome import Outcome
+from github_issue_worker.domain.quota import QuotaReading
 from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import AgentRun, Invocation, RunReport
 from github_issue_worker.wiring import Runtime, make_adapter, merge_method, repository_run
@@ -1176,6 +1177,81 @@ def test_given_dry_run_when_a_repository_is_removed_then_the_configuration_file_
     _dry_runtime(tmp_path).remove_repository("o/r", path)
 
     assert path.read_bytes() == before
+
+
+class _Metered:
+    """An agent that tells its account's weekly quota."""
+
+    kind = "claude"
+
+    def __init__(self, used: float | None) -> None:
+        self.used = used
+
+    def weekly_quota(self, now: datetime) -> QuotaReading | None:
+        return None if self.used is None else QuotaReading(now, self.used, now + timedelta(hours=9))
+
+
+def _paced_runtime(tmp_path: Path, **manager: object) -> Runtime:
+    names = ("silent", "local", "claude")
+    config = parse(
+        json.dumps(
+            {
+                "manager": manager,
+                "accounts": {"a": {"workers": {"max": 3}}, "free": {}},
+                "workers": [{"name": n, "agent": "claude", "account": "a"} for n in names],
+            }
+        )
+    )
+    return Runtime(
+        config=config,
+        home=tmp_path,
+        api=SimpleNamespace(clock=FakeClock(datetime(2026, 11, 1, tzinfo=UTC))),  # type: ignore[arg-type]
+        state=JsonStateStore(tmp_path / "state.json"),
+        manager_id="m",
+        workspace=FakeWorkspace(tmp_path),  # type: ignore[arg-type]
+        slots=[WorkerSlot(n, "claude", "a") for n in names],
+        adapters={"silent": _Metered(None), "local": object(), "claude": _Metered(0.5)},  # type: ignore[dict-item]
+    )
+
+
+def test_given_a_paced_account_when_workers_refresh_then_its_agent_sets_the_number(
+    tmp_path: Path,
+) -> None:
+    runtime = _paced_runtime(tmp_path)
+    runtime.pacer.refresh()
+    # Nine hours before the reset with half the week left: all of them.
+    view = runtime.pacer.view("a")
+    assert view is not None and view.text == "50% of the week used, 3 of 3 workers"
+    assert runtime.pacer.limit("free") is None
+    manager = runtime.manager()
+    assert manager.worker_limit("a") == 3 and manager.worker_limit("free") is None
+    assert manager.refresh_workers == runtime.refresh_workers
+
+
+def test_given_a_signed_out_worker_then_it_is_not_asked_for_the_quota(tmp_path: Path) -> None:
+    runtime = _paced_runtime(tmp_path)
+    runtime.slots[2].auth_error = "login required"
+    runtime.pacer.refresh()
+    view = runtime.pacer.view("a")
+    assert view is not None and (view.workers, view.used) == (1, None)
+
+
+@pytest.mark.parametrize(
+    ("settings", "available", "low"),
+    [({}, 5.9, True), ({}, 6.0, False), ({"minAvailableMemoryGb": 0}, 0.1, False)],
+)
+def test_no_run_starts_below_the_configured_memory(
+    tmp_path: Path, settings: dict[str, object], available: float, low: bool
+) -> None:
+    runtime = _paced_runtime(tmp_path, **settings)
+    runtime.available_memory = lambda: available
+    assert runtime.manager().memory_low() is low
+
+
+def test_the_machine_tells_its_available_memory() -> None:
+    from github_issue_worker.adapters.memory import available_memory_gb
+
+    assert 0 < available_memory_gb() < 100_000
 
 
 @pytest.mark.parametrize(
