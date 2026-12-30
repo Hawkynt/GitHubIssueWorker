@@ -50,6 +50,7 @@ from github_issue_worker.configuration import (
     load,
     save,
 )
+from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.claim import ClaimPolicy, RunEntry
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate
 from github_issue_worker.domain.issue import Actor, Comment, Issue
@@ -143,6 +144,17 @@ def repository_run(config: Configuration, repository: RepositorySettings) -> Rep
         max_prose_lines=int(pick("max_prose_lines")),  # type: ignore[call-overload]
         split_issues=bool(pick("split_issues")),
         create_missing_labels=bool(pick("create_missing_labels")),
+    )
+
+
+def backlog_filter(config: Configuration, repository: RepositorySettings) -> BacklogFilter:
+    """The backlog limit and labels of a repository, each its own or the default (F2.9)."""
+    defaults = config.defaults
+    own, excluded = repository.backlog_labels, repository.backlog_exclude_labels
+    return BacklogFilter.of(
+        defaults.backlog_labels if own is None else own,
+        defaults.backlog_exclude_labels if excluded is None else excluded,
+        limit=repository.backlog_limit or defaults.backlog_limit,
     )
 
 
@@ -366,6 +378,7 @@ class Runtime:
                     if settings.process_backlog is not None
                     else self.config.defaults.process_backlog
                 ),
+                backlog=backlog_filter(self.config, settings),
                 settings=run,
                 merge_train=run.merge_train,
                 base_branch=run.base_branch,
@@ -652,6 +665,7 @@ class Runtime:
                 watch.process_backlog = _switch(
                     settings.process_backlog, config.defaults.process_backlog
                 )
+                watch.backlog = backlog_filter(config, settings)
                 watch.pull_requests = _switch(settings.pull_requests, config.defaults.pull_requests)
                 policy = replace(watch.coordinator.policy, max_takeovers=config.fleet.max_takeovers)
                 watch.coordinator = replace(watch.coordinator, policy=policy)
