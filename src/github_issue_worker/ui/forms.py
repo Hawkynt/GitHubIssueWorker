@@ -34,6 +34,9 @@ HELP: dict[str, str] = {
         "With less free disk space, in GB, finished worktrees are removed, then no run starts "
         "until there is room. 0 switches the check off."
     ),
+    "manager.minAvailableMemoryGb": (
+        "No new run starts while less memory is available, in GB. 0 switches the check off."
+    ),
     "pollInterval": "Time between polls of one repository.",
     "trustedUsers": "Logins trusted in addition to everyone with write access.",
     "ui.port": "Port of this page.",
@@ -71,6 +74,13 @@ HELP: dict[str, str] = {
     ),
     "defaults.ciRepairAttempts": "Rounds of fixing red CI before asking.",
     "defaults.processBacklog": "Also work issues that were open before the repository was added.",
+    "defaults.backlogLimit": (
+        "How many of those are queued or in work at once on this manager. Empty: all of them."
+    ),
+    "defaults.backlogLabels": "Only backlog issues with all of these labels.",
+    "defaults.backlogExcludeLabels": (
+        "No backlog issue with any of these labels, e.g. status:blocked, type:epic, roadmap."
+    ),
     "defaults.createMissingLabels": "Let triage create labels the repository does not have.",
     "defaults.maxActiveIssuesPerRepository": (
         "Soft limit of live working and paused claims across all machines, including grace."

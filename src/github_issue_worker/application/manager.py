@@ -29,6 +29,7 @@ from github_issue_worker.application.merge_train import (
     pull_of,
 )
 from github_issue_worker.application.poller import PollResult, PollState
+from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.claim import (
     Claim,
     ClaimState,
@@ -117,7 +118,7 @@ PULLS_EVERY = timedelta(minutes=10)
 is none, and may put any of them in conflict (F16.11)."""
 
 BACKLOG_SINCE = datetime.min.replace(tzinfo=UTC)
-"""With processBacklog on, every open issue counts as new, however old it is (F2.5)."""
+"""An issue taken up from the backlog counts as new, however old it is (F2.5)."""
 
 
 @dataclass
@@ -169,6 +170,8 @@ class RepositoryWatch:
     store: ClaimStore
     mode: Literal["all", "labeled"] = "all"
     process_backlog: bool = False
+    backlog: BacklogFilter = field(default_factory=BacklogFilter)
+    """Which of the backlog's issues are taken up, and how many at once (F2.9)."""
     issues: bool = True
     """False: issue events are ignored, nothing is labelled or claimed; held work finishes."""
     pull_requests: bool = False
@@ -197,7 +200,7 @@ class RepositoryWatch:
 RunIssue = Callable[
     [RepositoryWatch, WorkerSlot, ClaimHandle, Issue, tuple[Comment, ...], RunKind], Verdict
 ]
-Poll = Callable[[str, PollState, bool], tuple[PollResult, PollState]]
+Poll = Callable[[str, PollState], tuple[PollResult, PollState]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +269,10 @@ class Manager:
     """How often low space brings the sweep forward."""
     low_disk: str = field(default="", init=False)
     """The shortage this pass was left with; while there is one, no run starts or continues."""
+    worker_limit: Callable[[str], int | None] = lambda account: None
+    """How many workers of an account may run at once (F13.8); None for all of them."""
+    memory_low: Callable[[], bool] = lambda: False
+    """Too little memory is available for another run (F13.10); running work goes on."""
     order: FleetOrder = "weight"
     places: tuple[QueuePlace, ...] = field(default=(), init=False)
     """The queue as the last pass left it, replaced as a whole, so the UI reads it unlocked."""
@@ -285,9 +292,14 @@ class Manager:
         default_factory=dict, init=False
     )
     _initialized: set[str] = field(default_factory=set, init=False)
-    _backlog_listed: set[str] = field(default_factory=set, init=False)
+    _backlog_listed: dict[str, BacklogFilter] = field(default_factory=dict, init=False)
     """Repositories whose open issues were listed since the start or since backlog was switched
-    on; listed once, so a watched repository costs no more than its conditional polls."""
+    on, and with which filter; listed once per filter, so a watched repository costs no more than
+    its conditional polls."""
+    _backlog: dict[str, set[int]] = field(default_factory=dict, init=False)
+    """Per repository, the backlog issues whose turn has not come (F2.9)."""
+    _taken_up: dict[str, set[int]] = field(default_factory=dict, init=False)
+    """Per repository, the backlog issues whose turn came; they count as new ones."""
 
     _pulls: dict[str, tuple[datetime, tuple[OpenPull, ...]]] = field(
         default_factory=dict, init=False
@@ -328,6 +340,7 @@ class Manager:
             for key in list(self._own):
                 if key[0] == watch.name:
                     del self._own[key]
+            self._forget_backlog(watch)
 
     # --- the loop ------------------------------------------------------------------------------
 
@@ -517,7 +530,7 @@ class Manager:
             self._adopt(watch)
         state = self.poll_states.get(watch.name, PollState())
         waiting_since = state.waiting_since
-        result, state = self.poll(watch.name, state, watch.process_backlog)
+        result, state = self.poll(watch.name, state)
         state = replace(state, waiting_since=waiting_since)
         self.poll_states[watch.name] = state
         if result.issues:
@@ -536,23 +549,20 @@ class Manager:
         if self.paused():
             pending |= touched
             return
-        if watch.issues and watch.process_backlog and watch.name not in self._backlog_listed:
-            # F2.5: backlog switched on, at any time, takes up the open issues it found.
-            for item in watch.host.open_issues():
-                self._known[(watch.name, item.number)] = item
-                pending.add(item.number)
-            self._backlog_listed.add(watch.name)
-        elif not watch.process_backlog:
-            self._backlog_listed.discard(watch.name)
         with self._lock:
             own = {number for (repo, number) in self._own if repo == watch.name}
+        watched_since = state.watched_since or self.clock.now()
+        if watch.issues and watch.process_backlog:
+            self._take_up_backlog(watch, watched_since, result.issues, own)
+        else:
+            self._forget_backlog(watch)
         candidates = (
             touched | pending | own | self._at_train(watch) | self._new_conflicts(watch, result)
         )
-        since = BACKLOG_SINCE if watch.process_backlog else state.watched_since or self.clock.now()
         for number in self._in_turn(watch, candidates):
             if self.stopping():
                 return
+            since = BACKLOG_SINCE if self._counts_as_new(watch, number) else watched_since
             self._attempt(
                 watch,
                 number,
@@ -560,6 +570,65 @@ class Manager:
             )
         if not self.stopping():
             self._housekeeping(watch)
+
+    def _take_up_backlog(
+        self,
+        watch: RepositoryWatch,
+        watched_since: datetime,
+        changed: tuple[Issue, ...],
+        own: set[int],
+    ) -> None:
+        """Queue the backlog issues whose turn it is (F2.5, F2.9). Issues opened after the watch
+        began, and pull requests, are no backlog: they are queued without limit or filter."""
+        pending = self._pending[watch.name]
+        waiting = self._backlog.setdefault(watch.name, set())
+        taken = self._taken_up.setdefault(watch.name, set())
+
+        def sort_in(issue: Issue) -> None:
+            number = issue.number
+            wanted = (
+                issue.state == "open"
+                and watch.backlog.takes(issue.labels)
+                and (watch.mode == "all" or OPT_IN_LABEL in issue.labels)
+            )
+            if not wanted:
+                waiting.discard(number)
+                taken.discard(number)
+            elif number not in taken:
+                waiting.add(number)
+
+        for issue in changed:
+            if not issue.is_pull_request and issue.created_at < watched_since:
+                sort_in(issue)
+        if self._backlog_listed.get(watch.name) != watch.backlog:
+            for issue in watch.host.open_issues(pull_requests=watch.pull_requests):
+                self._known[(watch.name, issue.number)] = issue
+                if issue.is_pull_request or issue.created_at >= watched_since:
+                    pending.add(issue.number)
+                else:
+                    sort_in(issue)
+            self._backlog_listed[watch.name] = watch.backlog
+
+        busy = pending | own
+        taken |= waiting & busy
+        waiting -= busy
+        limit = watch.backlog.limit
+        room = len(waiting) if limit is None else max(0, limit - len(taken & busy))
+        turn = sorted(waiting, key=lambda number: self._queue_key(watch, number))[:room]
+        waiting.difference_update(turn)
+        taken.update(turn)
+        pending.update(turn)
+
+    def _counts_as_new(self, watch: RepositoryWatch, number: int) -> bool:
+        if number in self._taken_up.get(watch.name, ()):
+            return True
+        known = self._known.get((watch.name, number))
+        return watch.process_backlog and known is not None and known.is_pull_request
+
+    def _forget_backlog(self, watch: RepositoryWatch) -> None:
+        self._backlog_listed.pop(watch.name, None)
+        self._backlog.pop(watch.name, None)
+        self._taken_up.pop(watch.name, None)
 
     def _attempt(self, watch: RepositoryWatch, number: int, step: Callable[[], object]) -> bool:
         """Do one step for an issue; a failure costs the other issues nothing. True when GitHub
@@ -949,8 +1018,6 @@ class Manager:
         return self._open_counts.get(watch.name, len(self._pending[watch.name]))
 
     def _free(self, slots: Iterable[WorkerSlot], now: datetime) -> list[WorkerSlot]:
-        if self.low_disk:
-            return []
         return [
             slot
             for slot in slots
@@ -958,6 +1025,7 @@ class Manager:
             and not slot.auth_error
             and self._idle(slot)
             and not self._limited(slot, now)
+            and self._may_start(slot)
         ]
 
     def _own_conflict(self, watch: RepositoryWatch, context: WorkContext) -> bool:
@@ -1216,7 +1284,7 @@ class Manager:
             self._own[(watch.name, issue.number)] = claim.holder.worker
             if slot is None or not slot.available or slot.busy or slot.auth_error:
                 return
-            if self.low_disk:
+            if not self._may_start(slot):
                 return
             if claim.state is ClaimState.PAUSED:
                 if self._limited(slot, self.clock.now()):
@@ -1264,6 +1332,17 @@ class Manager:
 
     def _idle(self, slot: WorkerSlot) -> bool:
         return not slot.busy and slot.name not in self._own.values()
+
+    def _may_start(self, slot: WorkerSlot) -> bool:
+        """Its account's number of workers and the machine's disk and memory leave room."""
+        if self.low_disk:
+            return False
+        limit = self.worker_limit(slot.account)
+        if limit is not None:
+            running = sum(1 for s in self.workers if s.busy and s.account == slot.account)
+            if running >= limit:
+                return False
+        return not self.memory_low()
 
     def _limited(self, slot: WorkerSlot, now: datetime) -> bool:
         until = self.limits.limited_until(slot.account)
