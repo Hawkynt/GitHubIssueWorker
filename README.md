@@ -226,6 +226,27 @@ such as the checks of a pull request it did not open.
 startup checks, exactly one poll-and-work pass, and it waits for the work that pass started before
 exiting — it never serves the UI.
 
+`github-issue-worker service install` keeps the manager running without anybody looking after it, on
+Linux as a systemd user unit, on Windows as a scheduled task (F10.7). `service status` shows whether
+it is installed and running (exit code 0 only while it runs), `service remove` stops and removes it.
+The service runs `watch` with the `--config`, `--state-dir`, `--cache-dir` and `--verbose` given to
+`install`; each configuration gets a service of its own. Stop a manager you started by hand first:
+only one runs per configuration, and the service tries again until the other one is gone.
+
+| | Linux: `~/.config/systemd/user/github-issue-worker.service` | Windows: task `github-issue-worker` |
+| --- | --- | --- |
+| Starts | at boot, before you sign in (`install` enables lingering for your account) | when you sign in: `gh` keeps its login in your credential store, which is closed until then |
+| After a crash | again after 30 seconds, without a limit on the number of restarts | again within five minutes, also after you closed its window |
+| Memory of the manager and its agents | slowed down above 70 % of the machine's memory, the largest process killed above 80 %; `--memory-high` and `--memory-max` take `60%`, `12G` or `infinity`. A killed agent does not stop the manager | no limit |
+| Stopping | claims nothing new and waits two minutes for running agents, then ends them; the claims are kept and the next start continues | ends at once; the claims are kept and the next start continues |
+| Log | `journalctl --user -u github-issue-worker` | the task's console window |
+
+`install` writes the current `PATH` into the unit, because a systemd user unit does not see the one
+of your shell: run it from a shell that finds `git`, `gh` and your agents, and again after `PATH`
+changes. Installing again replaces the definition without interrupting a running manager; restart
+the service to apply it. `remove` leaves lingering on, since other services may need it
+(`loginctl disable-linger` turns it off).
+
 `github-issue-worker list` shows each watched repository's last successful poll (UTC, or
 `never polled`), counts by issue lifecycle state, and its current open issues with number, title,
 state and current holder when claimed. It includes queued and remotely worked issues, excludes
@@ -1419,7 +1440,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟧 **F10.6** `status`: this manager's workers with the model each runs on, and its claims
   with the worker's model, and fleet-wide per repository: known managers, claims with holder, step
   and expiry, paused issues with their reset, unserved issues.
-- [ ] 🟧 **F10.7** Service recipes: a systemd user unit and a Windows scheduled task, documented and
+- [x] 🟧 **F10.7** `service install|remove|status`: a systemd user unit with memory limits and
+  lingering, and a Windows scheduled task, started again after a crash and a reboot, documented and
   tested on both.
 - [ ] 🟦 **F10.8** Per-day and per-repository cost ceilings across runs.
 - [ ] 🟦 **F10.9** Container image and recipe for running a manager in the cloud.
@@ -1758,11 +1780,11 @@ src/github_issue_worker/
   adapters/      GitHub REST/GraphQL through `gh api`; git, claims and checkpoints via the git CLI;
                  agents: claude, codex, copilot, antigravity, opencode, command, remote;
                  installations: path, executable, claudecodeportable, claudelocal;
-                 JSON state store; configuration; logging
+                 JSON state store; configuration; logging; systemd unit and scheduled task
   ui/            FastAPI app on the manager's event loop, server-rendered pages, server-sent events,
                  demo scenarios
   cli/           add, remove, list, workers, add-worker, remove-worker, watch, once, work, release,
-                 status, ui --demo
+                 status, service, ui --demo
 
 tests/
   domain + application   state machine, claims, fencing and validity, scheduler, limit handling,
