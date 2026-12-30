@@ -28,6 +28,7 @@ from github_issue_worker.application.merge_train import (
     pull_of,
 )
 from github_issue_worker.application.poller import PollResult, PollState
+from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.claim import ClaimState, Holder, RunEntry, takeover_evidence
 from github_issue_worker.domain.issue import Actor, Comment, Issue
 from github_issue_worker.domain.merge_train import HANDED_OVER, TRAIN_LABEL, TRAIN_STEP
@@ -50,6 +51,7 @@ from github_issue_worker.domain.split import (
 )
 from github_issue_worker.domain.trust import is_trusted
 from github_issue_worker.domain.work import (
+    OPT_IN_LABEL,
     SKIP_LABEL,
     WAITING_STEPS,
     RunKind,
@@ -93,7 +95,7 @@ MANAGER_BRANCH_PREFIX = "issue/"
 UNSERVED_LABEL = "worker:unserved"
 
 BACKLOG_SINCE = datetime.min.replace(tzinfo=UTC)
-"""With processBacklog on, every open issue counts as new, however old it is (F2.5)."""
+"""An issue taken up from the backlog counts as new, however old it is (F2.5)."""
 
 
 @dataclass
@@ -145,6 +147,8 @@ class RepositoryWatch:
     store: ClaimStore
     mode: Literal["all", "labeled"] = "all"
     process_backlog: bool = False
+    backlog: BacklogFilter = field(default_factory=BacklogFilter)
+    """Which of the backlog's issues are taken up, and how many at once (F2.9)."""
     issues: bool = True
     """False: issue events are ignored, nothing is labelled or claimed; held work finishes."""
     pull_requests: bool = False
@@ -173,7 +177,7 @@ class RepositoryWatch:
 RunIssue = Callable[
     [RepositoryWatch, WorkerSlot, ClaimHandle, Issue, tuple[Comment, ...], RunKind], Verdict
 ]
-Poll = Callable[[str, PollState, bool], tuple[PollResult, PollState]]
+Poll = Callable[[str, PollState], tuple[PollResult, PollState]]
 
 
 def _model_of(slot: WorkerSlot) -> str:
@@ -229,9 +233,14 @@ class Manager:
         default_factory=dict, init=False
     )
     _initialized: set[str] = field(default_factory=set, init=False)
-    _backlog_listed: set[str] = field(default_factory=set, init=False)
+    _backlog_listed: dict[str, BacklogFilter] = field(default_factory=dict, init=False)
     """Repositories whose open issues were listed since the start or since backlog was switched
-    on; listed once, so a watched repository costs no more than its conditional polls."""
+    on, and with which filter; listed once per filter, so a watched repository costs no more than
+    its conditional polls."""
+    _backlog: dict[str, set[int]] = field(default_factory=dict, init=False)
+    """Per repository, the backlog issues whose turn has not come (F2.9)."""
+    _taken_up: dict[str, set[int]] = field(default_factory=dict, init=False)
+    """Per repository, the backlog issues whose turn came; they count as new ones."""
 
     _jobs: dict[tuple[str, int], tuple[str, threading.Event]] = field(default_factory=dict)
     _waiting: dict[str, set[str]] = field(default_factory=dict, init=False)
@@ -256,6 +265,7 @@ class Manager:
             for key in list(self._own):
                 if key[0] == watch.name:
                     del self._own[key]
+            self._forget_backlog(watch)
 
     # --- the loop ------------------------------------------------------------------------------
 
@@ -335,7 +345,7 @@ class Manager:
         if watch.name not in self._adopted and not self.paused():
             self._adopt(watch)
         state = self.poll_states.get(watch.name, PollState())
-        result, state = self.poll(watch.name, state, watch.process_backlog)
+        result, state = self.poll(watch.name, state)
         self.poll_states[watch.name] = state
         # The streams advance independently; a comment-only update needs fresh issue state.
         for comment in result.comments:
@@ -351,21 +361,18 @@ class Manager:
         if self.paused():
             pending |= touched
             return
-        if watch.issues and watch.process_backlog and watch.name not in self._backlog_listed:
-            # F2.5: backlog switched on, at any time, takes up the open issues it found.
-            for item in watch.host.open_issues():
-                self._known[(watch.name, item.number)] = item
-                pending.add(item.number)
-            self._backlog_listed.add(watch.name)
-        elif not watch.process_backlog:
-            self._backlog_listed.discard(watch.name)
         with self._lock:
             own = {number for (repo, number) in self._own if repo == watch.name}
+        watched_since = state.watched_since or self.clock.now()
+        if watch.issues and watch.process_backlog:
+            self._take_up_backlog(watch, watched_since, result.issues, own)
+        else:
+            self._forget_backlog(watch)
         candidates = touched | pending | own | self._at_train(watch)
-        since = BACKLOG_SINCE if watch.process_backlog else state.watched_since or self.clock.now()
         for number in sorted(candidates, key=lambda n: self._queue_key(watch, n)):
             if self.stopping():
                 return
+            since = BACKLOG_SINCE if self._counts_as_new(watch, number) else watched_since
             try:
                 self._consider(watch, number, since)
             except Exception as error:
@@ -382,6 +389,65 @@ class Manager:
                     log.exception("%s#%d: could not be considered", watch.name, number)
         if not self.stopping():
             self._housekeeping(watch)
+
+    def _take_up_backlog(
+        self,
+        watch: RepositoryWatch,
+        watched_since: datetime,
+        changed: tuple[Issue, ...],
+        own: set[int],
+    ) -> None:
+        """Queue the backlog issues whose turn it is (F2.5, F2.9). Issues opened after the watch
+        began, and pull requests, are no backlog: they are queued without limit or filter."""
+        pending = self._pending[watch.name]
+        waiting = self._backlog.setdefault(watch.name, set())
+        taken = self._taken_up.setdefault(watch.name, set())
+
+        def sort_in(issue: Issue) -> None:
+            number = issue.number
+            wanted = (
+                issue.state == "open"
+                and watch.backlog.takes(issue.labels)
+                and (watch.mode == "all" or OPT_IN_LABEL in issue.labels)
+            )
+            if not wanted:
+                waiting.discard(number)
+                taken.discard(number)
+            elif number not in taken:
+                waiting.add(number)
+
+        for issue in changed:
+            if not issue.is_pull_request and issue.created_at < watched_since:
+                sort_in(issue)
+        if self._backlog_listed.get(watch.name) != watch.backlog:
+            for issue in watch.host.open_issues(pull_requests=watch.pull_requests):
+                self._known[(watch.name, issue.number)] = issue
+                if issue.is_pull_request or issue.created_at >= watched_since:
+                    pending.add(issue.number)
+                else:
+                    sort_in(issue)
+            self._backlog_listed[watch.name] = watch.backlog
+
+        busy = pending | own
+        taken |= waiting & busy
+        waiting -= busy
+        limit = watch.backlog.limit
+        room = len(waiting) if limit is None else max(0, limit - len(taken & busy))
+        turn = sorted(waiting, key=lambda number: self._queue_key(watch, number))[:room]
+        waiting.difference_update(turn)
+        taken.update(turn)
+        pending.update(turn)
+
+    def _counts_as_new(self, watch: RepositoryWatch, number: int) -> bool:
+        if number in self._taken_up.get(watch.name, ()):
+            return True
+        known = self._known.get((watch.name, number))
+        return watch.process_backlog and known is not None and known.is_pull_request
+
+    def _forget_backlog(self, watch: RepositoryWatch) -> None:
+        self._backlog_listed.pop(watch.name, None)
+        self._backlog.pop(watch.name, None)
+        self._taken_up.pop(watch.name, None)
 
     def _housekeeping(self, watch: RepositoryWatch) -> None:
         """Every ``sweep_every``, finished issues lose their branch and worktree (F5.5)."""

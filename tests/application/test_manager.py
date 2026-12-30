@@ -87,9 +87,7 @@ class Fixture:
             spawn=lambda job: job(),
         )
 
-    def poll(
-        self, repository: str, state: PollState, backlog: bool
-    ) -> tuple[PollResult, PollState]:
+    def poll(self, repository: str, state: PollState) -> tuple[PollResult, PollState]:
         result = self.polls.pop(0) if self.polls else PollResult()
         return result, replace(state, watched_since=state.watched_since or T0 - timedelta(hours=1))
 
@@ -969,7 +967,7 @@ def test_given_backlog_on_when_ticking_again_then_open_issues_are_listed_once() 
     _old_issue(f)
     listed: list[int] = []
     original = f.host.open_issues
-    f.host.open_issues = lambda: (listed.append(1), original())[1]  # type: ignore[method-assign]
+    f.host.open_issues = lambda **kw: (listed.append(1), original(**kw))[1]  # type: ignore[method-assign]
     f.manager.tick()
     f.manager.tick()
     assert listed == [1]
