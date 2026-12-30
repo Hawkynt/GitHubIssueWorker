@@ -290,3 +290,20 @@ def test_given_the_task_when_windows_registers_it_then_it_runs_and_can_be_remove
     finally:
         assert task.remove() is True
     assert task.status().installed is False
+
+
+def test_given_an_installed_service_when_started_or_stopped_then_its_definition_stays(
+    tmp_path: Path,
+) -> None:
+    commands = Commands()
+    unit = SystemdService(NAME, tmp_path, commands)
+    unit.start()
+    unit.stop()
+    assert commands.ran == [f"systemctl --user start {UNIT}", f"systemctl --user stop {UNIT}"]
+
+    commands = Commands()
+    commands.answers["/End"] = CommandResult(1)  # not running
+    task = ScheduledTask(NAME, commands)
+    task.start()
+    task.stop()
+    assert commands.ran == [f"schtasks /Run /TN {NAME}", f"schtasks /End /TN {NAME}"]

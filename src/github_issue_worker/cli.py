@@ -39,6 +39,7 @@ from github_issue_worker.adapters.service import (
     DEFAULT_MEMORY_HIGH,
     DEFAULT_MEMORY_MAX,
     SERVICE,
+    Service,
     ServiceDefinition,
     ServiceError,
     host_service,
@@ -59,7 +60,7 @@ from github_issue_worker.configuration import (
 )
 from github_issue_worker.ports.claims import ClaimStoreError
 from github_issue_worker.ports.github import GhUnavailable, GitHubError
-from github_issue_worker.product import NAME, version
+from github_issue_worker.product import NAME, REPOSITORY, version
 
 if TYPE_CHECKING:
     from github_issue_worker.wiring import Runtime
@@ -224,6 +225,71 @@ def _drain(path: Path, args: argparse.Namespace, home: Path) -> int:
         return 130
     print("the manager has exited")
     return 0
+
+
+def _update(path: Path, args: argparse.Namespace, home: Path) -> int:
+    """Install the newest nightly and start the manager again, or the version before (F10.12).
+
+    Everything this needs is imported before the installation: a later import would load the new
+    version's module into this process.
+    """
+    from github_issue_worker.adapters.gh_api import GhApi
+    from github_issue_worker.adapters.manager_process import DrainInterrupted, ManagerProcess
+    from github_issue_worker.adapters.package_install import PackageInstaller
+    from github_issue_worker.application.dry_run import would
+    from github_issue_worker.application.update import Outcome, Update, UpdateError
+    from github_issue_worker.domain.nightly import newest_nightly
+    from github_issue_worker.wiring import cache_dir
+
+    def say(text: str) -> None:
+        print(text, flush=True)
+
+    try:
+        config = load(path)  # a manager with a broken one would not come up again
+        tool_home = account_home(config.manager.home) if config.manager.home else home
+        releases = GhApi(home=tool_home).request("GET", f"repos/{REPOSITORY}/releases").body
+        nightly = newest_nightly(releases)
+        if nightly is None:
+            raise UpdateError(f"{REPOSITORY} has no nightly to install")
+        cache = _dry_run_directory(args, home) if args.dry_run else _dirs(args)[1]
+        installer = PackageInstaller((cache or cache_dir(home)) / "update", tool_home)
+        if args.dry_run:
+            installer.check()
+            if installer.is_installed(installer.fetch(nightly)):
+                say(f"{nightly.tag} is installed already")
+            else:
+                would(f"drain the manager, install {nightly.tag}, start the manager again")
+            return 0
+
+        service: Service | None = None
+        with contextlib.suppress(ServiceError):  # no service support on this system
+            service = host_service(_service_name(path, home), home, dry_run=False)
+        if service is not None and not service.status().installed:
+            service = None
+        command = [*_manager_command(args, path), *(["--no-ui"] if args.no_ui else [])]
+        manager = ManagerProcess(
+            path,
+            _control_directory(args, home),
+            lambda: _drain(path, args, home),
+            command,
+            service,
+            say,
+        )
+        outcome = Update(installer, manager, say).run(nightly)
+        if outcome is Outcome.UPDATED:
+            say(f"{nightly.tag} is installed and the manager is running")
+        elif outcome is Outcome.WENT_BACK:
+            print(f"not updated to {nightly.tag}: the version before runs again", file=sys.stderr)
+        return manager.wait() or (1 if outcome is Outcome.WENT_BACK else 0)
+    except DrainInterrupted:
+        print("not updated", file=sys.stderr)
+        return 130
+    except ConfigurationError as error:
+        for problem in error.problems:
+            print(f"{path}: {problem.path}: {problem.message}", file=sys.stderr)
+    except (UpdateError, ServiceError, GitHubError, GhUnavailable, OSError) as error:
+        print(str(error), file=sys.stderr)
+    return 2
 
 
 def _watch(
@@ -550,28 +616,37 @@ def _work(config: Configuration, args: argparse.Namespace, home: Path) -> int:
     )
 
 
+def _service_name(path: Path, home: Path) -> str:
+    """Each configuration has its own manager."""
+    if configuration_identity(path) == configuration_identity(default_path(home=home)):
+        return SERVICE
+    return f"{SERVICE}-{configuration_identity(path)[:8]}"
+
+
+def _manager_command(args: argparse.Namespace, path: Path) -> list[str]:
+    """`watch` as another process, with the options given to this one.
+
+    It names the interpreter, so an update in place is picked up by a restart. -P: never import
+    from the working directory, which is the account's home for the service.
+    """
+    command = [sys.executable, "-P", "-m", "github_issue_worker", "--config", str(path)]
+    for option, directory in (("--state-dir", args.state_dir), ("--cache-dir", args.cache_dir)):
+        if directory:
+            command += [option, str(directory.absolute())]
+    if args.verbose:
+        command.append("--verbose")
+    return [*command, "watch"]
+
+
 def _service(args: argparse.Namespace, path: Path, home: Path) -> int:
     path = path.absolute()
-    name = SERVICE
-    if configuration_identity(path) != configuration_identity(default_path(home=home)):
-        name += f"-{configuration_identity(path)[:8]}"  # each configuration has its own manager
+    name = _service_name(path, home)
     service = host_service(name, home, dry_run=args.dry_run)
     if args.action == "install":
-        # The definition names the interpreter, so an update in place is picked up by a restart.
-        # -P: never import from the working directory, which is the account's home.
-        command = [sys.executable, "-P", "-m", "github_issue_worker", "--config", str(path)]
-        for option, directory in (
-            ("--state-dir", args.state_dir),
-            ("--cache-dir", args.cache_dir),
-        ):
-            if directory:
-                command += [option, str(directory.absolute())]
-        if args.verbose:
-            command.append("--verbose")
         notes = service.install(
             ServiceDefinition(
                 name,
-                (*command, "watch"),
+                tuple(_manager_command(args, path)),
                 str(path),
                 str(home),
                 os.environ.get("PATH", ""),
@@ -673,6 +748,12 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="have the running manager finish its work, start nothing new and exit; wait for it",
     )
+    watch.add_argument(
+        "--update",
+        action="store_true",
+        help="drain the running manager, install the newest nightly and start it again; "
+        "back to the version before when the new one does not come up",
+    )
     watch.add_argument("--config", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     watch.add_argument(
         "-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS
@@ -745,7 +826,12 @@ def main(
     draining = args.command == "watch" and args.drain
     if draining and (args.once or args.paused or args.no_ui):
         parser.error("--drain ends the running manager; it takes no option of a starting one")
+    updating = args.command == "watch" and args.update
+    if updating and (args.once or args.paused or args.drain):
+        parser.error("--update takes no other option of watch than --no-ui")
     try:
+        if updating:
+            return _update(path.resolve(), args, home)
         if draining:
             return _drain(path.resolve(), args, home)  # also with a broken configuration
         if args.command in {"watch", "once"}:

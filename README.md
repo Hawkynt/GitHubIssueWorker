@@ -201,6 +201,7 @@ github-issue-worker workers --detect                          # finds installed 
 github-issue-worker watch                                     # runs until stopped; the UI is at http://127.0.0.1:8765
 github-issue-worker watch --paused                            # the same, but paused until resumed in the UI
 github-issue-worker watch --drain                             # the running manager finishes its work and exits
+github-issue-worker watch --update                            # drain, install the newest nightly, start again
 github-issue-worker once                                      # one poll-and-work pass, for cron or a scheduler
 ```
 
@@ -234,6 +235,22 @@ running, so `watch --drain && <update> && watch` works in a script; `Ctrl+C` end
 the drain. Give it the same `--config` and `--state-dir` as the manager. **Finish and exit** on the
 Cockpit does the same, and every page then says that the manager is finishing. A drain cannot be
 taken back: start the manager again afterwards.
+
+`github-issue-worker watch --update` drains the running manager, installs the newest nightly and
+starts the manager again (F10.12). While the manager still runs it downloads the wheel with `gh`,
+checks it against the digest GitHub publishes and packs the installed version into a wheel to go back
+to; when any of that fails, or the newest nightly is installed already, a running manager is not
+interrupted. It installs with `pip`, or with `uv` where the environment has no `pip`, into the
+environment the command runs from, so `pipx`, `uv tool` and plain virtual environments all work; an
+installation from a checkout (`./run.sh`) is refused: update that one with `git pull`. An installed
+service is started again as the service; otherwise the manager runs on in the terminal of the
+command. The new version is up when it holds the configuration, has passed its startup checks within
+two minutes and still runs 30 seconds later. If it is not, or its installation failed, the version
+before is installed again, with the versions its dependencies had, and started. The exit code is 0
+after an update or when there was nothing to do, 1 after going back, 2 when nothing could be updated
+or no version comes up; in a terminal it follows when that manager ends. Run it from the same
+installation as the service, and drain managers of other configurations that share the installation
+first.
 
 `github-issue-worker service install` keeps the manager running without anybody looking after it, on
 Linux as a systemd user unit, on Windows as a scheduled task (F10.7). `service status` shows whether
@@ -1465,6 +1482,12 @@ operational items, demonstrated on a real repository. Commits that implement an 
   does not take for a crash. The command reaches the manager through the authenticated local control
   channel of F1.4 and returns once that manager is gone, at once when none runs. While it drains,
   every UI page says so. The first `Ctrl+C` during a drain still only asks; the second aborts.
+- [x] 🟧 **F10.12** Update: `watch --update` drains the running manager (F10.11), installs the newest
+  nightly and starts the manager again, as the service of F10.7 when that is installed. What can fail
+  beforehand (finding, downloading and checking the wheel, keeping the installed version) does not
+  interrupt the manager, and no other manager of the configuration starts during the installation.
+  When the installation fails or the new version does not come up, the version before is installed
+  again, without the network unless dependencies changed, and started.
 
 ### F11 — Fleet coordination
 
