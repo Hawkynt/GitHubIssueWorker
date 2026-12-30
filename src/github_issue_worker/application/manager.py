@@ -18,12 +18,26 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Protocol
 
-from github_issue_worker.application.coordinator import ClaimHandle, Coordinator
+from github_issue_worker.application.coordinator import ClaimHandle, ClaimLost, Coordinator
 from github_issue_worker.application.history import RunRecord
 from github_issue_worker.application.issue_run import Verdict
+from github_issue_worker.application.merge_train import (
+    base_has_landed,
+    diagnose,
+    finish,
+    pull_of,
+)
 from github_issue_worker.application.poller import PollResult, PollState
-from github_issue_worker.domain.claim import ClaimState, Holder, RunEntry, takeover_evidence
+from github_issue_worker.domain.claim import (
+    Claim,
+    ClaimState,
+    Holder,
+    RunEntry,
+    takeover_evidence,
+)
+from github_issue_worker.domain.conflict import OpenPull, below, repair_order, wants_repair
 from github_issue_worker.domain.issue import Actor, Comment, Issue
+from github_issue_worker.domain.merge_train import HANDED_OVER, TRAIN_LABEL, TRAIN_STEP
 from github_issue_worker.domain.model_name import display_model
 from github_issue_worker.domain.pull_request import (
     PullRequestFacts,
@@ -43,7 +57,9 @@ from github_issue_worker.domain.split import (
 )
 from github_issue_worker.domain.trust import is_trusted
 from github_issue_worker.domain.work import (
+    OPT_IN_LABEL,
     SKIP_LABEL,
+    WAIT_STEP,
     WAITING_STEPS,
     RunKind,
     WorkContext,
@@ -53,7 +69,12 @@ from github_issue_worker.domain.work import (
 from github_issue_worker.ports.claims import ClaimStore, ClaimStoreError
 from github_issue_worker.ports.clock import Clock
 from github_issue_worker.ports.github import GhUnavailable, GitHubError, RateLimited
-from github_issue_worker.ports.repository import Blocker, RepositoryHost, RepositorySuspended
+from github_issue_worker.ports.repository import (
+    Blocker,
+    PullRequest,
+    RepositoryHost,
+    RepositorySuspended,
+)
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +100,10 @@ class Limits(Protocol):
 MANAGER_BRANCH_PREFIX = "issue/"
 """The manager's own branches; their pull requests are worked through their issue."""
 UNSERVED_LABEL = "worker:unserved"
+
+PULLS_EVERY = timedelta(minutes=10)
+"""How often the open pull requests are looked at when no event asks for it: a push to the base
+is none, and may put any of them in conflict (F16.11)."""
 
 BACKLOG_SINCE = datetime.min.replace(tzinfo=UTC)
 """With processBacklog on, every open issue counts as new, however old it is (F2.5)."""
@@ -147,6 +172,11 @@ class RepositoryWatch:
     """This repository's share of the workers while several repositories wait for one (F3.9):
     priority 2 gets twice the running issues of priority 1."""
 
+    merge_train: bool = False
+    """``mergeMethod`` is ``train`` or ``auto``: pull requests may wait at a merge train (F7.9)."""
+    base_branch: str | None = None
+    """The configured base; a pull request into it is not stacked, whatever was merged from it."""
+
     def require_access(self) -> None:
         """Stop a running job before its next outward write, keeping its checkpoint."""
         if self.suspension_reason:
@@ -188,6 +218,10 @@ class Manager:
     sweep: Callable[[RepositoryWatch, set[int], set[int]], None] | None = None
     """Removes finished branches and worktrees, given the issues held here and held anywhere."""
     sweep_every: timedelta = timedelta(hours=1)
+    clean: Callable[[RepositoryWatch, int, str], None] = lambda watch, issue, branch: None
+    """Removes the worktree and local branch of an issue the merge train finished (F7.12)."""
+    train_every: timedelta = timedelta(minutes=5)
+    """How often the pull requests at a merge train are looked at."""
     stopping: Callable[[], bool] = lambda: False
     paused: Callable[[], bool] = lambda: False
     """While paused the manager polls and shows, but claims, labels and starts nothing; what it
@@ -207,6 +241,7 @@ class Manager:
     _untrusted_issues: set[tuple[str, int]] = field(default_factory=set)
     _untrusted_comments: set[tuple[str, int]] = field(default_factory=set)
     _swept: dict[str, datetime] = field(default_factory=dict)
+    _train_seen: dict[str, datetime] = field(default_factory=dict, init=False)
     _access_checked: dict[str, tuple[RepositoryWatch, datetime]] = field(
         default_factory=dict, init=False
     )
@@ -214,6 +249,11 @@ class Manager:
     _backlog_listed: set[str] = field(default_factory=set, init=False)
     """Repositories whose open issues were listed since the start or since backlog was switched
     on; listed once, so a watched repository costs no more than its conditional polls."""
+
+    _pulls: dict[str, tuple[datetime, tuple[OpenPull, ...]]] = field(
+        default_factory=dict, init=False
+    )
+    """Per repository, its open pull requests as last listed, and when that was."""
 
     _jobs: dict[tuple[str, int], tuple[str, threading.Event]] = field(default_factory=dict)
     _waiting: dict[str, set[str]] = field(default_factory=dict, init=False)
@@ -329,7 +369,7 @@ class Manager:
         pending = self._pending.setdefault(watch.name, set())
         if not watch.issues:
             touched = set()  # F16.1: only the work this manager already holds goes on
-            pending.clear()
+            pending &= {n for n, pull in self._conflicts(watch).items() if n == pull.number}
         if self.paused():
             pending |= touched
             return
@@ -343,9 +383,11 @@ class Manager:
             self._backlog_listed.discard(watch.name)
         with self._lock:
             own = {number for (repo, number) in self._own if repo == watch.name}
-        candidates = touched | pending | own
+        candidates = (
+            touched | pending | own | self._at_train(watch) | self._new_conflicts(watch, result)
+        )
         since = BACKLOG_SINCE if watch.process_backlog else state.watched_since or self.clock.now()
-        for number in sorted(candidates, key=lambda n: self._queue_key(watch, n)):
+        for number in self._in_turn(watch, candidates):
             if self.stopping():
                 return
             try:
@@ -364,6 +406,68 @@ class Manager:
                     log.exception("%s#%d: could not be considered", watch.name, number)
         if not self.stopping():
             self._housekeeping(watch)
+
+    def _new_conflicts(self, watch: RepositoryWatch, result: PollResult) -> set[int]:
+        """What to work on because of a conflict, when the open pull requests had to be listed
+        again (F16.11): one of them changed, GitHub had not worked out all of them, or it is a
+        while ago. Whatever is not taken at once is kept pending like any other work."""
+        if not watch.pull_requests:
+            self._pulls.pop(watch.name, None)
+            return set()
+        now = self.clock.now()
+        if (last := self._pulls.get(watch.name)) is not None:
+            listed, pulls = last
+            if (
+                now - listed < PULLS_EVERY
+                and all(pull.conflict is not None for pull in pulls)
+                and not any(item.is_pull_request for item in result.issues)
+            ):
+                return set()
+        try:
+            self._pulls[watch.name] = (now, tuple(watch.host.open_pulls()))
+        except (GitHubError, GhUnavailable) as error:
+            # The events of this poll are not lost to it; the next poll asks again.
+            self._pulls.pop(watch.name, None)
+            log.warning("%s: pull requests not listed: %s", watch.name, first_line(error))
+            return set()
+        return {
+            number
+            for number, pull in self._conflicts(watch).items()
+            if watch.issues or number == pull.number
+        }
+
+    def _conflicts(self, watch: RepositoryWatch) -> dict[int, OpenPull]:
+        """The conflicting pull requests, by the number each is worked under."""
+        _, pulls = self._pulls.get(watch.name, (None, ()))
+        return {pull.work_item: pull for pull in pulls if pull.conflict}
+
+    def _in_turn(self, watch: RepositoryWatch, candidates: set[int]) -> list[int]:
+        """The candidates in queue order; the places of conflicting pull requests among them are
+        taken bottom of a stack first, then the oldest (F16.12)."""
+        ordered = sorted(candidates, key=lambda n: self._queue_key(watch, n))
+        conflicts = self._conflicts(watch)
+        _, pulls = self._pulls.get(watch.name, (None, ()))
+        repairs = iter(
+            repair_order(
+                [conflicts[number] for number in ordered if number in conflicts],
+                pulls,
+                lambda pull: self._queue_key(watch, pull.work_item)[0],
+            )
+        )
+        return [next(repairs).work_item if n in conflicts else n for n in ordered]
+
+    def _stacked_on_repair(self, watch: RepositoryWatch, pull: OpenPull) -> bool:
+        """Whether a conflicting pull request below this one is queued or worked (F16.12)."""
+        _, pulls = self._pulls.get(watch.name, (None, ()))
+        for lower in below(pull, pulls):
+            if not lower.conflict:
+                continue
+            if lower.work_item in self._pending.get(watch.name, ()):
+                return True
+            stored = watch.store.read(lower.work_item)
+            if stored and not watch.coordinator.policy.may_claim(stored.claim, self.clock.now()):
+                return True
+        return False
 
     def _housekeeping(self, watch: RepositoryWatch) -> None:
         """Every ``sweep_every``, finished issues lose their branch and worktree (F5.5)."""
@@ -388,10 +492,30 @@ class Manager:
         except Exception:
             log.exception("%s: housekeeping failed", watch.name)
 
+    def _at_train(self, watch: RepositoryWatch) -> set[int]:
+        """The issues whose pull request the merge train has, every ``train_every``: found by
+        their label, open or closed, so any manager finds those of all (F7.9)."""
+        now = self.clock.now()
+        last = self._train_seen.get(watch.name)
+        if not watch.merge_train or (last is not None and now - last < self.train_every):
+            return set()
+        waiting = watch.host.labelled(TRAIN_LABEL)
+        self._train_seen[watch.name] = now
+        for item in waiting:
+            self._known[(watch.name, item.number)] = item
+        return {item.number for item in waiting}
+
     def _adopt(self, watch: RepositoryWatch) -> None:
-        """Claims this manager still holds from before a restart are continued (F3.4)."""
+        """Claims this manager still holds from before a restart are continued (F3.4), and issues
+        that wait for a pull request are remembered (F4.7)."""
         for number in watch.store.issues():
             stored = watch.store.read(number)
+            if (
+                stored
+                and stored.claim.state is ClaimState.RELEASED
+                and stored.claim.step == WAIT_STEP
+            ):
+                self._pending.setdefault(watch.name, set()).add(number)
             if (
                 stored
                 and stored.claim.state.holds
@@ -458,7 +582,15 @@ class Manager:
                 )
                 self._untrusted_comments.add(comment_key)
         context = WorkContext(
-            issue, claim, comments, trusted, watch.mode, since, watch.coordinator.policy, now
+            issue,
+            claim,
+            comments,
+            trusted,
+            watch.mode,
+            since,
+            watch.coordinator.policy,
+            now,
+            watch.merge_train,
         )
 
         if stored and claim and claim.state.holds and claim.holder.manager == self.manager_id:
@@ -466,18 +598,48 @@ class Manager:
             return
 
         head_branch: str | None = None
-        if issue.is_pull_request:
+        kind: RunKind | None
+        at_train = (
+            claim is not None
+            and claim.step == TRAIN_STEP
+            and watch.coordinator.policy.may_claim(claim, now)
+            and SKIP_LABEL not in issue.labels
+        )
+        needed = False
+        if at_train and stored:
+            pull = pull_of(watch.host, issue, stored.claim.branch)
+            if pull is not None and not issue.is_pull_request:
+                # The pull request is worked through its issue, so what is said there counts here.
+                said = [*comments, *watch.host.comments(pull.number)]
+                context = replace(context, comments=tuple(sorted(said, key=lambda c: c.id)))
+            if pull is not None and pull.state != "open":
+                self._left_train(watch, issue, ClaimHandle(stored.version, stored.claim), pull)
+                return
+            needed = pull is None or self._train_needs(watch, pull, context)
+        if at_train and claim and (needed or not issue.is_pull_request):
+            if not needed or issue.state != "open":
+                self._pending[watch.name].discard(number)
+                return
+            if issue.is_pull_request:
+                head_branch, kind = claim.branch, RunKind.PULL_REQUEST
+            else:
+                kind = RunKind.REWORK if new_input(context) else RunKind.CONTINUATION
+        elif issue.is_pull_request:
             head_branch = self._pull_request_branch(watch, issue, context, trusted)
             if head_branch is None:
                 return
-            kind: RunKind | None = RunKind.PULL_REQUEST
+            kind = RunKind.PULL_REQUEST
         else:
             kind = pending_run(context)
+            if kind is None and self._own_conflict(watch, context):
+                kind = RunKind.REWORK
         if kind is RunKind.CONTINUATION and claim and watch.coordinator.policy.stalled(claim, now):
             self._give_up(watch, number)
             return
         if kind is None:
             self._pending[watch.name].discard(number)
+            if TRAIN_LABEL in issue.labels and claim and claim.state is ClaimState.DONE:
+                watch.host.set_worker_label(number, None)  # a crash right after the merge
             if (watch.name, number) in self._labelled or (
                 SKIP_LABEL in issue.labels
                 and not (claim and claim.state.holds)
@@ -489,10 +651,22 @@ class Manager:
                 self._labelled.pop((watch.name, number), None)
             return
 
+        conflict = self._conflicts(watch).get(number)
+        if conflict and not new_input(context) and self._stacked_on_repair(watch, conflict):
+            self._pending[watch.name].add(number)
+            if not at_train:
+                self._label(watch, number, "worker:queued")
+            return
+        if claim and self._waits_for_pull(watch, context, claim):
+            self._pending[watch.name].add(number)
+            self._label(watch, number, "worker:queued")
+            return
+
         eligible = [slot for slot in self.workers if self._serves(slot, issue)]
         if not eligible:
             self._pending[watch.name].discard(number)
-            self._label(watch, number, "worker:unserved")
+            if not at_train:
+                self._label(watch, number, "worker:unserved")
             return
 
         with self._lock:
@@ -506,7 +680,7 @@ class Manager:
                 and self._may_start(slot)
             ]
             if not free or not self._turn(watch, free):
-                self._wait(watch, number, eligible)
+                self._wait(watch, number, eligible, label=not at_train)
                 return
             if (
                 sum(
@@ -518,7 +692,8 @@ class Manager:
                 >= watch.max_active_issues_per_repository
             ):
                 self._pending[watch.name].add(number)
-                self._label(watch, number, "worker:queued")
+                if not at_train:
+                    self._label(watch, number, "worker:queued")
                 return
             slot = min(free, key=lambda candidate: candidate.priority)
             if self.stopping():
@@ -532,13 +707,129 @@ class Manager:
             self._pending[watch.name].discard(number)
             if handle is None:
                 return
+            if conflict and not at_train:  # the train's repair rounds are counted by the run
+                answered = claim is not None and claim.step == "needs-input"
+                handle = watch.coordinator.begin_repair(
+                    handle,
+                    conflict.head_sha,
+                    conflict.base_sha,
+                    anew=answered or bool(new_input(context)),
+                )
             self._start(watch, slot, handle, issue, new_input(context), kind)
 
-    def _wait(self, watch: RepositoryWatch, number: int, eligible: list[WorkerSlot]) -> None:
-        """Queue an issue that wants a worker, and let the scheduler know whom it could use."""
+    def _own_conflict(self, watch: RepositoryWatch, context: WorkContext) -> bool:
+        """Whether the pull request the manager opened for the issue conflicts and nothing else
+        asks for a run (F16.11)."""
+        issue = context.issue
+        pull = self._conflicts(watch).get(issue.number)
+        return (
+            pull is not None
+            and context.claim is not None
+            and context.claim.branch == pull.head_ref
+            and issue.state == "open"
+            and SKIP_LABEL not in issue.labels
+            and (watch.mode == "all" or OPT_IN_LABEL in issue.labels)
+            and context.trusted(issue.author)
+            and wants_repair(context.claim, pull)
+        )
+
+    def _waits_for_pull(self, watch: RepositoryWatch, context: WorkContext, claim: Claim) -> bool:
+        """Whether the pull request the issue was told to wait for is still open (F4.7) and no
+        trusted comment came since."""
+        if claim.state is not ClaimState.RELEASED or claim.step != WAIT_STEP or not claim.wait_for:
+            return False
+        if any(comment.created_at > claim.renewed_at for comment in new_input(context)):
+            return False
+        return self._issue(watch, claim.wait_for).state == "open"
+
+    def _train_needs(self, watch: RepositoryWatch, pull: PullRequest, context: WorkContext) -> bool:
+        """Whether an open pull request at the merge train needs a worker (F7.9 to F7.11)."""
+        if new_input(context):
+            return True
+        if pull.draft:
+            return False
+        host = watch.host
+        default = host.info().default_branch
+        if pull.base_ref not in ("", default, watch.base_branch) and base_has_landed(host, pull):
+            host.retarget(pull.number, default)
+            log.info("%s#%d: moved to %s", watch.name, pull.number, default)
+            return False  # GitHub works out anew whether it conflicts
+        for run in host.waiting_for_approval(pull.head_sha):
+            if run.own:
+                host.approve_run(run.id)
+        # The batch has the last word on what it contains: a push would discard it.
+        return diagnose(host, pull).trouble is not None and pull.number not in host.train_batch()
+
+    def _left_train(
+        self, watch: RepositoryWatch, issue: Issue, handle: ClaimHandle, pull: PullRequest
+    ) -> None:
+        """Finish what the train merged, or park what a person closed (F7.12). No worker is
+        needed; the claim, taken from exactly the version seen, keeps other managers out."""
+        number = issue.number
+        self._pending[watch.name].discard(number)
+        if (watch.name, number) in self._jobs:
+            return
+        holder = Holder(self.manager_id, handle.claim.holder.worker)
+        try:
+            handle = watch.coordinator.move(handle, holder)
+            if pull.merged:
+                run = finish(
+                    watch.host,
+                    watch.coordinator,
+                    self.clock,
+                    handle,
+                    issue,
+                    pull,
+                    lambda: self.clean(watch, number, handle.claim.branch),
+                )
+                if run is not None and run.manager == self.manager_id:
+                    self._remember(watch, number, run)
+                log.info("%s#%d: merged by the merge train: %s", watch.name, number, pull.url)
+                return
+            if issue.state == "open" and not issue.is_pull_request:
+                text = f"{pull.url} was closed without a merge. Comment here and the work goes on."
+                watch.host.comment(number, text)
+            parked = issue.state == "open"
+            watch.host.set_worker_label(number, "worker:needs-input" if parked else None)
+            watch.coordinator.release(handle, step="needs-input")
+        except ClaimLost:
+            log.info("%s#%d: another manager finishes it", watch.name, number)
+
+    def _remember(self, watch: RepositoryWatch, number: int, run: RunEntry) -> None:
+        """The local history gets the merge too; its line replaces the run's earlier one."""
+        if self.on_finished is None:
+            return
+        self.on_finished(
+            RunRecord(
+                repository=watch.name,
+                issue=number,
+                worker=run.worker,
+                agent=run.agent,
+                model=run.model,
+                kind=run.kind,
+                verdict=run.verdict,
+                started=run.started,
+                finished=run.finished,
+                issue_started=run.started,
+                manager=run.manager,
+                active=run.active,
+                models=run.models,
+            )
+        )
+
+    def _wait(
+        self,
+        watch: RepositoryWatch,
+        number: int,
+        eligible: list[WorkerSlot],
+        label: bool = True,
+    ) -> None:
+        """Queue an issue that wants a worker, and let the scheduler know whom it could use. One
+        at the merge train keeps its label, which is how it is found again."""
         self._waiting.setdefault(watch.name, set()).update(slot.name for slot in eligible)
         self._pending[watch.name].add(number)
-        self._label(watch, number, "worker:queued")
+        if label:
+            self._label(watch, number, "worker:queued")
 
     def _running(self, watch: RepositoryWatch) -> int:
         return sum(1 for slot in self.workers if slot.current and slot.current[0] == watch.name)
@@ -610,7 +901,12 @@ class Manager:
         waits = (
             claim is not None and claim.state is ClaimState.RELEASED and claim.step in WAITING_STEPS
         )
-        if kind is None and not waits:
+        # A conflict is work of its own, once per head and base (F16.11, F16.13).
+        conflict = self._conflicts(watch).get(number)
+        if conflict is not None and conflict.head_sha != pull.head_sha:
+            conflict = None  # pushed to since; the next listing tells
+        repair = conflict is not None and wants_repair(claim, conflict)
+        if kind is None and not waits and not repair:
             pending.discard(number)
             return None
         checks = watch.host.checks(pull.head_sha)
@@ -621,7 +917,7 @@ class Manager:
             claim.consumed_through.review if claim else None,
             lambda login: trusted(Actor(login)),
         )
-        if kind is None and claim is not None:
+        if kind is None and claim is not None and not repair:
             # A pull request waiting for a person wakes on what a person does there (F16.2).
             seen = claim.consumed_through
             ids = tuple(item.id for item in fresh)
@@ -636,6 +932,7 @@ class Manager:
             conclusions,
             ReviewFacts(review.decision, sum(not t.answered for t in review.threads)),
             new_input=bool(new_input(context)) or any(item.asks for item in fresh),
+            conflict=conflict is not None,
         )
         if not wanted:
             pending.add(number)  # its checks still run: look again next poll
@@ -665,6 +962,12 @@ class Manager:
                     watch.coordinator.release(handle, step="skipped")
                     self._own.pop((watch.name, issue.number), None)
                     self._labelled.pop((watch.name, issue.number), None)
+                return
+            if claim.step == TRAIN_STEP and (watch.name, issue.number) not in self._jobs:
+                # A crash while it was taken from the train or finished: the train has it again.
+                self._own.pop((watch.name, issue.number), None)
+                watch.coordinator.release(handle, step=TRAIN_STEP)
+                self._pending[watch.name].add(issue.number)
                 return
             if issue.state != "open":
                 return
@@ -803,6 +1106,8 @@ class Manager:
                                     other.auth_error = verdict.detail
                         else:
                             self._own.pop((watch.name, issue.number), None)
+                            if verdict.kind == "waiting":
+                                self._pending.setdefault(watch.name, set()).add(issue.number)
                         slot.busy = False
                         slot.current = None
                         slot.issue_title = None
@@ -835,7 +1140,7 @@ class Manager:
         verdict: str,
         started: datetime,
     ) -> None:
-        if verdict != "merged" and (
+        if verdict not in ("merged", HANDED_OVER) and (
             slot.worked is False
             or (verdict in ("paused", "auth-blocked") and slot.worked is not True)
         ):

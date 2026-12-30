@@ -27,7 +27,7 @@ from github_issue_worker.domain.outcome import Outcome
 from github_issue_worker.domain.quota import QuotaReading
 from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import AgentRun, Invocation, RunReport
-from github_issue_worker.wiring import Runtime, make_adapter, repository_run
+from github_issue_worker.wiring import Runtime, make_adapter, merge_method, repository_run
 from tests.application.run_fakes import FakeHost, FakeWorkspace
 from tests.fakes import FakeClock, InMemoryClaimStore
 
@@ -1252,3 +1252,21 @@ def test_the_machine_tells_its_available_memory() -> None:
     from github_issue_worker.adapters.memory import available_memory_gb
 
     assert 0 < available_memory_gb() < 100_000
+
+
+@pytest.mark.parametrize(
+    ("wanted", "has_train", "expected"),
+    [
+        ("auto", True, "train"),
+        ("auto", False, "squash"),
+        ("train", False, "train"),
+        ("rebase", True, "merge"),
+    ],
+)
+def test_the_merge_train_is_chosen_by_name_or_by_its_workflow(
+    wanted: str, has_train: bool, expected: str
+) -> None:
+    # F7.9; "rebase" is not allowed here, so the first allowed method is taken (F7.6).
+    host = FakeHost(train=has_train)
+    allowed = ("merge", "squash") if wanted == "rebase" else ("squash",)
+    assert merge_method(wanted, allowed, host) == expected

@@ -133,3 +133,19 @@ def test_the_schema_asks_for_thread_answers() -> None:
     assert "threads" in OUTCOME_SCHEMA["required"]
     item = OUTCOME_SCHEMA["properties"]["threads"]["items"]
     assert item["required"] == ["id", "reply", "resolved"]
+
+
+# --- F4.7: waiting for an open pull request -----------------------------------------------------
+
+
+@pytest.mark.parametrize(("value", "expected"), [("7", 7), ("0", None), ("null", None)])
+def test_a_wait_names_a_pull_request_and_zero_is_no_wait(value: str, expected: int | None) -> None:
+    text = f'{{"outcome": "done", "summary": "x", "waitFor": {value}}}'
+    assert Outcome.parse(text).wait_for == expected
+    assert Outcome.parse('{"outcome": "done", "summary": "x"}').wait_for is None
+
+
+@pytest.mark.parametrize("value", ['"seven"', "-1", "true", "1.5"])
+def test_a_wait_for_something_else_than_a_number_is_rejected(value: str) -> None:
+    with pytest.raises(OutcomeError):
+        Outcome.parse(f'{{"outcome": "done", "summary": "x", "waitFor": {value}}}')

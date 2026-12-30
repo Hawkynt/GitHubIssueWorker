@@ -76,6 +76,7 @@ _LABEL_STATES = (
     ("worker:skip", "skipped (worker:skip)"),
     ("worker:needs-input", "waiting for your answer"),
     ("worker:awaiting-review", "waiting for review or CI"),
+    ("worker:train", "in the merge train"),
     ("worker:failed", "failed; its last comment says why"),
     ("worker:unserved", "no worker can serve it"),
     ("worker:split", "split; waiting for its sub-issues"),

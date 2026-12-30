@@ -228,6 +228,11 @@ class FleetSettings(_Settings):
     hand_off_when_paused_longer_than: Duration | None = None
 
 
+MergeMethod = Literal["squash", "merge", "rebase", "train", "auto"]
+"""``train`` leaves the merge to the repository's merge train; ``auto`` does so where there is one,
+else it squashes (F7.9)."""
+
+
 class DefaultsSettings(_Settings):
     issues: bool = True
     """Work the repository's issues (F16.1)."""
@@ -235,7 +240,7 @@ class DefaultsSettings(_Settings):
     """Also work open pull requests the manager did not open (F16.1)."""
     mode: Literal["all", "labeled"] = "all"
     base_branch: str | None = None
-    merge_method: Literal["squash", "merge", "rebase"] = "squash"
+    merge_method: MergeMethod = "squash"
     ci_repair_attempts: int = Field(default=3, ge=0)
     process_backlog: bool = False
     create_missing_labels: bool = False
@@ -259,7 +264,7 @@ class RepositorySettings(_Settings):
     pull_requests: bool | None = None
     mode: Literal["all", "labeled"] | None = None
     base_branch: str | None = None
-    merge_method: Literal["squash", "merge", "rebase"] | None = None
+    merge_method: MergeMethod | None = None
     ci_repair_attempts: int | None = Field(default=None, ge=0)
     process_backlog: bool | None = None
     create_missing_labels: bool | None = None

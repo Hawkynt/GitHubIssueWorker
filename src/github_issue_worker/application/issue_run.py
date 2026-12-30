@@ -6,6 +6,7 @@ fenced, the work verified and every commit passed the commit gate.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -14,10 +15,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from github_issue_worker.application.coordinator import ClaimHandle, ClaimLost, Coordinator
+from github_issue_worker.application.merge_train import Diagnosis, diagnose
 from github_issue_worker.application.prompt import build_prompt
 from github_issue_worker.domain.claim import RunEntry
 from github_issue_worker.domain.commit_message import CommitGate, change_lines
+from github_issue_worker.domain.conflict import MAX_CONFLICT_ATTEMPTS, OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
+from github_issue_worker.domain.merge_train import HANDED_OVER, TRAIN_LABEL, TRAIN_STEP
 from github_issue_worker.domain.model_name import display_model
 from github_issue_worker.domain.outcome import Outcome, Question
 from github_issue_worker.domain.pull_request import (
@@ -34,7 +38,7 @@ from github_issue_worker.domain.split import (
     parent_of,
     sub_issue_body,
 )
-from github_issue_worker.domain.work import SKIP_LABEL, RunKind
+from github_issue_worker.domain.work import SKIP_LABEL, WAIT_STEP, RunKind
 from github_issue_worker.ports.agents import AgentRun, RunReport
 from github_issue_worker.ports.clock import Clock
 from github_issue_worker.ports.github import GitHubError, RateLimited
@@ -51,6 +55,8 @@ from github_issue_worker.ports.repository import (
 from github_issue_worker.ports.workspace import WorkspacePort
 from github_issue_worker.product import MARKER_PREFIX
 
+log = logging.getLogger(__name__)
+
 VerdictKind = Literal[
     "merged",
     "needs-input",
@@ -64,6 +70,8 @@ VerdictKind = Literal[
     "skipped",
     "split",
     "suspended",
+    "handed-over",
+    "waiting",
 ]
 
 
@@ -156,6 +164,7 @@ class RunSettings:
     worker: str = "codex"
     model: str | None = None
     merge_method: str = "squash"
+    """``train`` hands the pull request to the repository's merge train instead (F7.9)."""
     base_branch: str | None = None
     ci_repair_attempts: int = 3
     corrections: int = 2
@@ -182,12 +191,37 @@ class _Stop(Exception):
         self.verdict = verdict
 
 
-def _repairs_exhausted(rounds: int, detail: str) -> Outcome:
+def _conflict_brief(base: str, rebase: bool = False) -> str:
+    """How to resolve a conflict with the base (F16.6, F16.14)."""
+    how = (
+        f"rebase onto origin/{base}."
+        if rebase
+        else f"merge origin/{base} into it and resolve the conflicts. Do not rebase. The merge "
+        "commit follows the commit rules like any other."
+    )
+    return (
+        f"The branch conflicts with `{base}`: {how} Keep what both sides meant to do. Never merge "
+        "a generated file by hand (a lock file, a snapshot, a screenshot, generated code or "
+        "documentation): take either side, resolve everything else, then run the repository's own "
+        "command that generates it and commit what it writes."
+    )
+
+
+def _conflict_unresolved(base: str, attempts: int) -> Outcome:
+    """The question a conflict ends with that could not be resolved (F16.13)."""
+    return _repairs_exhausted(
+        attempts,
+        "Resolving it needs somebody who knows what both sides are meant to do.",
+        f"The branch still conflicts with `{base}` after {attempts} attempts to repair it.",
+    )
+
+
+def _repairs_exhausted(rounds: int, detail: str, summary: str = "") -> Outcome:
     """The question red checks end with once ``ciRepairAttempts`` rounds did not make them pass
     (F7.4, F16.7): a person knows what the worker could not find out."""
     return Outcome(
         "needs-input",
-        f"The checks still fail after {rounds} repair rounds.\n\n{detail}",
+        f"{summary or f'The checks still fail after {rounds} repair rounds.'}\n\n{detail}",
         questions=(
             Question(
                 "How should the work go on?",
@@ -241,6 +275,11 @@ class IssueRun:
         """A pull request's newest review and head this run saw; the claim keeps them (F16.2)."""
         self._understanding: str | None = None
         self._linked = False
+        self._open_pulls: tuple[OpenPull, ...] = ()
+        """What an issue that is started has to know about the work of others (F4.7)."""
+        self._train = self.settings.merge_method == "train"
+        self._pushed = False
+        """This run pushed: whatever failed before, failed on an older head."""
         try:
             return self._run(issue, comments, kind)
         except RepositorySuspended as suspended:
@@ -297,6 +336,8 @@ class IssueRun:
                 n for n in self.host.label_names() if n.startswith("worker")
             }
 
+        if kind in (RunKind.FIRST, RunKind.REOPEN):
+            self._open_pulls = self._pulls_of_others(branch)
         self._understanding = understanding_in(self.host.comments(issue.number))
         if (
             self._understanding is None
@@ -309,15 +350,40 @@ class IssueRun:
                 return verdict
             label_choices = None
 
+        if self._train and not fork:
+            self.workspace.take_up(tree, branch)
         pushed = self.workspace.remote_head(*self._target)
         # A pull request's own commits are its author's: the gate checks only what this run adds.
         self._gate_from = pushed if pr_mode else None
         if pr_mode:
             self._seen["head"] = pushed
-        feedback: str | None = self._pull_brief(opened, comments, tree, base) if opened else None
         corrections = errors = repairs = 0
         outcome: Outcome | None = None
         pull: PullRequest | None = opened
+        waiting = opened
+        """The open pull request the train may have, also while the agent runs for new input."""
+        failure: str | None = None
+        if self._train:
+            if kind in (RunKind.REWORK, RunKind.CONTINUATION):
+                waiting = self.host.find_pull_request(branch)
+                pull = None if comments else waiting
+            if waiting is not None:
+                state, detail = self._look(waiting)
+                failure = detail if state == "ci" else ""
+                if not self._asked_again(comments):
+                    repairs = self._handle.claim.repairs
+            self._handle = self.coordinator.set_repairs(self._handle, repairs)
+            if failure:
+                repairs += 1
+                if repairs > self.settings.ci_repair_attempts:
+                    return self._ask(issue, _repairs_exhausted(repairs - 1, failure))
+                self._handle = self.coordinator.set_repairs(self._handle, repairs)
+        elif kind is RunKind.REWORK and not comments:
+            # Nobody asked for anything: its pull request conflicts with the base (F16.11).
+            pull = self.host.find_pull_request(branch)
+        feedback = (
+            self._pull_brief(opened, comments, tree, base, failure) if opened else failure or None
+        )
 
         while True:
             if pull is None or feedback is not None:
@@ -362,6 +428,32 @@ class IssueRun:
                     continue
 
                 self._checkpoint("push")
+                landed = self._wait_for_batch(waiting)
+                if landed is not None and pr_mode:
+                    text = (
+                        f"{landed.url} was merged before the last changes for it were pushed, so "
+                        "they are not in it. Open an issue for what is still missing."
+                    )
+                    self._fenced(partial(self.host.comment, issue.number, text))
+                    return self._merge_pull(issue, landed, branch)
+                if landed is not None:
+                    # What is left of the work goes into a pull request of its own.
+                    pull = waiting = None
+                    if self.workspace.rebase(tree, base):
+                        if not self.workspace.commits(tree, base):
+                            return self._merge(issue, landed, branch, tree, base)
+                        feedback = self._check(tree, base)
+                    else:
+                        feedback = (
+                            f"{landed.url} was merged meanwhile, as one squashed commit. Rebase "
+                            f"onto origin/{base}, dropping the commits that are already in it."
+                        )
+                    if feedback:
+                        corrections += 1
+                        if corrections > self.settings.corrections:
+                            return self._fail(issue, feedback)
+                        continue
+                    pushed = self.workspace.remote_head(repo, branch)
                 if pr_mode:
                     pushed = self._push_on_top(tree)
                     self._answer_threads(issue.number, outcome, opened)
@@ -376,7 +468,10 @@ class IssueRun:
                 feedback = None
 
             self._checkpoint("checks")
-            state, detail = self._await(pull, issue)
+            state, detail = self._look(pull) if self._train else self._await(pull, issue)
+            if state == "train":
+                return self._hand_over(issue, pull)
+            conflict = False
             if state == "merge":
                 self._checkpoint("merge")
                 if pr_mode:
@@ -387,35 +482,134 @@ class IssueRun:
                 if self.workspace.merge_in(tree, base, _merge_message(base)):
                     problem = self._check(tree, base)
                     if not problem:
+                        if self._in_batch(pull):
+                            return self._hand_over(issue, pull)
                         pushed = self._push_on_top(tree)
                         continue
                     detail = problem
                 else:
-                    self._conflict(True)
-                    detail = (
-                        f"The branch conflicts with `{base}`: merge origin/{base} into it and "
-                        "resolve the conflicts. Do not rebase."
-                    )
+                    conflict = True
+                    detail = _conflict_brief(base)
             elif state == "rebase":
                 if self.workspace.rebase(tree, base):
                     problem = self._check(tree, base)
                     if not problem:
+                        if self._in_batch(pull):
+                            return self._hand_over(issue, pull)
                         pushed = self._push(tree, branch, pushed, force=True)
                         continue
                     detail = problem
                 else:
-                    self._conflict(True)
-                    detail = f"The branch conflicts with `{base}`: rebase onto origin/{base}."
+                    conflict = True
+                    detail = _conflict_brief(base, rebase=True)
+            if conflict:
+                self._conflict(True)
+                if self._attempts_exhausted():
+                    return self._ask(issue, _conflict_unresolved(base, MAX_CONFLICT_ATTEMPTS))
             if state == "timeout":
                 return self._awaiting(issue, pull)
             if state == "blocked":
                 return self._awaiting(issue, pull, reason=detail)
             repairs += 1
             if repairs > self.settings.ci_repair_attempts:
-                return self._ask(issue, _repairs_exhausted(repairs - 1, detail))
+                rounds = repairs - 1
+                return self._ask(
+                    issue,
+                    _conflict_unresolved(base, rounds)
+                    if conflict
+                    else _repairs_exhausted(rounds, detail),
+                )
+            if self._train:
+                self._handle = self.coordinator.set_repairs(self._handle, repairs)
             feedback = detail
 
+    # --- the merge train -------------------------------------------------------------------------
+
+    def _look(self, pull: PullRequest) -> tuple[str, str]:
+        """One look at a pull request the merge train is to merge, in the words of `_await`;
+        ``train`` when nothing keeps the train from it (F7.9)."""
+        if self._pushed:
+            return "train", ""
+        current = self.host.pull_request(pull.number)
+        if current.merged:
+            return "merge", ""
+        found = diagnose(self.host, current)
+        self._conflict(current.mergeable_state == "dirty")
+        if found.trouble is None or self._in_batch(pull):
+            return "train", ""
+        if found.trouble == "conflict":
+            return "rebase", ""
+        if found.trouble == "train-failed":
+            return "ci", self._train_failure(found)
+        return self._failing([c for c in found.checks if c.conclusion in _FAILED])
+
+    def _train_failure(self, found: Diagnosis) -> str:
+        assert found.status is not None
+        jobs = self.host.failed_jobs(found.status.url)
+        return (
+            "The merge train rejected the pull request: "
+            f"{found.status.description or 'its full battery failed'}\n{found.status.url}\n\n"
+            + "\n".join(f"- {job.name}: {job.conclusion}{self._log_tail(job)}" for job in jobs)
+        ).strip()
+
+    def _asked_again(self, comments: tuple[Comment, ...]) -> bool:
+        """Whether a person said something since the last run, which starts the count of repair
+        rounds anew."""
+        seen = self._handle.claim.consumed_through.review
+        if comments or not self._issue.is_pull_request:
+            return bool(comments)
+        activity = self.host.review_state(self._issue.number).activity
+        return bool(fresh_reviews(activity, seen, self.trusted))
+
+    def _in_batch(self, pull: PullRequest) -> bool:
+        """Whether a push would discard the running batch (F7.10)."""
+        return self._train and pull.number in self.host.train_batch()
+
+    def _wait_for_batch(self, pull: PullRequest | None) -> PullRequest | None:
+        """Wait until no running batch contains the pull request; the pull request when it was
+        merged meanwhile."""
+        if not self._train or pull is None:
+            return None
+        while self._in_batch(pull):
+            self.sleep(self.settings.check_interval.total_seconds())
+            self._checkpoint()
+        current = self.host.pull_request(pull.number)
+        return current if current.merged else None
+
+    def _hand_over(self, issue: Issue, pull: PullRequest) -> Verdict:
+        """Leave the pull request to the merge train and free the worker (F7.9)."""
+        if issue.is_pull_request:
+            held = self._merge_held(self.host.pull_request(pull.number))
+            if held:
+                return self._awaiting(issue, pull, note=held)
+        self._fenced(partial(self.host.set_worker_label, issue.number, TRAIN_LABEL))
+        self.coordinator.release(
+            self._handle, step=TRAIN_STEP, consumed=self._consumed, **self._seen
+        )
+        return Verdict(HANDED_OVER, detail=pull.url)
+
     # --- steps -----------------------------------------------------------------------------------
+
+    def _pulls_of_others(self, branch: str) -> tuple[OpenPull, ...]:
+        """The open pull requests an issue may collide with (F4.7), by people who may push here
+        or are trusted: their titles go into the prompt. Without an answer the work starts too."""
+        try:
+            pulls = self.host.open_pulls()
+        except RateLimited:
+            raise
+        except GitHubError as error:
+            log.warning("%s: pull requests not listed: %s", self.host.repository, error)
+            return ()
+        return tuple(
+            pull
+            for pull in pulls
+            if pull.head_ref != branch and (pull.same_repository or self.trusted(pull.author))
+        )
+
+    def _attempts_exhausted(self) -> bool:
+        """Whether this conflict had its attempts already, in the runs before this one."""
+        repair = self._handle.claim.conflict_repair
+        return repair is not None and repair.attempts > MAX_CONFLICT_ATTEMPTS
 
     def _apply_labels(self, issue: Issue, proposed: tuple[str, ...], choices: set[str]) -> None:
         """Apply the labels the run chose. With ``createMissingLabels`` on, a label the
@@ -444,6 +638,7 @@ class IssueRun:
         """Restate the issue before any work, apply the labels, post the restatement (F4.5), and
         split it into sub-issues when the agent found independent parts (F4.6)."""
         may_split = self.settings.split_issues and parent_of(issue) is None
+        may_wait = kind is RunKind.FIRST and bool(self._open_pulls)
         feedback: str | None = None
         for _ in range(2):
             report = self._agent(
@@ -456,6 +651,7 @@ class IssueRun:
                 feedback,
                 phase="understand",
                 may_split=may_split,
+                may_wait=may_wait,
             )
             if report.limit is not None:
                 return self._pause(issue, report)
@@ -464,6 +660,14 @@ class IssueRun:
             outcome = report.outcome
             if outcome is not None and outcome.kind != "done":
                 return self._ask(issue, outcome)
+            if outcome is not None and outcome.wait_for and may_wait:
+                if outcome.wait_for in {pull.number for pull in self._open_pulls}:
+                    return self._wait_for(issue, branch, outcome.wait_for, outcome.summary)
+                feedback = (
+                    f"#{outcome.wait_for} is none of the open pull requests listed above. Name one "
+                    "of them in `waitFor`, or 0 and the issue is worked now."
+                )
+                continue
             parts = outcome.sub_issues if outcome is not None and may_split else ()
             if outcome is not None and outcome.restatement and len(parts) == 1:
                 feedback = (
@@ -501,6 +705,7 @@ class IssueRun:
         feedback: str | None,
         phase: str = "implement",
         may_split: bool = False,
+        may_wait: bool = False,
     ) -> RunReport:
         self._check_cancelled()
         key = (issue.number, self.settings.worker)
@@ -515,6 +720,8 @@ class IssueRun:
             understanding=self._understanding,
             phase=phase,
             may_split=may_split,
+            open_pulls=self._open_pulls,
+            may_wait=may_wait,
         )
         report = self.agent(
             AgentRun(
@@ -552,6 +759,10 @@ class IssueRun:
             if gate_from
             else self.workspace.commits(tree, base)
         )
+        if gate_from:
+            # A merged base brings its own commits along; they are not this run's to reword.
+            own = {commit.sha for commit in self.workspace.commits(tree, base)}
+            commits = [commit for commit in commits if commit.sha in own]
         if not commits:
             return "There is no commit on the branch yet. Commit the work following the rules."
         problems = []
@@ -609,20 +820,31 @@ class IssueRun:
         repository, branch = self._target
         head = self.workspace.push_fast_forward(repository, tree, branch)
         self._seen["head"] = head
+        self._pushed = True
         return head
 
     def _pull_brief(
-        self, pull: PullRequest, comments: tuple[Comment, ...], tree: Path, base: str
+        self,
+        pull: PullRequest,
+        comments: tuple[Comment, ...],
+        tree: Path,
+        base: str,
+        failure: str | None = None,
     ) -> str | None:
         """What the pull request asks for, as the run's first instructions; None when nothing but
-        merging is left (F16.5)."""
+        merging is left (F16.5). ``failure`` is what was already found to fail, empty for nothing;
+        None looks at the checks here."""
         review = self.host.review_state(pull.number)
         self._seen["review"] = review.newest
         self._review = review
         # A thread the manager answered waits for its reviewer (F16.8).
         self._threads = tuple(thread for thread in review.threads if not thread.answered)
-        failed = [c for c in self.host.checks(pull.head_sha) if c.conclusion in FAILED_CONCLUSIONS]
-        parts = []
+        failed = (
+            [c for c in self.host.checks(pull.head_sha) if c.conclusion in FAILED_CONCLUSIONS]
+            if failure is None
+            else []
+        )
+        parts = [failure] if failure else []
         if failed:
             parts.append(
                 "These checks fail on the pull request's head; make them pass:\n"
@@ -666,6 +888,8 @@ class IssueRun:
             )
         if not parts:
             return None
+        if pull.mergeable_state == "dirty" and not self._attempts_exhausted():
+            parts.append(_conflict_brief(base))
         head = f"Pull request #{pull.number}: {pull.title} ({pull.head_ref} into {pull.base_ref})"
         change = f"The change against {base}:\n```diff\n{self.workspace.change(tree, base)}\n```"
         return "\n\n".join([head, pull.body, change, *parts]).strip()
@@ -741,7 +965,9 @@ class IssueRun:
     def _push(self, tree: Path, branch: str, expected: str | None, force: bool = False) -> str:
         self._checkpoint()
         self._handle = self.coordinator.fence(self._handle)
-        return self.workspace.push(self.host.repository, tree, branch, expected)
+        head = self.workspace.push(self.host.repository, tree, branch, expected)
+        self._pushed = True
+        return head
 
     def _open(
         self, issue: Issue, tree: Path, base: str, branch: str, outcome: Outcome
@@ -796,14 +1022,8 @@ class IssueRun:
             if current.mergeable_state in _REBASE:
                 return "rebase", ""
             failing = [c for c in self.host.checks(current.head_sha) if c.conclusion in _FAILED]
-            if failing and all(_never_started(check) for check in failing):
-                return "blocked", failing[0].annotations[0]
             if failing:
-                lines = [
-                    f"- {check.name}: {check.conclusion}\n{check.summary}" + self._log_tail(check)
-                    for check in failing
-                ]
-                return "ci", "The pull request's checks fail:\n\n" + "\n".join(lines)
+                return self._failing(failing)
             if self.clock.now() >= deadline:
                 return "timeout", ""
             waiting = self._report_approvals(current)
@@ -811,6 +1031,16 @@ class IssueRun:
             # the runs start.
             interval = self.settings.check_interval.total_seconds()
             self.sleep(min(interval, 10.0) if waiting else interval)
+
+    def _failing(self, failing: list[Check]) -> tuple[str, str]:
+        """What failed checks ask for: a repair, or a person when CI never ran them."""
+        if all(_never_started(check) for check in failing):
+            return "blocked", failing[0].annotations[0]
+        lines = [
+            f"- {check.name}: {check.conclusion}\n{check.summary}" + self._log_tail(check)
+            for check in failing
+        ]
+        return "ci", "The pull request's checks fail:\n\n" + "\n".join(lines)
 
     def _conflict(self, conflict: bool) -> None:
         self._check_cancelled()
@@ -932,6 +1162,16 @@ class IssueRun:
         )
         self.workspace.remove(self.host.repository, issue.number, branch)
         return Verdict("split", detail=", ".join(f"#{child.number}" for child in children))
+
+    def _wait_for(self, issue: Issue, branch: str, number: int, reason: str) -> Verdict:
+        """Put the issue back into the queue until pull request ``number`` is closed (F4.7). Its
+        comments stay unread, so the first run that follows is told all of them."""
+        text = f"This issue waits until #{number} is closed, to avoid a conflict: {reason}"
+        self._fenced(partial(self.host.comment, issue.number, text))
+        self.host.set_worker_label(issue.number, "worker:queued")
+        self.coordinator.release(self._handle, step=WAIT_STEP, wait_for=number)
+        self.workspace.remove(self.host.repository, issue.number, branch)
+        return Verdict("waiting", detail=f"#{number}")
 
     def _pause(self, issue: Issue, report: RunReport) -> Verdict:
         assert report.limit is not None

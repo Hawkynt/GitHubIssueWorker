@@ -105,6 +105,9 @@ on a repository that account cannot push to.
   are worked like issues: red CI repaired, review threads answered and resolved, the change finished
   and merged. `issues` and `pullRequests` switch each kind on or off per repository. See
   [Pull requests](#pull-requests).
+- **Fewer conflicts, and those that remain are repaired** — a new issue is started knowing which
+  files the open pull requests touch and may wait for one of them; a pull request that conflicts
+  with its base is repaired, the bottom of a stack first. See [Conflicts](#conflicts).
 - **Automatic triage** — an unlabelled issue gets labels chosen from the repository's existing label
   set; a label it lacks is only created with `createMissingLabels` on.
 - **Spec → scenarios → domain → tests → code** — every issue is worked SDD, BDD, DDD and TDD, in that
@@ -338,6 +341,7 @@ stateDiagram-v2
   Triage --> Split: large, with independent parts
   Split --> Done: every sub-issue completed
   Split --> Queued: trusted comment
+  Triage --> Queued: waits for an open pull request
   Working --> NeedsInput: question or design decision / runTimeout or budget reached
   Working --> Paused: agent hit its usage limit
   Paused --> Working: limit reset, or an idle local worker takes over
@@ -347,6 +351,9 @@ stateDiagram-v2
   Shipping --> Working: CI red (up to N attempts) / conflict
   Shipping --> AwaitingReview: merge blocked by required review
   Shipping --> Done: merged, issue closed, clean-up done
+  Shipping --> Train: handed to the merge train
+  Train --> Working: check or train failed / conflict / trusted comment
+  Train --> Done: merged by the train, issue closed, clean-up done
   AwaitingReview --> Queued: approved / review comment
   NeedsInput --> Queued: trusted answer
   Failed --> Queued: trusted comment
@@ -360,13 +367,14 @@ The next worker resumes from the last checkpoint.
 
 | State | Label | Claimed? | What is happening |
 | --- | --- | :---: | --- |
-| Queued | `worker:queued` | no | Waiting for any idle worker that is eligible and available. |
+| Queued | `worker:queued` | no | Waiting for any idle worker that is eligible and available, or for an open pull request it would [conflict](#conflicts) with. |
 | Unserved | `worker:unserved` | no | No known worker matches the issue's routing labels. One comment says which capability is missing. |
 | Triage / Working | `worker:working` | yes | Labelling, then implementing in the worker's worktree. |
 | Paused | `worker:paused` | yes | The worker's agent hit its usage limit, or the machine blocked the run (a `blocked` outcome). It holds the issue and resumes at the reset; a blocked run tries again an hour later, twice as long after each blocked run in a row, at most a day, and limits nobody's account. |
 | Shipping | `worker:working` | yes | Pushed, PR open, waiting for checks or merging. |
 | NeedsInput | `worker:needs-input` | no | A question is in the issue, or a run hit `runTimeout` or its budget and the comment says what was finished and what was not. Work is checkpointed, so whoever claims the answer continues from it. |
 | AwaitingReview | `worker:awaiting-review` | no | PR is green but the ruleset requires an approving review. |
+| Train | `worker:train` | no | The pull request is with the repository's [merge train](#merge-trains), which tests and merges it. |
 | Failed | `worker:failed` | no | Gave up. The last comment says why and what was tried. |
 | Split | `worker:split` | no | Split into sub-issues that are worked on their own. Closed as soon as every sub-issue is completed. |
 | Done | — | no | PR merged, issue closed with a summary comment, local and remote leftovers removed. |
@@ -511,6 +519,66 @@ its thread, resolves the settled ones, and asks every reviewer whose latest verd
 to review again. A thread whose latest comment is the manager's reply waits for its reviewer: it is
 neither given to a worker again nor counted as work until the reviewer answers.
 
+### Conflicts
+
+Many workers in one repository produce pull requests that touch the same files.
+
+**Avoided.** An issue is started with the list of open pull requests and the files each of them
+changes, at most 40 files each; only those from a branch of the repository itself or by a trusted
+author are listed. The understanding run of a new issue may answer that it has to wait for one of
+them (`waitFor` in the outcome). The manager then says so once in the issue, removes the worktree and
+releases the claim; the issue stays `worker:queued` and starts anew, from the base of that moment,
+once that pull request is closed. A trusted comment written meanwhile starts it at once.
+
+**Repaired.** With `pullRequests` on, an open pull request that conflicts with its base is work, also
+when nobody commented, no check failed and it was opened before the watch began. One the manager
+opened for an issue (`worker:awaiting-review`, `worker:failed`) is repaired through that issue. The
+open pull requests are looked at in one request: at the start, when a pull request changed, while
+GitHub still works out whether one conflicts, and every ten minutes, since a push to the base is no
+event.
+
+- The bottom of a stack comes first, then the oldest; one stacked on a conflicting pull request waits
+  until that one is no longer queued or worked.
+- The same head and base are repaired once. A later head or base starts another attempt; after three
+  that did not resolve the conflict the worker asks. A trusted comment starts the count anew, and so
+  does a new head pushed to a pull request that waits for an answer.
+- A question that is already open (`worker:needs-input`) is not overtaken by a moved base.
+- A generated file is never merged by hand: the worker takes either side and runs the repository's
+  own command that generates it.
+- One the [merge train](#merge-trains) has is repaired in the same order, but by the train's rules:
+  its repair rounds are the ones counted there.
+
+### Merge trains
+
+A repository with a merge train (`.github/workflows/train.yml` of
+[RepositoryTemplate](https://github.com/Hawkynt/RepositoryTemplate)) tests and merges its pull
+requests in batches. With `mergeMethod: "train"`, or `"auto"` where the default branch has that
+file, the manager never merges there. Once the local checks pass and the pull request is open, the
+issue is labelled `worker:train`, its claim is released and the worker takes the next issue while CI
+and the train run.
+
+Every five minutes the manager looks at the pull requests it handed over, and at once when a trusted
+comment arrives on the issue. An idle worker takes one up again when:
+
+- a check of its head failed (the newest run of each check decides), or the train rejected it (a
+  failed `train/full` status): the brief carries the end of the failed jobs' logs;
+- it conflicts with its base, or the train labelled it `needs-rebase` and its base has moved on;
+- a trusted comment on the issue or on the pull request asks for more. `/merge` is a word to the
+  train, not to a worker.
+
+The repair rounds count across these runs: after `ciRepairAttempts` of them without a trusted
+comment in between, the worker asks. A pull request the running batch contains (a
+`Merge-Train-Pull` trailer in `main...merge-train`) is never pushed to, because that would discard
+the batch: failures and conflicts wait, and a worker that has something to push waits for the batch
+to end. If the batch merged the pull request meanwhile, what is left goes into a new one; on a pull
+request somebody else opened, a comment says that it was not delivered.
+
+A pull request stacked on another one moves to the default branch once that one was merged. When the
+train merged a pull request, the manager closes the issue with the usual summary, deletes branch and
+worktree, and credits the merge to the run that handed it over. One that a person closed unmerged is
+parked as `worker:needs-input`. Pull requests somebody else opened are handed over the same way; the
+train itself decides whose it takes, and which need the owner's `/merge`.
+
 ## 🤹 Workers
 
 A worker is one agent, in one installation, billing against one account, working **at most one
@@ -531,7 +599,8 @@ Every agent is driven through the same contract, so agents are interchangeable m
   and, when continuing, the journal and the checkpoint it resumes from.
 - **Output:** `.ghiw/outcome.json` in the worktree (`outcome`: `done` / `needs-input` / `impossible`
   / `blocked`, `summary`, `scenarios`, `questions[]` with options and a recommendation, and on a
-  pull request `threads[]`, the answer to each review thread). Questions
+  pull request `threads[]`, the answer to each review thread, and `waitFor`, the open pull request a
+  new issue waits for, else 0). Questions
   go to the issue, so they are about the issue only. A problem of the machine (a missing tool, an
   interpreter on PATH) is `blocked`: it stays in the manager's log and UI, the issue is only
   labelled `worker:paused`, and the run tries again an hour later, doubling the wait after
@@ -687,6 +756,9 @@ The claim's `claim.json` records:
   ]
 }
 ```
+
+Two more fields appear when they apply: `conflictRepair` (`head`, `base`, `attempts`), the last
+attempt to repair a [conflict](#conflicts), and `waitFor`, the pull request a new issue waits for.
 
 `model` is the model the holder runs, so other managers can show it. `runs` lists every finished
 run on the issue, by any manager, appended with a compare-and-swap like every claim write. The
@@ -1029,7 +1101,7 @@ first, and a moved UI listener reopens on its new address.
 | `issues` | `true` | Work the repository's issues. `false` ignores them entirely: no label, no claim. |
 | `pullRequests` | `false` | Also work open pull requests the manager did not open: repair red CI, answer and resolve review threads, finish and merge them. See [Pull requests](#pull-requests). |
 | `baseBranch` | repo default | Branch that work starts from and merges into. |
-| `mergeMethod` | `squash` | Used when the repository allows it, else the first allowed method. |
+| `mergeMethod` | `squash` | `squash`, `merge` or `rebase`: used when the repository allows it, else the first allowed method. `train`: hand the pull request to the repository's [merge train](#merge-trains) and take the next issue. `auto`: `train` when the default branch has `.github/workflows/train.yml`, else `squash`. |
 | `ciRepairAttempts` | 3 | Red-CI repair rounds before asking. |
 | `processBacklog` | `false` | Also queue issues that were already open before the repository was watched, including when switched on later: they are listed once per start and whenever it is switched on. Off, so adding a repository never starts a flood. |
 | `createMissingLabels` | `false` | Let triage create a label that does not exist yet. The `worker:*` labels are always created. |
@@ -1237,6 +1309,10 @@ operational items, demonstrated on a real repository. Commits that implement an 
   the parent is labelled `worker:split`, its claim released, and it is closed with a summary once
   every sub-issue is completed (not when one is not planned). Sub-issues are never split again,
   existing ones are reused after a crash, and sequential work is never split.
+- [x] 🟧 **F4.7** An issue is started with the files that open pull requests touch (own branches and
+  trusted authors only). A new issue's understanding run may name one of them in `waitFor`: one
+  comment, claim released, `worker:queued`, and a first run once that pull request is closed or a
+  trusted comment came. A number that is not on the list is sent back.
 
 ### F5 — Workspace
 
@@ -1324,6 +1400,14 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [ ] 🟥 **F7.8** After the merge the issue is closed as *completed*, explicitly if `Closes` did not
   do it (e.g. the base is not the default branch), with a summary comment linking the PR and merge
   commit. The claim is then marked `done` and the clean-up of F5.5 runs.
+- [x] 🟥 **F7.9** With `mergeMethod: train`, or `auto` and a `train.yml` on the default branch, the
+  verified pull request is handed to the merge train: label `worker:train`, claim released, worker
+  free. A failed check, a failed `train/full`, `needs-rebase`, a conflict or a trusted comment brings
+  a worker back, at most `ciRepairAttempts` rounds without a comment in between.
+- [x] 🟥 **F7.10** A pull request in the running batch is never pushed to.
+- [x] 🟥 **F7.11** A pull request stacked on a merged one moves to the default branch.
+- [x] 🟥 **F7.12** Merged by the train: issue closed, worktree and branch removed, merge credited to
+  the run that handed it over.
 
 ### F8 — Asking for input
 
@@ -1691,6 +1775,14 @@ operational items, demonstrated on a real repository. Commits that implement an 
   review is missing. A draft is never merged.
 - [x] 🟧 **F16.10** The Issues page lists worked pull requests beside issues, marked as pull
   requests, and the Repositories page edits both switches.
+- [x] 🟥 **F16.11** An open pull request that conflicts with its base is work (`pullRequests` on),
+  without a comment, a failed check or an event of its own; the manager's own through its issue.
+- [x] 🟥 **F16.12** Conflicts are repaired bottom first in a stack, then the oldest first; one stacked
+  on a conflicting pull request waits while that one is queued or worked.
+- [x] 🟥 **F16.13** One repair per head and base, kept in the claim; after three attempts that did
+  not resolve the conflict the worker asks instead of running its agent again.
+- [x] 🟧 **F16.14** A conflict in a generated file is resolved by running the repository's own
+  command that generates it, never by merging it by hand.
 
 ## 🏗️ Architecture
 
