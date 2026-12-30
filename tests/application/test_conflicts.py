@@ -11,6 +11,7 @@ import pytest
 from github_issue_worker.application.coordinator import ClaimHandle
 from github_issue_worker.application.issue_run import Verdict
 from github_issue_worker.application.poller import PollResult
+from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.claim import ClaimState, ConflictRepair, ConsumedThrough, Holder
 from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
@@ -181,6 +182,20 @@ def test_given_a_question_in_the_issue_when_its_pull_request_conflicts_then_it_k
     own(f, "needs-input")
     f.manager.tick()
     assert not f.runs
+
+
+def test_given_a_backlog_issue_left_out_when_its_pull_request_conflicts_then_it_is_repaired() -> (
+    None
+):
+    """F2.9 holds back backlog issues, not the conflicts of pull requests already open."""
+    f = watching(Verdict("awaiting-review"))
+    f.watch.process_backlog = True
+    f.watch.backlog = BacklogFilter.of(["ready"], [])
+    own(f, "awaiting-review")
+    f.host.issues[4] = replace(issue(4), created_at=LONG_AGO, updated_at=LONG_AGO)
+    for _ in range(3):
+        f.manager.tick()
+    assert f.runs == [Recorded("w0", 3, RunKind.REWORK)]
 
 
 # --- F16.12: the order --------------------------------------------------------------------------
