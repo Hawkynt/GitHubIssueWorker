@@ -168,6 +168,8 @@ class Verdict:
     kind: VerdictKind
     until: datetime | None = None
     detail: str = ""
+    companions: tuple[int, ...] = ()
+    """The other issues of the bundle the run worked, as far as they were still in it (F4.11)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +298,12 @@ class IssueRun:
         self._others: dict[int, Companion] = {}
         self._gone: set[int] = set()
         """Candidates this run let go: what was said on them is no longer its business."""
+        verdict = self._concluded(issue, comments, kind)
+        bundle = self._handle.claim.bundle
+        agreed = bundle is not None and bundle.agreed
+        return replace(verdict, companions=tuple(self._companions) if agreed else ())
+
+    def _concluded(self, issue: Issue, comments: tuple[Comment, ...], kind: RunKind) -> Verdict:
         try:
             return self._run(issue, comments, kind)
         except RepositorySuspended as suspended:

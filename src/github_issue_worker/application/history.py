@@ -42,6 +42,19 @@ class RunRecord:
     active: bool | None = None
     """Evidence of actual work; unknown legacy activity is retained until a probe is proven."""
     models: tuple[str, ...] = ()
+    issues: tuple[int, ...] = ()
+    """All issues a bundle's run worked, its leader first; empty for an issue worked alone."""
+    cost_usd: float | None = None
+    """What the whole run cost, None when its agent does not say."""
+
+    @property
+    def work_time(self) -> timedelta:
+        """This issue's share of the run's time (F4.11)."""
+        return max(self.finished - self.started, timedelta()) / (len(self.issues) or 1)
+
+    @property
+    def cost_share(self) -> float | None:
+        return None if self.cost_usd is None else self.cost_usd / (len(self.issues) or 1)
 
     @property
     def is_work(self) -> bool:
@@ -62,6 +75,7 @@ class RunRecord:
         data = json.loads(line)
         data.setdefault("manager", "")
         data["models"] = tuple(data.get("models") or ())
+        data["issues"] = tuple(data.get("issues") or ())
         for key in ("started", "finished", "issue_started"):
             data[key] = datetime.fromisoformat(data[key])
         return RunRecord(**data)
@@ -119,6 +133,21 @@ class HistoryStore:
         return self._enrich(found) if self._enrich is not None else found
 
 
+def once_per_run(records: Iterable[RunRecord]) -> list[RunRecord]:
+    """The records with a bundle's run, which every issue of it has, only once (F4.11)."""
+    seen: set[tuple[object, ...]] = set()
+    found = []
+    for record in records:
+        if record.issues:
+            started = record.started.astimezone(UTC).replace(microsecond=0)
+            run = (record.repository, record.manager, record.worker, started, record.issues)
+            if run in seen:
+                continue
+            seen.add(run)
+        found.append(record)
+    return found
+
+
 def _key(record: RunRecord, by: SplitBy) -> str:
     return {"model": record.model, "agent": record.agent, "repository": record.repository}[by]
 
@@ -158,7 +187,7 @@ def weekly_mix(
     axis = [this_monday - timedelta(weeks=offset) for offset in range(weeks - 1, -1, -1)]
     index = {monday: position for position, monday in enumerate(axis)}
     series: dict[str, list[int]] = defaultdict(lambda: [0] * weeks)
-    for record in records:
+    for record in once_per_run(records):
         if not record.is_work:
             continue
         day = record.finished.astimezone(UTC).date()
@@ -233,7 +262,13 @@ class LedgerRow:
     """The agent that ran the model most recently."""
     runs: int
     merged: int
+    """Issues, of which one run may merge several."""
+    merge_share: float
+    """Merges among the runs, each counted for every issue it worked."""
     median_resolve: timedelta | None
+    work_time: timedelta
+    cost_usd: float | None
+    """Of the runs whose agent says what they cost; None when none does."""
     first_used: datetime
     last_used: datetime
 
@@ -249,16 +284,21 @@ def model_ledger(records: list[RunRecord]) -> list[LedgerRow]:
     for model, runs in grouped.items():
         merged = [r for r in runs if r.verdict == "merged" and r.model == model]
         durations = [(r.finished - r.issue_started).total_seconds() for r in merged]
+        final = [r for r in runs if r.model == model]
+        costs = [r.cost_share for r in final if r.cost_share is not None]
         latest = max(runs, key=lambda r: r.finished)
         rows.append(
             LedgerRow(
                 model=model,
                 agent=latest.agent,
-                runs=len(runs),
+                runs=len(once_per_run(runs)),
                 merged=len(merged),
+                merge_share=len(merged) / len(runs),
                 median_resolve=timedelta(seconds=statistics.median(durations))
                 if durations
                 else None,
+                work_time=sum((r.work_time for r in final), timedelta()),
+                cost_usd=sum(costs) if costs else None,
                 first_used=min(r.started for r in runs),
                 last_used=latest.finished,
             )
@@ -294,7 +334,7 @@ def cumulative_by(
 def activity(records: list[RunRecord]) -> list[list[int]]:
     """Runs finished per weekday (Monday first) and hour of the day, in UTC."""
     matrix = [[0] * 24 for _ in range(7)]
-    for record in records:
+    for record in once_per_run(records):
         if not record.is_work:
             continue
         moment = record.finished.astimezone(UTC)
@@ -330,6 +370,8 @@ def fleet_records(repository: str, claims: Iterable[Claim]) -> list[RunRecord]:
                     manager=run.manager,
                     active=run.active,
                     models=run.models,
+                    issues=run.issues,
+                    cost_usd=run.cost_usd,
                 )
             )
             if run.verdict == "merged":

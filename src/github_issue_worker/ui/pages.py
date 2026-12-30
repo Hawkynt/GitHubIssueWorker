@@ -20,6 +20,7 @@ from github_issue_worker.application.history import (
     daily_merged,
     kpis,
     model_ledger,
+    once_per_run,
     resolve_times,
     weekly_mix,
 )
@@ -1299,6 +1300,11 @@ def _readouts(history: list[RunRecord], now: datetime) -> str:
     return _readout_row(cells)
 
 
+def _issues_of(record: RunRecord) -> str:
+    """ "#41, #42": every issue the run worked."""
+    return ", ".join(f"#{number}" for number in record.issues or (record.issue,))
+
+
 def _flight_log(
     snapshot: Snapshot, history: list[RunRecord], palette: Palette, view: CockpitView = DEFAULT_VIEW
 ) -> str:
@@ -1327,10 +1333,10 @@ def _flight_log(
             record.started,
             record.finished,
             palette.models.get(record.model, GREY),
-            f"{record.repository}#{record.issue}: {record.kind} run, {record.verdict}, "
+            f"{record.repository}{_issues_of(record)}: {record.kind} run, {record.verdict}, "
             f"{', '.join(record.models_used)}, {span(record.finished - record.started)}",
         )
-        for record in history
+        for record in once_per_run(history)
         if record.finished >= start
     ]
     for worker in snapshot.workers:
@@ -1572,17 +1578,21 @@ def _ledger(history: list[RunRecord], palette: Palette) -> str:
     body = "".join(
         f'<tr><td><i class=key style="--c:{palette.models.get(row.model, GREY)}"></i>{e(row.model)}</td>'
         f"<td>{e(row.agent)}</td><td class=n>{row.runs}</td><td class=n>{row.merged}</td>"
-        f"<td class=n>{row.merged / row.runs:.0%}</td>"
+        f"<td class=n>{row.merge_share:.0%}</td>"
         f"<td class=n>{span(row.median_resolve) if row.median_resolve else '-'}</td>"
+        f"<td class=n>{span(row.work_time)}</td>"
+        f"<td class=n>{'-' if row.cost_usd is None else f'${row.cost_usd:.2f}'}</td>"
         f"<td class=n>{row.first_used:%Y-%m-%d}</td><td class=n>{row.last_used:%Y-%m-%d}</td></tr>"
         for row in rows
     )
     return (
         '<section class="panel wide" id="ledger" aria-label="Model ledger">'
         "<header><h2>Model ledger</h2></header>"
-        "<p class=sub>Every model this manager has run, most runs first.</p>"
+        "<p class=sub>Every model this manager has run, most runs first. Work time and cost belong to "
+        "a run's final model; a cost is known only where the agent reports one.</p>"
         "<div class=scroll><table><tr><th>Model</th><th>Agent</th><th class=n>Runs</th>"
         "<th class=n>Merged</th><th class=n>Merge share</th><th class=n>Median to merge</th>"
+        "<th class=n>Work time</th><th class=n>Cost</th>"
         f"<th class=n>First used</th><th class=n>Last used</th></tr>{body}</table></div></section>"
     )
 
@@ -2548,6 +2558,12 @@ def _claim_panel(detail: IssueDetail, now: datetime) -> str:
     return _panel("Claim", "Who works it, at which step, and until when.", content, "Claim")
 
 
+def _with(run: RunRecord) -> str:
+    """The other issues of the bundle the run worked."""
+    others = ", ".join(f"#{number}" for number in run.issues if number != run.issue)
+    return f" <span class=quiet>with {others}</span>" if others else ""
+
+
 def _runs_panel(detail: IssueDetail) -> str:
     if not detail.runs:
         content = "<p class=empty>No run has finished on this issue yet.</p>"
@@ -2556,7 +2572,7 @@ def _runs_panel(detail: IssueDetail) -> str:
             f"<tr><td class=nowrap>{run.started:%Y-%m-%d %H:%M}</td>"
             f"<td class=nowrap>{span(run.finished - run.started)}</td>"
             f"<td>{_holder(f'{run.manager or "?"}/{run.worker}', False)}</td>"
-            f"<td>{e(run.agent)}</td><td>{e(', '.join(run.models_used))}</td><td>{e(run.kind)}</td>"
+            f"<td>{e(run.agent)}</td><td>{e(', '.join(run.models_used))}</td><td>{e(run.kind)}{_with(run)}</td>"
             f"<td>{e(run.verdict)}</td></tr>"
             for run in detail.runs
         )

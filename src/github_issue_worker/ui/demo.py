@@ -571,6 +571,7 @@ def demo_history() -> list[RunRecord]:
                         started=began,
                         finished=min(began + took, NOW - timedelta(minutes=1)),
                         issue_started=began,
+                        cost_usd=took.total_seconds() / 900 if agent == "claude" else None,
                     )
                 )
     return sorted(records, key=lambda record: record.finished)

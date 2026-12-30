@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import timedelta
 
@@ -128,3 +129,29 @@ def test_dense_old_history_retains_every_run_in_the_flight_table() -> None:
     assert 'data-runs="120"' in flight and "114 more" in flight
     table = flight.partition('id="flight-runs"')[2]
     assert all(f"o/r#{i}:" in table for i in range(120))
+
+
+def test_a_bundles_run_is_one_mark_that_names_its_issues_and_its_cost_counts_once() -> None:
+    snapshot = DemoBackend().snapshot()
+    run = RunRecord(
+        "o/r",
+        41,
+        "codex",
+        "codex",
+        "Bundle Model",
+        "first",
+        "merged",
+        snapshot.now - timedelta(minutes=30),
+        snapshot.now,
+        snapshot.now - timedelta(minutes=30),
+        issues=(41, 42, 43),
+        cost_usd=1.5,
+    )
+    html = cockpit_fragment(
+        replace(snapshot, workers=()), [replace(run, issue=number) for number in run.issues]
+    )
+    flight = html.partition('id="flight"')[2].partition("</section>")[0]
+    assert "1 work runs from" in flight and "o/r#41, #42, #43: first run, merged" in flight
+    ledger = html.partition('id="ledger"')[2].partition("</section>")[0]
+    cells = re.findall(r"<td class=n>([^<]*)</td>", ledger)
+    assert cells[:6] == ["1", "3", "100%", "30m", "30m", "$1.50"]
