@@ -1,0 +1,898 @@
+"""The manager loop: poll, decide, claim, hand issues to idle workers (F2.7, F3, F11.8, F13).
+
+Each worker slot holds at most one claim, and claims only when it is idle, eligible for the issue,
+its account is not limited and below its concurrency cap, so nothing is reserved by a worker that
+cannot start it. A configured worker runs as several slots, its instances, when its account allows
+several runs at once. A worker
+whose run was paused by a usage limit keeps its issue and continues it once the reset has passed.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from collections.abc import Callable, MutableMapping
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal, Protocol
+
+from github_issue_worker.application.coordinator import ClaimHandle, Coordinator
+from github_issue_worker.application.history import RunRecord
+from github_issue_worker.application.issue_run import Verdict
+from github_issue_worker.application.poller import PollResult, PollState
+from github_issue_worker.domain.claim import ClaimState, Holder, RunEntry, takeover_evidence
+from github_issue_worker.domain.issue import Actor, Comment, Issue
+from github_issue_worker.domain.model_name import display_model
+from github_issue_worker.domain.pull_request import (
+    PullRequestFacts,
+    ReviewFacts,
+    eligibility,
+    fresh_reviews,
+    wake,
+    wanted_work,
+)
+from github_issue_worker.domain.queue import queue_key, queue_rank
+from github_issue_worker.domain.split import (
+    SPLIT_LABEL,
+    merged_pull,
+    parent_of,
+    split_finished,
+    split_summary,
+)
+from github_issue_worker.domain.trust import is_trusted
+from github_issue_worker.domain.work import (
+    SKIP_LABEL,
+    WAITING_STEPS,
+    RunKind,
+    WorkContext,
+    new_input,
+    pending_run,
+)
+from github_issue_worker.ports.claims import ClaimStore, ClaimStoreError
+from github_issue_worker.ports.clock import Clock
+from github_issue_worker.ports.github import GhUnavailable, GitHubError, RateLimited
+from github_issue_worker.ports.repository import Blocker, RepositoryHost, RepositorySuspended
+
+log = logging.getLogger(__name__)
+
+
+def transient(error: BaseException) -> bool:
+    """GitHub or the network failed for a while, not the manager: the next poll tries again."""
+    if isinstance(error, RateLimited):
+        return False
+    if isinstance(error, GitHubError):
+        return error.status >= 500
+    return isinstance(error, (GhUnavailable, ClaimStoreError))
+
+
+def first_line(error: BaseException) -> str:
+    return (str(error).strip().splitlines() or [type(error).__name__])[0]
+
+
+class Limits(Protocol):
+    def limited_until(self, account: str) -> datetime | None: ...
+    def set_limited(self, account: str, until: datetime | None) -> None: ...
+
+
+MANAGER_BRANCH_PREFIX = "issue/"
+"""The manager's own branches; their pull requests are worked through their issue."""
+UNSERVED_LABEL = "worker:unserved"
+
+BACKLOG_SINCE = datetime.min.replace(tzinfo=UTC)
+"""With processBacklog on, every open issue counts as new, however old it is (F2.5)."""
+
+
+@dataclass
+class WorkerSlot:
+    name: str
+    """The worker's name; each configured worker is one slot that runs one issue at a time."""
+    agent: str
+    account: str
+    priority: int = 100
+    tags: frozenset[str] = frozenset()
+    model: str | None = None
+    available: bool = True
+    observed_model: str | None = None
+    """The model the worker's last run reported, which may differ from the configured one."""
+    version: str = ""
+    """What the installation answered ``--version`` with (F15.9); empty when not asked."""
+    reason: str = ""
+    busy: bool = False
+    current: tuple[str, int] | None = None
+    enabled: bool = True
+    """False while paused from the UI: the worker finishes nothing new and claims nothing."""
+    merge_conflict: bool = False
+    step: str | None = None
+    issue_title: str | None = None
+    started_at: datetime | None = None
+    branch: str | None = None
+    log_path: Path | None = None
+    """Where the current (or last) agent run of this worker writes its output."""
+    worker: str = ""
+    """The configured worker this slot runs; empty means the slot's own name."""
+    blocker: Blocker | None = None
+    """What the current run waits on that only a person can do, such as approving CI."""
+    worked: bool | None = None
+    """Actual activity in this issue run; False while an observable invocation is only probing."""
+    models: list[str] = field(default_factory=list)
+    auth_error: str | None = None
+    """An installation needing sign-in keeps its issues and takes no new work."""
+
+    @property
+    def group(self) -> str:
+        return self.worker or self.name
+
+
+@dataclass
+class RepositoryWatch:
+    name: str
+    host: RepositoryHost
+    coordinator: Coordinator
+    store: ClaimStore
+    mode: Literal["all", "labeled"] = "all"
+    process_backlog: bool = False
+    issues: bool = True
+    """False: issue events are ignored, nothing is labelled or claimed; held work finishes."""
+    pull_requests: bool = False
+    """Work open pull requests the manager did not open (F16)."""
+    stopping: threading.Event = field(default_factory=threading.Event)
+    settings: object = None
+    """Whatever the run factory needs for this repository (merge method, commands, ...)."""
+    suspension_reason: str = ""
+    """Empty while enabled; a denial or a failed access query blocks further work."""
+    max_active_issues_per_repository: int = 4
+    priority: int = 1
+    """This repository's share of the workers while several repositories wait for one (F3.9):
+    priority 2 gets twice the running issues of priority 1."""
+
+    def require_access(self) -> None:
+        """Stop a running job before its next outward write, keeping its checkpoint."""
+        if self.suspension_reason:
+            raise RepositorySuspended(f"{self.name}: {self.suspension_reason}")
+
+
+RunIssue = Callable[
+    [RepositoryWatch, WorkerSlot, ClaimHandle, Issue, tuple[Comment, ...], RunKind], Verdict
+]
+Poll = Callable[[str, PollState, bool], tuple[PollResult, PollState]]
+
+
+def _model_of(slot: WorkerSlot) -> str:
+    """The model a worker runs, normalised; empty while nobody knows it yet."""
+    known = slot.observed_model or slot.model
+    return display_model(known) if known else ""
+
+
+def branch_name(issue: Issue) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", issue.title.lower()).strip("-")[:40].rstrip("-")
+    return f"issue/{issue.number}-{slug or 'work'}"
+
+
+@dataclass
+class Manager:
+    manager_id: str
+    manager_tags: frozenset[str]
+    repositories: list[RepositoryWatch]
+    workers: list[WorkerSlot]
+    poll: Poll
+    poll_states: MutableMapping[str, PollState]
+    limits: Limits
+    clock: Clock
+    trusted_users: tuple[str, ...]
+    run_issue: RunIssue
+    spawn: Callable[[Callable[[], None]], None]
+    on_finished: Callable[[RunRecord], None] | None = None
+    """Told about every finished run, for the long-term history the cockpit draws."""
+    sweep: Callable[[RepositoryWatch, set[int], set[int]], None] | None = None
+    """Removes finished branches and worktrees, given the issues held here and held anywhere."""
+    sweep_every: timedelta = timedelta(hours=1)
+    stopping: Callable[[], bool] = lambda: False
+    paused: Callable[[], bool] = lambda: False
+    """While paused the manager polls and shows, but claims, labels and starts nothing; what it
+    saw waits until it is resumed (F10.10). A run already going finishes."""
+    """A graceful shutdown stops scheduling, while existing jobs keep their claims and finish."""
+    refresh_workers: Callable[[], None] | None = None
+    _lock: threading.RLock = field(default_factory=threading.RLock)
+    _known: dict[tuple[str, int], Issue] = field(default_factory=dict)
+    _pending: dict[str, set[int]] = field(default_factory=dict)
+    _own: dict[tuple[str, int], str] = field(default_factory=dict)
+    _labelled: dict[tuple[str, int], str] = field(default_factory=dict)
+    _adopted: set[str] = field(default_factory=set)
+    _untrusted_issues: set[tuple[str, int]] = field(default_factory=set)
+    _untrusted_comments: set[tuple[str, int]] = field(default_factory=set)
+    _swept: dict[str, datetime] = field(default_factory=dict)
+    _access_checked: dict[str, tuple[RepositoryWatch, datetime]] = field(
+        default_factory=dict, init=False
+    )
+    _initialized: set[str] = field(default_factory=set, init=False)
+    _backlog_listed: set[str] = field(default_factory=set, init=False)
+    """Repositories whose open issues were listed since the start or since backlog was switched
+    on; listed once, so a watched repository costs no more than its conditional polls."""
+
+    _jobs: dict[tuple[str, int], tuple[str, threading.Event]] = field(default_factory=dict)
+    _waiting: dict[str, set[str]] = field(default_factory=dict, init=False)
+    """Per repository, the workers its queued issues could have run on in its last pass (F3.9)."""
+    _served: dict[str, int] = field(default_factory=dict, init=False)
+    """Per repository, the serial number of the last issue it started; lower waited longer."""
+    _passed: set[str] = field(default_factory=set, init=False)
+    """Repositories that had a pass; one that had none yet may want work nobody has seen."""
+    _serial: int = field(default=0, init=False)
+    _rotation: int = field(default=0, init=False)
+
+    def stop_repository(self, watch: RepositoryWatch) -> list[tuple[str, threading.Event]]:
+        """Stop scheduling; the caller drains these jobs before checkpointing or releasing."""
+        with self._lock:
+            watch.stopping.set()
+            return [job for (repo, _), job in self._jobs.items() if repo == watch.name]
+
+    def forget_repository(self, watch: RepositoryWatch) -> None:
+        with self._lock:
+            if watch in self.repositories:
+                self.repositories.remove(watch)
+            for key in list(self._own):
+                if key[0] == watch.name:
+                    del self._own[key]
+
+    # --- the loop ------------------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Check every watch before startup writes, including ``watch --once`` (F1.5)."""
+        if self.refresh_workers is not None:
+            self.refresh_workers()
+        for watch in self.repositories:
+            try:
+                self.prepare(watch)
+            except Exception:
+                log.exception("%s: repository startup failed", watch.name)
+
+    def prepare(self, watch: RepositoryWatch) -> bool:
+        """Check access on first use and hourly, even when suspended or idle."""
+        now = self.clock.now()
+        checked = self._access_checked.get(watch.name)
+        last = checked[1] if checked is not None and checked[0] is watch else None
+        if last is None:
+            self._initialized.discard(watch.name)
+        if last is None or now - last >= timedelta(hours=1):
+            try:
+                allowed = watch.host.info().can_push
+            except Exception:
+                watch.suspension_reason = "push-access check failed"
+                log.exception("%s: push-access check failed; processing suspended", watch.name)
+                return False
+            self._access_checked[watch.name] = (watch, self.clock.now())
+            if not allowed:
+                reason = "lost push access"
+                if watch.suspension_reason != reason:
+                    log.warning("%s: suspended: %s", watch.name, reason)
+                watch.suspension_reason = reason
+            else:
+                if watch.suspension_reason:
+                    log.info("%s: push access confirmed; processing resumed", watch.name)
+                watch.suspension_reason = ""
+        if watch.suspension_reason:
+            return False
+        if watch.name not in self._initialized and not self.paused():
+            watch.host.ensure_worker_labels()
+            self._initialized.add(watch.name)
+        return True
+
+    def tick(self) -> None:
+        if self.stopping():
+            return
+        if self.refresh_workers is not None:
+            self.refresh_workers()
+        watches = list(self.repositories)
+        if watches:
+            # Round robin: each pass starts one repository further, so none is always first.
+            start = self._rotation % len(watches)
+            watches = watches[start:] + watches[:start]
+            self._rotation += 1
+        for watch in watches:
+            if self.stopping():
+                return
+            try:
+                with self._lock:
+                    if not watch.stopping.is_set():
+                        self._tick(watch)
+            except Exception as error:
+                if transient(error):
+                    log.warning(
+                        "%s: poll skipped, GitHub unreachable: %s", watch.name, first_line(error)
+                    )
+                else:
+                    log.exception("%s: poll cycle failed", watch.name)
+
+    def _tick(self, watch: RepositoryWatch) -> None:
+        # Recomputed by this pass; a repository whose pass fails waits for nobody.
+        self._waiting.pop(watch.name, None)
+        self._passed.add(watch.name)
+        if not self.prepare(watch):
+            return
+        if watch.name not in self._adopted and not self.paused():
+            self._adopt(watch)
+        state = self.poll_states.get(watch.name, PollState())
+        result, state = self.poll(watch.name, state, watch.process_backlog)
+        self.poll_states[watch.name] = state
+        # The streams advance independently; a comment-only update needs fresh issue state.
+        for comment in result.comments:
+            self._known.pop((watch.name, comment.issue), None)
+        for issue in result.issues:
+            self._known[(watch.name, issue.number)] = issue
+
+        touched = {issue.number for issue in result.issues} | {c.issue for c in result.comments}
+        pending = self._pending.setdefault(watch.name, set())
+        if not watch.issues:
+            touched = set()  # F16.1: only the work this manager already holds goes on
+            pending.clear()
+        if self.paused():
+            pending |= touched
+            return
+        if watch.issues and watch.process_backlog and watch.name not in self._backlog_listed:
+            # F2.5: backlog switched on, at any time, takes up the open issues it found.
+            for item in watch.host.open_issues():
+                self._known[(watch.name, item.number)] = item
+                pending.add(item.number)
+            self._backlog_listed.add(watch.name)
+        elif not watch.process_backlog:
+            self._backlog_listed.discard(watch.name)
+        with self._lock:
+            own = {number for (repo, number) in self._own if repo == watch.name}
+        candidates = touched | pending | own
+        since = BACKLOG_SINCE if watch.process_backlog else state.watched_since or self.clock.now()
+        for number in sorted(candidates, key=lambda n: self._queue_key(watch, n)):
+            if self.stopping():
+                return
+            try:
+                self._consider(watch, number, since)
+            except Exception as error:
+                if transient(error):
+                    # Kept for the next poll, which no longer reports the event that brought it.
+                    self._pending.setdefault(watch.name, set()).add(number)
+                    log.warning(
+                        "%s#%d: deferred to the next poll, GitHub unreachable: %s",
+                        watch.name,
+                        number,
+                        first_line(error),
+                    )
+                else:
+                    log.exception("%s#%d: could not be considered", watch.name, number)
+        if not self.stopping():
+            self._housekeeping(watch)
+
+    def _housekeeping(self, watch: RepositoryWatch) -> None:
+        """Every ``sweep_every``, finished issues lose their branch and worktree (F5.5)."""
+        now = self.clock.now()
+        last = self._swept.get(watch.name)
+        if self.sweep is None or (last is not None and now - last < self.sweep_every):
+            return
+        self._swept[watch.name] = now
+        claimed: set[int] = set()
+        mine: set[int] = set()
+        for number in watch.store.issues():
+            stored = watch.store.read(number)
+            if stored and stored.claim.state.holds:
+                claimed.add(number)
+                if stored.claim.holder.manager == self.manager_id:
+                    mine.add(number)
+        with self._lock:
+            mine |= {number for (repo, number) in self._own if repo == watch.name}
+            mine |= {s.current[1] for s in self.workers if s.current and s.current[0] == watch.name}
+        try:
+            self.sweep(watch, mine, claimed)
+        except Exception:
+            log.exception("%s: housekeeping failed", watch.name)
+
+    def _adopt(self, watch: RepositoryWatch) -> None:
+        """Claims this manager still holds from before a restart are continued (F3.4)."""
+        for number in watch.store.issues():
+            stored = watch.store.read(number)
+            if (
+                stored
+                and stored.claim.state.holds
+                and stored.claim.holder.manager == self.manager_id
+            ):
+                with self._lock:
+                    self._own[(watch.name, number)] = stored.claim.holder.worker
+        self._adopted.add(watch.name)
+
+    def _queue_key(self, watch: RepositoryWatch, number: int) -> tuple[int, datetime, int]:
+        """Priority labels first, then the oldest pending event (F3.1, F3.7)."""
+        known = self._known.get((watch.name, number))
+        if known is None:
+            return queue_rank(frozenset()), self.clock.now(), number
+        return queue_key(known)
+
+    def _issue(self, watch: RepositoryWatch, number: int) -> Issue:
+        key = (watch.name, number)
+        if key not in self._known:
+            self._known[key] = watch.host.issue(number)
+        return self._known[key]
+
+    # --- one issue -----------------------------------------------------------------------------
+
+    def _consider(self, watch: RepositoryWatch, number: int, since: datetime) -> None:
+        now = self.clock.now()
+        issue = self._issue(watch, number)
+        parent = parent_of(issue)
+        if issue.state == "closed" and parent is not None:
+            self._finish_split(watch, parent)
+        elif SPLIT_LABEL in issue.labels:
+            self._finish_split(watch, number)
+            issue = self._issue(watch, number)
+        stored = watch.store.read(number)
+        claim = stored.claim if stored else None
+
+        def trusted(actor: Actor) -> bool:
+            return is_trusted(actor, watch.host.role(actor.login), self.trusted_users)
+
+        issue_key = (watch.name, number)
+        if not trusted(issue.author) and issue_key not in self._untrusted_issues:
+            log.info(
+                "%s#%d: ignored issue opened by untrusted author %s",
+                watch.name,
+                number,
+                issue.author.login,
+            )
+            self._untrusted_issues.add(issue_key)
+
+        comments = tuple(watch.host.comments(number))
+        for comment in comments:
+            comment_key = (watch.name, comment.id)
+            if (
+                not comment.is_own_output
+                and comment_key not in self._untrusted_comments
+                and not trusted(comment.author)
+            ):
+                log.info(
+                    "%s#%d: ignored comment %d by untrusted author %s",
+                    watch.name,
+                    number,
+                    comment.id,
+                    comment.author.login,
+                )
+                self._untrusted_comments.add(comment_key)
+        context = WorkContext(
+            issue, claim, comments, trusted, watch.mode, since, watch.coordinator.policy, now
+        )
+
+        if stored and claim and claim.state.holds and claim.holder.manager == self.manager_id:
+            self._continue_own(watch, issue, ClaimHandle(stored.version, claim), context)
+            return
+
+        head_branch: str | None = None
+        if issue.is_pull_request:
+            head_branch = self._pull_request_branch(watch, issue, context, trusted)
+            if head_branch is None:
+                return
+            kind: RunKind | None = RunKind.PULL_REQUEST
+        else:
+            kind = pending_run(context)
+        if kind is RunKind.CONTINUATION and claim and watch.coordinator.policy.stalled(claim, now):
+            self._give_up(watch, number)
+            return
+        if kind is None:
+            self._pending[watch.name].discard(number)
+            if (watch.name, number) in self._labelled or (
+                SKIP_LABEL in issue.labels
+                and not (claim and claim.state.holds)
+                and any(
+                    label.startswith("worker:") and label != SKIP_LABEL for label in issue.labels
+                )
+            ):
+                watch.host.set_worker_label(number, None)
+                self._labelled.pop((watch.name, number), None)
+            return
+
+        eligible = [slot for slot in self.workers if self._serves(slot, issue)]
+        if not eligible:
+            self._pending[watch.name].discard(number)
+            self._label(watch, number, "worker:unserved")
+            return
+
+        with self._lock:
+            free = [
+                slot
+                for slot in eligible
+                if slot.enabled
+                and not slot.auth_error
+                and self._idle(slot)
+                and not self._limited(slot, now)
+            ]
+            if not free or not self._turn(watch, free):
+                self._wait(watch, number, eligible)
+                return
+            if (
+                sum(
+                    1
+                    for number in watch.store.issues()
+                    if (stored := watch.store.read(number)) is not None
+                    and not watch.coordinator.policy.may_claim(stored.claim, now)
+                )
+                >= watch.max_active_issues_per_repository
+            ):
+                self._pending[watch.name].add(number)
+                self._label(watch, number, "worker:queued")
+                return
+            slot = min(free, key=lambda candidate: candidate.priority)
+            if self.stopping():
+                return
+            self._serial += 1
+            self._served[watch.name] = self._serial
+            branch = head_branch or (claim.branch if claim else branch_name(issue))
+            handle = watch.coordinator.claim(
+                number, Holder(self.manager_id, slot.name), branch, model=_model_of(slot)
+            )
+            self._pending[watch.name].discard(number)
+            if handle is None:
+                return
+            self._start(watch, slot, handle, issue, new_input(context), kind)
+
+    def _wait(self, watch: RepositoryWatch, number: int, eligible: list[WorkerSlot]) -> None:
+        """Queue an issue that wants a worker, and let the scheduler know whom it could use."""
+        self._waiting.setdefault(watch.name, set()).update(slot.name for slot in eligible)
+        self._pending[watch.name].add(number)
+        self._label(watch, number, "worker:queued")
+
+    def _running(self, watch: RepositoryWatch) -> int:
+        return sum(1 for slot in self.workers if slot.current and slot.current[0] == watch.name)
+
+    def _turn(self, watch: RepositoryWatch, free: list[WorkerSlot]) -> bool:
+        """Weighted round robin across repositories (F3.9).
+
+        Of the repositories that wait for one of these free workers, the one with the fewest
+        running issues per priority goes first; on a tie, the one that started an issue longest
+        ago. A repository whose queued issues none of the free workers could take competes for
+        nothing, so a worker is never held back for an issue it could not run. One that had no
+        pass yet competes too: right after the start, the first repository would take them all.
+        """
+        names = {slot.name for slot in free}
+        contenders = [
+            other
+            for other in self.repositories
+            if other is watch
+            or other.name not in self._passed
+            or self._waiting.get(other.name, set()) & names
+        ]
+        first = min(
+            contenders,
+            key=lambda other: (
+                self._running(other) / max(other.priority, 1),
+                self._served.get(other.name, 0),
+            ),
+        )
+        return first is watch
+
+    def _pull_request_branch(
+        self,
+        watch: RepositoryWatch,
+        issue: Issue,
+        context: WorkContext,
+        trusted: Callable[[Actor], bool],
+    ) -> str | None:
+        """The branch of an open pull request that asks for work now (F16.3, F16.4), or None."""
+        number = issue.number
+        pending = self._pending.setdefault(watch.name, set())
+        if not watch.pull_requests:
+            pending.discard(number)
+            return None
+        pull = watch.host.pull_request(number)
+        same = pull.same_repository(watch.name)
+        facts = PullRequestFacts(
+            number=number,
+            state=pull.state,
+            draft=pull.draft,
+            labels=issue.labels,
+            same_repository=same,
+            maintainer_can_modify=pull.maintainer_can_modify,
+            opened_by_manager=same and pull.head_ref.startswith(MANAGER_BRANCH_PREFIX),
+            fork_gone=not pull.head_repository,
+        )
+        verdict, reason = eligibility(facts, watch.mode, trusted(issue.author))
+        if verdict != "work":
+            pending.discard(number)
+            if verdict == "unserved":
+                if UNSERVED_LABEL not in issue.labels and (
+                    self._labelled.get((watch.name, number)) != UNSERVED_LABEL
+                ):
+                    watch.host.comment(number, f"No worker can work this pull request: {reason}.")
+                self._label(watch, number, UNSERVED_LABEL)
+            return None
+        # Claims, takeovers, waiting and new input work as for an issue (F16.4).
+        kind = pending_run(replace(context, issue=replace(issue, is_pull_request=False)))
+        claim = context.claim
+        waits = (
+            claim is not None and claim.state is ClaimState.RELEASED and claim.step in WAITING_STEPS
+        )
+        if kind is None and not waits:
+            pending.discard(number)
+            return None
+        checks = watch.host.checks(pull.head_sha)
+        conclusions = tuple(c.conclusion if c.status == "completed" else None for c in checks)
+        review = watch.host.review_state(number)
+        fresh = fresh_reviews(
+            review.activity,
+            claim.consumed_through.review if claim else None,
+            lambda login: trusted(Actor(login)),
+        )
+        if kind is None and claim is not None:
+            # A pull request waiting for a person wakes on what a person does there (F16.2).
+            seen = claim.consumed_through
+            ids = tuple(item.id for item in fresh)
+            why = wake(seen.head, seen.review, pull.head_sha, ids, conclusions)
+            if why is None:
+                pending.discard(number)
+                return None
+            if why == "checks-running":
+                pending.add(number)  # look again once the new head's checks finish
+                return None
+        wanted = wanted_work(
+            conclusions,
+            ReviewFacts(review.decision, sum(not t.answered for t in review.threads)),
+            new_input=bool(new_input(context)) or any(item.asks for item in fresh),
+        )
+        if not wanted:
+            pending.add(number)  # its checks still run: look again next poll
+            return None
+        return pull.head_ref
+
+    def _give_up(self, watch: RepositoryWatch, number: int) -> None:
+        """Mark an issue failed that crashed every holder it met (F11.12)."""
+        stalled = watch.coordinator.give_up(number)
+        if stalled is None:
+            return
+        self._pending[watch.name].discard(number)
+        policy = watch.coordinator.policy
+        watch.host.comment(number, takeover_evidence(stalled, policy.max_takeovers))
+        watch.host.set_worker_label(number, "worker:failed")
+        log.warning("%s#%d: failed after %d takeovers", watch.name, number, stalled.takeovers)
+
+    def _continue_own(
+        self, watch: RepositoryWatch, issue: Issue, handle: ClaimHandle, context: WorkContext
+    ) -> None:
+        claim = handle.claim
+        with self._lock:
+            slot = next((s for s in self.workers if s.name == claim.holder.worker), None)
+            if SKIP_LABEL in issue.labels:
+                if slot is None or not slot.busy:
+                    watch.host.set_worker_label(issue.number, None)
+                    watch.coordinator.release(handle, step="skipped")
+                    self._own.pop((watch.name, issue.number), None)
+                    self._labelled.pop((watch.name, issue.number), None)
+                return
+            if issue.state != "open":
+                return
+            self._own[(watch.name, issue.number)] = claim.holder.worker
+            if slot is None or not slot.available or slot.busy or slot.auth_error:
+                return
+            if claim.state is ClaimState.PAUSED:
+                if self._limited(slot, self.clock.now()):
+                    return
+                if claim.paused_until and claim.paused_until > self.clock.now():
+                    return
+                handle = watch.coordinator.resume(handle)
+            kind = RunKind.PULL_REQUEST if issue.is_pull_request else RunKind.CONTINUATION
+            self._start(watch, slot, handle, issue, new_input(context), kind)
+
+    def _finish_split(self, watch: RepositoryWatch, number: int) -> None:
+        """Close a split parent once every sub-issue is completed (F4.6)."""
+        parent = watch.host.issue(number)
+        self._known[(watch.name, number)] = parent
+        if parent.state != "open" or SPLIT_LABEL not in parent.labels:
+            return
+        children = watch.host.sub_issues(number)
+        if not split_finished(children):
+            return
+        pulls = {
+            child.number: pull
+            for child in children
+            if (pull := merged_pull(watch.host.comments(child.number)))
+        }
+        watch.host.comment(number, split_summary(children, pulls))
+        watch.host.close_issue(number)
+        watch.host.set_worker_label(number, None)
+        self._labelled.pop((watch.name, number), None)
+        log.info("%s#%d: every sub-issue is done, closed", watch.name, number)
+
+    # --- workers -------------------------------------------------------------------------------
+
+    def _serves(self, slot: WorkerSlot, issue: Issue) -> bool:
+        """Could serve it; a paused worker still can, so its issues queue, not go unserved."""
+        if not slot.available:
+            return False
+        for label in issue.labels:
+            if label.startswith("agent:") and label.removeprefix("agent:") != slot.agent:
+                return False
+            if label.startswith("needs:") and label.removeprefix("needs:") not in (
+                slot.tags | self.manager_tags
+            ):
+                return False
+        return True
+
+    def _idle(self, slot: WorkerSlot) -> bool:
+        return not slot.busy and slot.name not in self._own.values()
+
+    def _limited(self, slot: WorkerSlot, now: datetime) -> bool:
+        until = self.limits.limited_until(slot.account)
+        return until is not None and until > now
+
+    def _start(
+        self,
+        watch: RepositoryWatch,
+        slot: WorkerSlot,
+        handle: ClaimHandle,
+        issue: Issue,
+        comments: tuple[Comment, ...],
+        kind: RunKind,
+    ) -> None:
+        if self.stopping():
+            return
+        slot.busy = True
+        slot.worked = None
+        slot.models.clear()
+        slot.current = (watch.name, issue.number)
+        slot.issue_title = issue.title
+        slot.started_at = self.clock.now()
+        slot.branch = handle.claim.branch
+        slot.step = None
+        slot.merge_conflict = handle.claim.merge_conflict
+        self._own[(watch.name, issue.number)] = slot.name
+        self._labelled.pop((watch.name, issue.number), None)
+        log.info(
+            "%s#%d: %s run by %s on %s",
+            watch.name,
+            issue.number,
+            kind,
+            slot.name,
+            display_model(slot.observed_model or slot.model)
+            if (slot.observed_model or slot.model)
+            else "its default model",
+        )
+
+        started = self.clock.now()
+        finished = threading.Event()
+        key = (watch.name, issue.number)
+        self._jobs[key] = (slot.name, finished)
+
+        def job() -> None:
+            verdict = Verdict("failed", detail="the run crashed")
+            crashed = False
+            try:
+                verdict = self.run_issue(watch, slot, handle, issue, comments, kind)
+            except RepositorySuspended as suspended:
+                verdict = Verdict("suspended", detail=str(suspended))
+            except Exception:
+                # The claim stays held by this worker and is continued on the next tick.
+                log.exception("%s#%d: run crashed; the claim is kept", watch.name, issue.number)
+                crashed = True
+            finally:
+                try:
+                    self._record(
+                        watch, slot, issue, kind, "crashed" if crashed else verdict.kind, started
+                    )
+                finally:
+                    # A worker stays occupied through its last outward write. Otherwise a
+                    # second run could replace this job before removal has drained it.
+                    with self._lock:
+                        if crashed or verdict.kind == "suspended":
+                            pass
+                        elif verdict.kind == "paused":
+                            self.limits.set_limited(slot.account, verdict.until)
+                        elif verdict.kind == "blocked":
+                            pass  # Only this issue waits: the machine, not the account, is stuck.
+                        elif verdict.kind == "auth-blocked":
+                            for other in self.workers:
+                                if other.group == slot.group:
+                                    other.auth_error = verdict.detail
+                        else:
+                            self._own.pop((watch.name, issue.number), None)
+                        slot.busy = False
+                        slot.current = None
+                        slot.issue_title = None
+                        slot.started_at = None
+                        slot.branch = None
+                        slot.step = None
+                        slot.blocker = None
+                        self._jobs.pop(key, None)
+                    finished.set()
+                log.info(
+                    "%s#%d: %s by %s on %s %s",
+                    watch.name,
+                    issue.number,
+                    verdict.kind,
+                    slot.name,
+                    display_model(slot.observed_model or slot.model)
+                    if (slot.observed_model or slot.model)
+                    else "its default model",
+                    verdict.detail,
+                )
+
+        self.spawn(job)
+
+    def _record(
+        self,
+        watch: RepositoryWatch,
+        slot: WorkerSlot,
+        issue: Issue,
+        kind: RunKind,
+        verdict: str,
+        started: datetime,
+    ) -> None:
+        if verdict != "merged" and (
+            slot.worked is False
+            or (verdict in ("paused", "auth-blocked") and slot.worked is not True)
+        ):
+            return  # A quota-only probe keeps its transcript, not a work-history entry.
+        model = _model_of(slot) or "unknown model"
+        models = tuple(dict.fromkeys(display_model(name) for name in slot.models))
+        finished = self.clock.now()
+        try:
+            # In the claim, so every manager of the fleet counts the run the same way.
+            watch.require_access()
+            watch.coordinator.record_run(
+                issue.number,
+                RunEntry(
+                    self.manager_id,
+                    slot.name,
+                    slot.agent,
+                    model,
+                    kind.value,
+                    verdict,
+                    started,
+                    finished,
+                    active=True,
+                    models=models,
+                ),
+            )
+        except RepositorySuspended:
+            pass  # The local history is published after access returns.
+        except Exception:
+            log.exception(
+                "%s#%d: the run could not be recorded in its claim", watch.name, issue.number
+            )
+        if self.on_finished is None:
+            return
+        try:
+            self.on_finished(
+                RunRecord(
+                    repository=watch.name,
+                    issue=issue.number,
+                    worker=slot.name,
+                    agent=slot.agent,
+                    model=model,
+                    kind=kind.value,
+                    verdict=verdict,
+                    started=started,
+                    finished=finished,
+                    issue_started=started,
+                    manager=self.manager_id,
+                    active=True,
+                    models=models,
+                )
+            )
+        except Exception:
+            log.exception("%s#%d: the run could not be recorded", watch.name, issue.number)
+
+    def _label(self, watch: RepositoryWatch, number: int, label: str) -> None:
+        if self._labelled.get((watch.name, number)) != label:
+            watch.host.set_worker_label(number, label)
+            self._labelled[(watch.name, number)] = label
+
+    # --- reporting -----------------------------------------------------------------------------
+
+    def snapshot(self) -> list[dict[str, object]]:
+        with self._lock:
+            return [
+                {
+                    "worker": slot.name,
+                    "agent": slot.agent,
+                    "account": slot.account,
+                    "available": slot.available and not slot.auth_error,
+                    "reason": slot.auth_error or slot.reason,
+                    "busy": slot.busy,
+                    "current": f"{slot.current[0]}#{slot.current[1]}" if slot.current else None,
+                    "limitedUntil": self.limits.limited_until(slot.account),
+                }
+                for slot in self.workers
+            ]
