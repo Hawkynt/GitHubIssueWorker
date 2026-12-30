@@ -989,3 +989,18 @@ def test_a_worked_pull_request_is_marked_and_links_to_the_pull_request() -> None
 
 def test_the_issues_page_demo_shows_a_pull_request(client: TestClient) -> None:
     assert ">PR<" in client.get("/").text
+
+
+def test_the_size_of_a_bundle_is_set_for_all_and_for_one_repository(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    form = _settings_form(client)
+    form["defaults.bundle.max"] = "3"
+    client.post("/settings", data=form)
+    assert backend.config().defaults.bundle.max == 3
+    name = "acme/design-tokens"
+    for given, expected in (("2", 2), ("", None)):
+        client.post("/repositories/save", data={"repository": name, "bundle.max": given})
+        saved = next(r for r in backend.config().repositories if r.repository == name)
+        assert saved.bundle.max == expected
+    assert "Issues per run" in client.get("/repositories").text

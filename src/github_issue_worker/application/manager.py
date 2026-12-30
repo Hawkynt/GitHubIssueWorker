@@ -10,7 +10,6 @@ whose run was paused by a usage limit keeps its issue and continues it once the 
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass, field, replace
@@ -28,6 +27,7 @@ from github_issue_worker.application.merge_train import (
     pull_of,
 )
 from github_issue_worker.application.poller import PollResult, PollState
+from github_issue_worker.domain.bundle import Bundle, candidates, may_join
 from github_issue_worker.domain.claim import (
     Claim,
     ClaimState,
@@ -36,7 +36,7 @@ from github_issue_worker.domain.claim import (
     takeover_evidence,
 )
 from github_issue_worker.domain.conflict import OpenPull, below, repair_order, wants_repair
-from github_issue_worker.domain.issue import Actor, Comment, Issue
+from github_issue_worker.domain.issue import Actor, Comment, Issue, branch_name
 from github_issue_worker.domain.merge_train import HANDED_OVER, TRAIN_LABEL, TRAIN_STEP
 from github_issue_worker.domain.model_name import display_model
 from github_issue_worker.domain.pull_request import (
@@ -174,6 +174,8 @@ class RepositoryWatch:
 
     merge_train: bool = False
     """``mergeMethod`` is ``train`` or ``auto``: pull requests may wait at a merge train (F7.9)."""
+    max_bundle: int = 1
+    """How many issues one run may work together (F4.8); 1: each on its own."""
     base_branch: str | None = None
     """The configured base; a pull request into it is not stacked, whatever was merged from it."""
 
@@ -193,11 +195,6 @@ def _model_of(slot: WorkerSlot) -> str:
     """The model a worker runs, normalised; empty while nobody knows it yet."""
     known = slot.observed_model or slot.model
     return display_model(known) if known else ""
-
-
-def branch_name(issue: Issue) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", issue.title.lower()).strip("-")[:40].rstrip("-")
-    return f"issue/{issue.number}-{slug or 'work'}"
 
 
 @dataclass
@@ -258,6 +255,8 @@ class Manager:
     """Per repository, the serial number of the last issue it started; lower waited longer."""
     _passed: set[str] = field(default_factory=set, init=False)
     """Repositories that had a pass; one that had none yet may want work nobody has seen."""
+    _turns: dict[str, list[int]] = field(default_factory=dict, init=False)
+    """Per repository, everything its current pass considers, in queue order."""
     _serial: int = field(default=0, init=False)
     _rotation: int = field(default=0, init=False)
 
@@ -379,11 +378,12 @@ class Manager:
             self._backlog_listed.discard(watch.name)
         with self._lock:
             own = {number for (repo, number) in self._own if repo == watch.name}
-        candidates = (
+        considered = (
             touched | pending | own | self._at_train(watch) | self._new_conflicts(watch, result)
         )
         since = BACKLOG_SINCE if watch.process_backlog else state.watched_since or self.clock.now()
-        for number in self._in_turn(watch, candidates):
+        turns = self._turns[watch.name] = self._in_turn(watch, considered)
+        for number in turns:
             if self.stopping():
                 return
             try:
@@ -512,6 +512,10 @@ class Manager:
                 and stored.claim.step == WAIT_STEP
             ):
                 self._pending.setdefault(watch.name, set()).add(number)
+            if stored and stored.claim.leader is not None:
+                # Its leader takes it along; one whose leader does not know it is freed.
+                self._pending.setdefault(watch.name, set()).add(number)
+                continue
             if (
                 stored
                 and stored.claim.state.holds
@@ -547,6 +551,10 @@ class Manager:
             issue = self._issue(watch, number)
         stored = watch.store.read(number)
         claim = stored.claim if stored else None
+        if claim and claim.state is ClaimState.DONE and issue.state == "open":
+            # Reopened, or seen before whoever finished it closed it: only GitHub knows.
+            self._known.pop((watch.name, number), None)
+            issue = self._issue(watch, number)
 
         def trusted(actor: Actor) -> bool:
             return is_trusted(actor, watch.host.role(actor.login), self.trusted_users)
@@ -562,6 +570,10 @@ class Manager:
             self._untrusted_issues.add(issue_key)
 
         comments = tuple(watch.host.comments(number))
+        if claim and claim.companions:
+            # What is said on any issue of a bundle is said to its run.
+            said = [*comments, *(c for n in claim.companions for c in watch.host.comments(n))]
+            comments = tuple(sorted(said, key=lambda comment: comment.id))
         for comment in comments:
             comment_key = (watch.name, comment.id)
             if (
@@ -588,6 +600,21 @@ class Manager:
             now,
             watch.merge_train,
         )
+
+        if stored and claim and claim.leader is not None:
+            self._consider_companion(watch, ClaimHandle(stored.version, claim), context)
+            return
+        if (
+            stored
+            and claim
+            and claim.companions
+            and claim.step != TRAIN_STEP
+            and (issue.state == "closed" or SKIP_LABEL in issue.labels)
+            and watch.coordinator.policy.may_claim(claim, now)
+        ):
+            self._dissolve(watch, ClaimHandle(stored.version, claim))
+            stored = watch.store.read(number)
+            claim = stored.claim if stored else None
 
         if stored and claim and claim.state.holds and claim.holder.manager == self.manager_id:
             self._continue_own(watch, issue, ClaimHandle(stored.version, claim), context)
@@ -682,6 +709,7 @@ class Manager:
                     1
                     for number in watch.store.issues()
                     if (stored := watch.store.read(number)) is not None
+                    and stored.claim.leader is None  # a bundle counts as one
                     and not watch.coordinator.policy.may_claim(stored.claim, now)
                 )
                 >= watch.max_active_issues_per_repository
@@ -710,7 +738,93 @@ class Manager:
                     conflict.base_sha,
                     anew=answered or bool(new_input(context)),
                 )
-            self._start(watch, slot, handle, issue, new_input(context), kind)
+            comments = new_input(context)
+            if kind is RunKind.FIRST:
+                handle, said_there = self._gather(watch, slot, handle, context)
+                comments += said_there
+            self._start(watch, slot, handle, issue, comments, kind)
+
+    def _gather(
+        self, watch: RepositoryWatch, slot: WorkerSlot, handle: ClaimHandle, context: WorkContext
+    ) -> tuple[ClaimHandle, tuple[Comment, ...]]:
+        """Claim further queued issues for a run that starts on a new one (F4.8), and return what
+        was said on them. Whether they fit is for the understanding run to say."""
+        leader = context.issue
+        if watch.max_bundle < 2 or not may_join(leader):
+            return handle, ()
+        queued = self._pending.get(watch.name, set()) | set(self._turns.get(watch.name, ()))
+        known = [self._known.get((watch.name, n)) for n in self._in_turn(watch, queued)]
+        joined: list[int] = []
+        said: list[Comment] = []
+        try:
+            for issue in candidates(leader, [item for item in known if item is not None]):
+                if len(joined) + 1 >= watch.max_bundle:
+                    break
+                number = issue.number
+                if not self._serves(slot, issue) or watch.store.read(number) is not None:
+                    continue
+                comments = tuple(watch.host.comments(number))
+                there = replace(context, issue=issue, claim=None, comments=comments)
+                if pending_run(there) is not RunKind.FIRST:
+                    continue
+                holder = handle.claim.holder
+                taken = watch.coordinator.join(
+                    number, leader.number, holder, branch_name(issue), model=handle.claim.model
+                )
+                if taken is None:
+                    continue  # another manager was faster
+                joined.append(number)
+                said += new_input(there)
+                # Looked at once more, should the leader's claim not get to name it.
+                self._pending[watch.name].add(number)
+                self._labelled.pop((watch.name, number), None)
+        except (GitHubError, GhUnavailable, ClaimStoreError) as error:
+            log.warning("%s#%d: bundle cut short: %s", watch.name, leader.number, first_line(error))
+        if joined:
+            handle = watch.coordinator.set_bundle(handle, Bundle(leader.number, tuple(joined)))
+            listed = ", ".join(f"#{number}" for number in joined)
+            log.info("%s#%d: may be worked with %s", watch.name, leader.number, listed)
+        return handle, tuple(said)
+
+    def _consider_companion(
+        self, watch: RepositoryWatch, handle: ClaimHandle, context: WorkContext
+    ) -> None:
+        """An issue of a bundle is worked through its leader; what is said on it wakes that one."""
+        number, leader = handle.claim.issue, handle.claim.bundle
+        assert leader is not None
+        pending = self._pending[watch.name]
+        pending.discard(number)
+        lead = watch.store.read(leader.id)
+        if lead is not None and number in lead.claim.companions:
+            seen = lead.claim.consumed_through.comment
+            if any(seen is None or comment.id > seen for comment in new_input(context)):
+                pending.add(leader.id)
+            return
+        # A crash came between the claim of the issue and its leader's, or after its release.
+        if handle.claim.holder.manager == self.manager_id or watch.coordinator.policy.may_claim(
+            handle.claim, context.now
+        ):
+            self._free(watch, handle)
+
+    def _free(self, watch: RepositoryWatch, handle: ClaimHandle) -> None:
+        """Queue an issue of a bundle by itself, to be started like a new one."""
+        number = handle.claim.issue
+        try:
+            watch.coordinator.leave(handle, WAIT_STEP)
+        except ClaimLost:
+            return  # another manager was faster
+        self._labelled.pop((watch.name, number), None)
+        self._label(watch, number, "worker:queued")
+        self._pending[watch.name].add(number)
+
+    def _dissolve(self, watch: RepositoryWatch, handle: ClaimHandle) -> None:
+        """The leader is closed or skipped, so the others go on without it (F4.8)."""
+        bundle = handle.claim.bundle
+        assert bundle is not None
+        found = watch.coordinator.companions(handle.claim)
+        watch.coordinator.set_bundle(handle, bundle.without(bundle.issues))
+        for companion in found.values():
+            self._free(watch, companion)
 
     def _own_conflict(self, watch: RepositoryWatch, context: WorkContext) -> bool:
         """Whether the pull request the manager opened for the issue conflicts and nothing else
@@ -786,7 +900,11 @@ class Manager:
                 watch.host.comment(number, text)
             parked = issue.state == "open"
             watch.host.set_worker_label(number, "worker:needs-input" if parked else None)
+            for companion in watch.coordinator.companions(handle.claim):
+                watch.host.set_worker_label(companion, "worker:needs-input" if parked else None)
             watch.coordinator.release(handle, step="needs-input")
+            if handle.claim.companions and not parked:
+                self._pending[watch.name].add(number)  # the next pass frees the others
         except ClaimLost:
             log.info("%s#%d: another manager finishes it", watch.name, number)
 
@@ -942,7 +1060,8 @@ class Manager:
         self._pending[watch.name].discard(number)
         policy = watch.coordinator.policy
         watch.host.comment(number, takeover_evidence(stalled, policy.max_takeovers))
-        watch.host.set_worker_label(number, "worker:failed")
+        for item in (*stalled.companions, number):
+            watch.host.set_worker_label(item, "worker:failed")
         log.warning("%s#%d: failed after %d takeovers", watch.name, number, stalled.takeovers)
 
     def _continue_own(
@@ -1090,8 +1209,14 @@ class Manager:
                                     other.auth_error = verdict.detail
                         else:
                             self._own.pop((watch.name, issue.number), None)
+                            pending = self._pending.setdefault(watch.name, set())
                             if verdict.kind == "waiting":
-                                self._pending.setdefault(watch.name, set()).add(issue.number)
+                                pending.add(issue.number)
+                            # Those the run let go are queued; the rest still follow it. What
+                            # was known of them is from before the run closed or labelled them.
+                            pending.update(handle.claim.companions)
+                            for number in handle.claim.companions:
+                                self._known.pop((watch.name, number), None)
                         slot.busy = False
                         slot.current = None
                         slot.issue_title = None
