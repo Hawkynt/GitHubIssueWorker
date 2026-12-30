@@ -28,6 +28,8 @@ from github_issue_worker.configuration import (
     Configuration,
     DefaultsSettings,
     ModelColorsSettings,
+    OwnerSettings,
+    RepositoryOverrides,
     RepositorySettings,
     WorkerSettings,
 )
@@ -53,6 +55,7 @@ from github_issue_worker.ui.model import (
     ClaimView,
     IssueDetail,
     IssueView,
+    RepositoryView,
     Snapshot,
     WorkerView,
 )
@@ -63,6 +66,7 @@ from github_issue_worker.ui.model_colors import (
     lane_color,
     model_series,
 )
+from github_issue_worker.watch_list import is_covered, settings_for
 
 STYLE = """
 :root {
@@ -1691,6 +1695,13 @@ def cockpit_page(
 # --- repositories --------------------------------------------------------------------------------
 
 
+OVERRIDE_FIELDS = fields_of(RepositoryOverrides)
+OWNER_FIELDS = [
+    *(f for f in fields_of(OwnerSettings) if f.path == "except"),
+    *OVERRIDE_FIELDS,
+]
+
+
 def repositories_page(
     snapshot: Snapshot, config: Configuration, notice: str = "", problems: Iterable[str] = ()
 ) -> str:
@@ -1728,11 +1739,24 @@ def repositories_page(
         f"<button class=primary>Watch repository</button></form>{SUGGEST}",
         "Watch a repository",
     )
+    add_owner = _panel(
+        "Watch all repositories of an owner",
+        "Those you can push to, new ones too, without archived ones.",
+        '<form class=inline method=post action="/repositories/owner/add">'
+        "<label for=owner>Owner</label>"
+        '<input id=owner name="owner" placeholder="user or organisation" size=24 required '
+        "autocomplete=off><button class=primary>Watch owner</button></form>",
+        "Watch all repositories of an owner",
+    )
+    owners = "".join(_owner_panel(entry, config, watched) for entry in config.owners)
     panels = []
     for repository in watched:
         counts = ", ".join(f"{count} {name}" for name, count in sorted(repository.counts.items()))
         since = repository.watching_since
-        overrides = next(r for r in config.repositories if r.repository == repository.name)
+        own = next((r for r in config.named if r.repository == repository.name), None)
+        inherited = settings_for(
+            config.model_copy(update={"repositories": config.owners}), repository.name
+        )
         stop = (
             '<form method=post action="/repositories/remove">'
             f'<input type=hidden name="repository" value="{e(repository.name)}">'
@@ -1743,7 +1767,11 @@ def repositories_page(
                 _out(f"https://github.com/{repository.name}", e(repository.name)),
                 f"{'Watching since ' + e(when(since, snapshot.now)) if since else 'Not polled yet'}"
                 f"; {e(counts) or 'no active issues'}.",
-                _override_form(overrides, config.defaults),
+                _override_form(
+                    own or RepositorySettings(repository=repository.name),
+                    config.defaults,
+                    inherited if is_covered(config, repository.name) else None,
+                ),
                 repository.name,
                 stop,
             )
@@ -1758,7 +1786,8 @@ def repositories_page(
         "<h1>Repositories</h1>"
         "<p class=lede>New issues and comments in these repositories are worked. A repository "
         "is only added when your account can push to it.</p>"
-        f"{_notice(notice)}{_problems(problems)}{readouts}<div class=deck-grid>{add}{listed}</div>"
+        f"{_notice(notice)}{_problems(problems)}{readouts}<div class=deck-grid>"
+        f"{add}{add_owner}{owners}{listed}</div>"
     )
     return page(
         "Repositories",
@@ -1770,21 +1799,61 @@ def repositories_page(
     )
 
 
-def _override_form(repository: RepositorySettings, defaults: DefaultsSettings) -> str:
-    fields = [f for f in fields_of(RepositorySettings) if f.path != "repository"]
-    inputs = "".join(
-        _input(
-            field,
-            display(getattr(repository, _attr(RepositorySettings, field.path))),
-            placeholder=display(value_at(defaults, field.path)),
-            source="",
+def _override_inputs(
+    fields: Sequence[FormField],
+    entry: RepositoryOverrides,
+    defaults: DefaultsSettings,
+    inherited: RepositoryOverrides | None = None,
+) -> str:
+    """The fields of an entry; an empty one shows what applies instead."""
+
+    def fallback(path: str) -> str:
+        if path == "except":
+            return ""
+        return display(value_at(inherited, path) if inherited else None) or display(
+            value_at(defaults, path)
         )
+
+    return "".join(
+        _input(field, display(value_at(entry, field.path)), placeholder=fallback(field.path))
         for field in fields
     )
+
+
+def _owner_panel(
+    entry: OwnerSettings, config: Configuration, watched: Iterable[RepositoryView]
+) -> str:
+    only = config.model_copy(update={"repositories": [entry]})
+    count = sum(1 for repository in watched if is_covered(only, repository.name))
+    left_out = f", {len(entry.except_)} left out" if entry.except_ else ""
+    inputs = _override_inputs(OWNER_FIELDS, entry, config.defaults)
+    return _panel(
+        f"All repositories of {_out(f'https://github.com/{entry.owner}', e(entry.owner))}",
+        f"{count} watched{left_out}. New ones are found within 10 minutes.",
+        "<details><summary>Settings for all of them</summary>"
+        '<form method=post action="/repositories/owner/save">'
+        f'<input type=hidden name="owner" value="{e(entry.owner)}">'
+        "<p class=quiet>Empty fields use the defaults from Settings. A repository's own "
+        f"overrides go first.</p>{inputs}"
+        "<button class=primary>Save owner</button></form></details>",
+        f"All repositories of {entry.owner}",
+        '<form method=post action="/repositories/owner/remove">'
+        f'<input type=hidden name="owner" value="{e(entry.owner)}">'
+        "<button class=danger>Stop watching all</button></form>",
+    )
+
+
+def _override_form(
+    repository: RepositorySettings,
+    defaults: DefaultsSettings,
+    inherited: RepositorySettings | None = None,
+) -> str:
+    inputs = _override_inputs(OVERRIDE_FIELDS, repository, defaults, inherited)
+    source = "its owner's settings, then the defaults" if inherited else "the defaults"
     return (
         f'<details><summary>Overrides</summary><form method=post action="/repositories/save">'
         f'<input type=hidden name="repository" value="{e(repository.repository)}">'
-        f"<p class=quiet>Empty fields use the defaults from Settings.</p>{inputs}"
+        f"<p class=quiet>Empty fields use {source} from Settings.</p>{inputs}"
         "<button class=primary>Save overrides</button></form></details>"
     )
 

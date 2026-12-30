@@ -59,6 +59,7 @@ HELP: dict[str, str] = {
     "fleet.stopClaimingAt": "Usage share at which a worker takes no new issue.",
     "fleet.localHandOff": "On a usage limit, let an idle worker of this machine continue.",
     "fleet.handOffWhenPausedLongerThan": "Hand a paused issue to other machines after this.",
+    "except": "Names of repositories to leave out, without the owner.",
     "defaults.mode": "all: every trusted issue. labeled: only issues labelled worker.",
     "defaults.baseBranch": "Branch work starts from and merges into. Default: the repository's.",
     "defaults.mergeMethod": (
@@ -133,6 +134,8 @@ def fields_of(
         if path in SECRETS:
             kind: FieldKind = "secret"
             choices: tuple[str, ...] = ()
+        elif annotation is bool and optional:
+            kind, choices = "choice", ("true", "false")  # a checkbox could not say "unset"
         elif annotation is bool:
             kind, choices = "bool", ()
         elif annotation in (int, float):

@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from github_issue_worker.ports.github import GitHubApi, next_link
 
@@ -27,20 +27,26 @@ class Suggestions:
     items: tuple[str, ...] = ()
 
 
-def pushable_repositories(api: GitHubApi) -> tuple[str, ...]:
-    """Every repository the authenticated account can push to, as ``owner/name``."""
-    found: list[str] = []
+def _pushable(api: GitHubApi) -> Iterator[dict[str, Any]]:
     response = api.request("GET", "user/repos", params={"per_page": "100"})
     while True:
-        found += [
-            item["full_name"]
-            for item in response.body or []
-            if (item.get("permissions") or {}).get("push")
-        ]
+        for item in response.body or []:
+            if (item.get("permissions") or {}).get("push"):
+                yield item
         page = next_link(response.headers)
         if page is None:
-            return tuple(found)
+            return
         response = api.request("GET", page)
+
+
+def pushable_repositories(api: GitHubApi) -> tuple[str, ...]:
+    """Every repository the authenticated account can push to, as ``owner/name``."""
+    return tuple(item["full_name"] for item in _pushable(api))
+
+
+def writable_repositories(api: GitHubApi) -> tuple[str, ...]:
+    """Those of them that are not archived: what an owner's entry stands for (F1.7)."""
+    return tuple(item["full_name"] for item in _pushable(api) if not item.get("archived"))
 
 
 def suggest(

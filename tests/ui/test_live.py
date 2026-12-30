@@ -538,3 +538,75 @@ def test_given_pull_requests_off_then_only_issues_are_listed() -> None:
 
 def test_given_a_copilot_worker_when_named_in_the_ui_then_it_is_called_copilot() -> None:
     assert AGENT_NAMES["copilot"] == "Copilot"
+
+
+def test_given_unchanged_issues_when_the_claims_are_refreshed_then_they_are_not_listed_again(
+    tmp_path: Path,
+) -> None:
+    # F2.10: an open page costs nothing for a repository no poll found a change in.
+    from github_issue_worker.application.poller import PollState
+
+    backend, host, *_ = _issue_backend(tmp_path)
+    listed: list[bool] = []
+
+    def open_issues(*, pull_requests: bool = False) -> list[object]:
+        listed.append(pull_requests)
+        return []
+
+    host.open_issues = open_issues
+    state = PollState(issues_etag='"1"')
+    backend._runtime.state = SimpleNamespace(poll_state=lambda repository: state)
+    watch = backend._runtime.watches["o/r"]
+    watch.pull_requests = False
+    backend._refreshing = threading.Lock()
+    backend._listed = {}
+
+    def refresh() -> None:
+        backend._claims_at = 0.0
+        backend._refresh_claims()
+        with backend._refreshing:
+            pass
+
+    refresh()
+    refresh()
+    assert listed == [False]
+    state = PollState(issues_etag='"2"')
+    refresh()
+    assert listed == [False, False]
+    watch.pull_requests = True
+    refresh()
+    assert listed == [False, False, True]
+
+
+def test_given_a_listing_that_fails_when_refreshed_again_then_no_other_repository_stays_stale(
+    tmp_path: Path,
+) -> None:
+    from github_issue_worker.application.poller import PollState
+    from github_issue_worker.ports.github import GhUnavailable
+
+    backend, host, *_ = _issue_backend(tmp_path)
+    watch = backend._runtime.watches["o/r"]
+    watch.pull_requests = False
+    fresh = host.open_issues()
+    answers: list[list[object] | Exception] = [GhUnavailable("offline"), []]
+
+    def flaky() -> object:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    broken = SimpleNamespace(
+        store=watch.store, host=SimpleNamespace(open_issues=flaky), pull_requests=False
+    )
+    backend._runtime.watches["o/z"] = broken
+    backend._runtime.state = SimpleNamespace(poll_state=lambda repository: PollState())
+    backend._refreshing = threading.Lock()
+    backend._listed = {}
+    backend._open = {}
+    for _ in range(2):
+        backend._claims_at = 0.0
+        backend._refresh_claims()
+        with backend._refreshing:
+            pass
+    assert backend._open == {"o/r": fresh, "o/z": []}

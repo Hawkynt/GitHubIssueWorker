@@ -20,10 +20,17 @@ from github_issue_worker.application.accounts import AccountUsage, account_usage
 from github_issue_worker.application.coordinator import ClaimHandle
 from github_issue_worker.application.github_host import GitHubHost
 from github_issue_worker.application.history import RunRecord, fleet_records, merged_history
-from github_issue_worker.application.manager import Manager, WorkerSlot, first_line, transient
+from github_issue_worker.application.manager import (
+    Manager,
+    RepositoryWatch,
+    WorkerSlot,
+    first_line,
+    transient,
+)
 from github_issue_worker.application.repository_suggestions import (
     PushableRepositories,
     pushable_repositories,
+    writable_repositories,
 )
 from github_issue_worker.configuration import (
     ClaudeLocalInstallation,
@@ -51,6 +58,7 @@ from github_issue_worker.ui.model import (
     WorkerView,
     tail,
 )
+from github_issue_worker.watch_list import watch_list
 from github_issue_worker.wiring import Runtime
 
 log = logging.getLogger(__name__)
@@ -164,6 +172,8 @@ class RuntimeBackend:
         self._claims: tuple[ClaimView, ...] = ()
         self._checkpoints: dict[tuple[str, int], ClaimView] = {}
         self._open: dict[str, list[Issue]] = {}
+        self._listed: dict[str, tuple[object, list[Issue]]] = {}
+        """Per repository, its open issues and what the last poll had found when they were read."""
         self._history: list[RunRecord] = []
         self._fleet: list[RunRecord] = []
         self._history_at = 0.0
@@ -189,7 +199,7 @@ class RuntimeBackend:
                 self._runtime.state.poll_state(settings.repository).watched_since,
                 counts.get(settings.repository, {}),
             )
-            for settings in self._runtime.config.repositories
+            for settings in watch_list(self._runtime.config, self._runtime.owned)
         )
         return Snapshot(
             self._runtime.manager_id,
@@ -386,10 +396,8 @@ class RuntimeBackend:
                 self._claims = tuple(found)
                 worked = {(claim.repository, claim.issue) for claim in checkpoints.values()}
                 self._open = {
-                    name: open_work(
-                        watch.host,
-                        watch.pull_requests,
-                        {number for repository, number in worked if repository == name},
+                    name: self._open_work(
+                        name, watch, {number for repository, number in worked if repository == name}
                     )
                     for name, watch in list(self._runtime.watches.items())
                 }
@@ -405,6 +413,22 @@ class RuntimeBackend:
                 self._refreshing.release()
 
         threading.Thread(target=refresh, daemon=True).start()
+
+    def _open_work(self, name: str, watch: RepositoryWatch, claimed: set[int]) -> list[Issue]:
+        """The open work of a repository, listed again only after a poll found a change (F2.10)."""
+        state = self._runtime.state.poll_state(name)
+        seen = (
+            state.issues_since,
+            state.issues_etag,
+            watch.pull_requests and frozenset(claimed),
+        )
+        last = self._listed.get(name)
+        if last is None or last[0] != seen:
+            last = self._listed[name] = (
+                seen,
+                open_work(watch.host, watch.pull_requests, claimed),
+            )
+        return last[1]
 
     def config(self) -> Configuration:
         return self._runtime.config
@@ -432,6 +456,14 @@ class RuntimeBackend:
             raise ActionError(
                 f"{repository}: your account cannot push there, so it cannot be watched"
             )
+
+    def check_owner(self, owner: str) -> None:
+        try:
+            names = writable_repositories(self._runtime.api)
+        except (GitHubError, GhUnavailable) as error:
+            raise ActionError(f"{owner}: {error}") from None
+        if not any(name.partition("/")[0].casefold() == owner.casefold() for name in names):
+            raise ActionError(f"{owner}: has no repository your account can push to")
 
     def detect_workers(self) -> list[dict[str, object]]:
         return self._detect(self._runtime.home, self._runtime.config.manager.portable_roots)

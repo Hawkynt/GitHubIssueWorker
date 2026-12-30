@@ -20,8 +20,10 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
     PlainSerializer,
+    Tag,
     ValidationError,
     model_validator,
 )
@@ -66,6 +68,8 @@ Duration = Annotated[
 
 AgentKind = Literal["claude", "codex", "copilot", "antigravity", "opencode", "command", "remote"]
 RepositoryName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
+OwnerName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]+$")]
+BareRepositoryName = Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]+$")]
 
 
 class _Settings(BaseModel):
@@ -237,10 +241,9 @@ class DefaultsSettings(_Settings):
     split_issues: bool = True
 
 
-class RepositorySettings(_Settings):
-    """A watched repository. Every key but ``repository`` overrides the same key of ``defaults``."""
+class RepositoryOverrides(_Settings):
+    """The keys of ``defaults`` an entry of ``repositories`` may override."""
 
-    repository: RepositoryName
     issues: bool | None = None
     pull_requests: bool | None = None
     mode: Literal["all", "labeled"] | None = None
@@ -260,6 +263,35 @@ class RepositorySettings(_Settings):
     split_issues: bool | None = None
 
 
+class RepositorySettings(RepositoryOverrides):
+    """A watched repository. Every key but ``repository`` overrides the same key of ``defaults``."""
+
+    repository: RepositoryName
+
+
+class OwnerSettings(RepositoryOverrides):
+    """All repositories of an owner the account can push to, without archived ones (F1.7). Its other
+    keys apply to each of them; a repository's own entry goes before them."""
+
+    owner: OwnerName
+    except_: list[BareRepositoryName] = Field(default_factory=list, alias="except")
+
+
+_ENTRY_KINDS = ("repository", "owner")
+
+
+def _entry_kind(entry: object) -> str:
+    if isinstance(entry, OwnerSettings) or (isinstance(entry, dict) and "owner" in entry):
+        return "owner"
+    return "repository"
+
+
+WatchEntry = Annotated[
+    Annotated[RepositorySettings, Tag("repository")] | Annotated[OwnerSettings, Tag("owner")],
+    Discriminator(_entry_kind),
+]
+
+
 class Configuration(_Settings):
     """The whole configuration of one manager."""
 
@@ -272,7 +304,16 @@ class Configuration(_Settings):
     workers: list[WorkerSettings] = Field(default_factory=list)
     fleet: FleetSettings = Field(default_factory=FleetSettings)
     defaults: DefaultsSettings = Field(default_factory=DefaultsSettings)
-    repositories: list[RepositorySettings] = Field(default_factory=list)
+    repositories: list[WatchEntry] = Field(default_factory=list)
+
+    @property
+    def named(self) -> list[RepositorySettings]:
+        """The repositories with an entry of their own."""
+        return [entry for entry in self.repositories if isinstance(entry, RepositorySettings)]
+
+    @property
+    def owners(self) -> list[OwnerSettings]:
+        return [entry for entry in self.repositories if isinstance(entry, OwnerSettings)]
 
 
 class Problem(BaseModel):
@@ -293,6 +334,8 @@ class ConfigurationError(ValueError):
 
 
 def _json_path(location: tuple[int | str, ...]) -> str:
+    if location[0:1] == ("repositories",) and location[2:3] and location[2] in _ENTRY_KINDS:
+        location = location[:2] + location[3:]  # which kind of entry it is, not a key of the file
     path = ""
     for part in location:
         path += f"[{part}]" if isinstance(part, int) else (f".{part}" if path else part)
@@ -359,6 +402,18 @@ def _semantic_problems(config: Configuration) -> list[Problem]:
                     message="claudecodeportable serves claude, codex and antigravity workers only",
                 )
             )
+
+    owners: set[str] = set()
+    for index, entry in enumerate(config.repositories):
+        if isinstance(entry, OwnerSettings):
+            if entry.owner.casefold() in owners:
+                problems.append(
+                    Problem(
+                        path=f"repositories[{index}].owner",
+                        message=f"duplicate owner {entry.owner!r}",
+                    )
+                )
+            owners.add(entry.owner.casefold())
 
     if not _is_loopback(config.ui.bind) and not config.ui.token:
         problems.append(Problem(path="ui.token", message="a non-loopback ui.bind requires a token"))

@@ -260,6 +260,8 @@ class Manager:
     """While paused the manager polls and shows, but claims, labels and starts nothing; what it
     saw waits until it is resumed (F10.10). A run already going finishes."""
     refresh_workers: Callable[[], None] | None = None
+    refresh_repositories: Callable[[], None] | None = None
+    """Follows the owners whose repositories are all watched (F1.7)."""
     order: FleetOrder = "weight"
     places: tuple[QueuePlace, ...] = field(default=(), init=False)
     """The queue as the last pass left it, replaced as a whole, so the UI reads it unlocked."""
@@ -317,6 +319,7 @@ class Manager:
         with self._lock:
             if watch in self.repositories:
                 self.repositories.remove(watch)
+            self._adopted.discard(watch.name)
             for key in list(self._own):
                 if key[0] == watch.name:
                     del self._own[key]
@@ -369,6 +372,8 @@ class Manager:
             return
         if self.refresh_workers is not None:
             self.refresh_workers()
+        if self.refresh_repositories is not None:
+            self.refresh_repositories()
         watches = list(self.repositories)
         if watches:
             # Round robin: each pass starts one repository further, so none is always first.

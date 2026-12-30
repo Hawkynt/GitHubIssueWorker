@@ -7,7 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from github_issue_worker.configuration import Configuration, RepositorySettings, WorkerSettings
+from github_issue_worker.configuration import (
+    Configuration,
+    OwnerSettings,
+    RepositorySettings,
+    WorkerSettings,
+)
 from github_issue_worker.ui.app import create_app
 from github_issue_worker.ui.demo import DemoBackend
 from github_issue_worker.ui.pages import STYLE
@@ -90,6 +95,7 @@ def test_every_configuration_key_has_a_field_on_some_page(client: TestClient) ->
         "installation.profile",
     } <= worker
     assert schema_paths(RepositorySettings) - repository == set()
+    assert schema_paths(OwnerSettings) - repository == set()
     assert "accounts[0].name" in settings
     assert not any("maxConcurrentRuns" in name for name in settings)
 
@@ -152,11 +158,11 @@ def test_adding_a_repository_checks_push_access(client: TestClient, backend: Dem
         follow_redirects=False,
     )
     assert response.status_code == 303
-    assert "acme/new-thing" in {r.repository for r in backend.config().repositories}
+    assert "acme/new-thing" in {r.repository for r in backend.config().named}
 
     refused = client.post("/repositories/add", data={"repository": "someone-else/thing"})
     assert refused.status_code == 422 and "cannot push" in refused.text
-    assert "someone-else/thing" not in {r.repository for r in backend.config().repositories}
+    assert "someone-else/thing" not in {r.repository for r in backend.config().named}
 
 
 def test_the_add_box_suggests_owners_then_their_unwatched_repositories(
@@ -195,7 +201,7 @@ def test_a_suggested_repository_is_added_through_the_verified_add(
     picked = client.get("/repositories/suggest", params={"q": "hana-ito/"}).json()["items"][0]
     response = client.post("/repositories/add", data={"repository": picked}, follow_redirects=False)
     assert response.status_code == 303
-    assert picked in {r.repository for r in backend.config().repositories}
+    assert picked in {r.repository for r in backend.config().named}
     assert (
         picked not in client.get("/repositories/suggest", params={"q": "hana-ito/"}).json()["items"]
     )
@@ -213,10 +219,74 @@ def test_with_a_token_the_suggestions_need_it_too(client: TestClient, backend: D
 
 def test_repository_overrides_and_removal(client: TestClient, backend: DemoBackend) -> None:
     client.post("/repositories/save", data={"repository": "acme/design-tokens", "test": "npm test"})
-    saved = next(r for r in backend.config().repositories if r.repository == "acme/design-tokens")
+    saved = next(r for r in backend.config().named if r.repository == "acme/design-tokens")
     assert saved.test == "npm test" and saved.mode is None
     client.post("/repositories/remove", data={"repository": "acme/design-tokens"})
-    assert "acme/design-tokens" not in {r.repository for r in backend.config().repositories}
+    assert "acme/design-tokens" not in {r.repository for r in backend.config().named}
+
+
+def test_given_an_override_when_saved_then_untouched_switches_stay_unset(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    client.post("/repositories/save", data={"repository": "acme/design-tokens", "test": "npm test"})
+    saved = next(r for r in backend.config().named if r.repository == "acme/design-tokens")
+    assert saved.model_fields_set == {"repository", "test"}
+    client.post(
+        "/repositories/save",
+        data={"repository": "acme/design-tokens", "issues": "false", "processBacklog": "true"},
+    )
+    saved = next(r for r in backend.config().named if r.repository == "acme/design-tokens")
+    assert (saved.issues, saved.process_backlog, saved.split_issues) == (False, True, None)
+
+
+def test_given_an_unwatched_repository_when_overridden_then_it_is_not_added_unverified(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    before = backend.config()
+    client.post("/repositories/save", data={"repository": "someone-else/thing", "test": "x"})
+    assert backend.config() == before
+
+
+def test_an_owner_is_added_edited_and_removed(client: TestClient, backend: DemoBackend) -> None:
+    refused = client.post("/repositories/owner/add", data={"owner": "nobody"})
+    assert refused.status_code == 422 and "nobody" in refused.text
+    invalid = client.post("/repositories/owner/add", data={"owner": "not an owner"})
+    assert invalid.status_code == 422
+
+    for spelt in ("hana-ito", "Hana-Ito"):  # an owner has one entry
+        added = client.post(
+            "/repositories/owner/add", data={"owner": spelt}, follow_redirects=False
+        )
+        assert added.status_code == 303
+    assert [owner.owner for owner in backend.config().owners] == ["acme-labs", "hana-ito"]
+    assert "hana-ito/dotfiles" in {r.name for r in backend.snapshot().repositories}
+
+    client.post(
+        "/repositories/owner/save",
+        data={"owner": "hana-ito", "except": "dotfiles", "mode": "labeled"},
+    )
+    saved = backend.config().owners[1]
+    assert (saved.except_, saved.mode, saved.issues) == (["dotfiles"], "labeled", None)
+    assert "hana-ito/dotfiles" not in {r.name for r in backend.snapshot().repositories}
+    bad = client.post("/repositories/owner/save", data={"owner": "hana-ito", "except": "a/b"})
+    assert bad.status_code == 422 and "except" in bad.text
+
+    client.post("/repositories/owner/remove", data={"owner": "hana-ito"})
+    assert [owner.owner for owner in backend.config().owners] == ["acme-labs"]
+
+
+def test_a_repository_of_a_watched_owner_gets_its_own_entry_or_is_excepted(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    name = "acme-labs/edge-cache"
+    client.post("/repositories/save", data={"repository": name})
+    assert name not in {r.repository for r in backend.config().named}  # nothing to override
+    client.post("/repositories/save", data={"repository": name, "test": "make test"})
+    assert next(r for r in backend.config().named if r.repository == name).test == "make test"
+    client.post("/repositories/remove", data={"repository": name})
+    assert name not in {r.repository for r in backend.config().named}
+    assert "edge-cache" in backend.config().owners[0].except_
+    assert name not in {r.name for r in backend.snapshot().repositories}
 
 
 def test_workers_can_be_added_edited_paused_and_removed(
@@ -732,7 +802,7 @@ class RefusingBackend(DemoBackend):
 def test_given_the_backend_refuses_when_removing_then_the_reason_is_shown_and_it_stays() -> None:
     backend = RefusingBackend()
     client = TestClient(create_app(backend))
-    before = {r.repository for r in backend.config().repositories}
+    before = {r.repository for r in backend.config().named}
     name = sorted(before)[0]
 
     response = client.post(
@@ -745,7 +815,7 @@ def test_given_the_backend_refuses_when_removing_then_the_reason_is_shown_and_it
     assert response.status_code == 303
     assert response.headers["location"].startswith("/repositories?notice=")
     assert "Permission%20denied" in response.headers["location"]
-    assert {r.repository for r in backend.config().repositories} == before
+    assert {r.repository for r in backend.config().named} == before
 
 
 @pytest.mark.parametrize("path", ["/settings", "/repositories/add"])

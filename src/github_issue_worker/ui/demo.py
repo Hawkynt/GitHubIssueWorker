@@ -39,6 +39,7 @@ from github_issue_worker.ui.model import (
     WorkerView,
     tail,
 )
+from github_issue_worker.watch_list import watch_list
 
 NOW = datetime(2026, 10, 30, 14, 20, tzinfo=UTC)
 MANAGER = "office-pc-7f3a"
@@ -127,6 +128,7 @@ CONFIG = {
         {"repository": "acme/telemetry-gateway", "test": "pytest -q"},
         {"repository": "acme/billing-cli", "mode": "labeled"},
         {"repository": "acme/design-tokens"},
+        {"owner": "acme-labs", "except": ["prototype-search"], "mode": "labeled"},
     ],
 }
 
@@ -784,7 +786,7 @@ class DemoBackend:
     def snapshot(self) -> Snapshot:
         names = {worker.name for worker in self._config.workers}
         workers = tuple(w for w in self._workers if w.worker in names)
-        repos = {r.repository for r in self._config.repositories}
+        repos = {r.repository for r in watch_list(self._config, PUSHABLE)}
         return Snapshot(
             manager_id=MANAGER,
             now=NOW,
@@ -822,6 +824,10 @@ class DemoBackend:
             raise ActionError(
                 f"{repository}: your account cannot push there, so it cannot be watched"
             )
+
+    def check_owner(self, owner: str) -> None:
+        if not any(name.partition("/")[0] == owner.casefold() for name in PUSHABLE):
+            raise ActionError(f"{owner}: has no repository your account can push to")
 
     def pushable_repositories(self) -> tuple[str, ...]:
         return PUSHABLE

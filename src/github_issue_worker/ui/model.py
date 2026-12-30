@@ -181,6 +181,10 @@ class Backend(Protocol):
         """Raise `ActionError` unless the account can push to ``repository`` (F1.2)."""
         ...
 
+    def check_owner(self, owner: str) -> None:
+        """Raise `ActionError` unless the account can push to a repository of ``owner`` (F1.7)."""
+        ...
+
     def pushable_repositories(self) -> tuple[str, ...]:
         """The repositories the account can push to, for the add box (F14.16). Never waits on
         GitHub: what is known so far, possibly nothing."""
