@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 
+from github_issue_worker.domain.area import Area, areas_of
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.outcome import SubIssue
 from github_issue_worker.product import MARKER_PREFIX
@@ -41,8 +42,14 @@ def parent_of(issue: Issue) -> int | None:
     return int(match[1]) if match else None
 
 
-def inherited_labels(labels: Iterable[str]) -> list[str]:
-    return sorted(label for label in labels if label.startswith(INHERITED_PREFIXES))
+def inherited_labels(labels: Iterable[str], areas: Iterable[Area] = ()) -> list[str]:
+    """The labels a sub-issue takes over: routing, priority and the parent's areas (F3.12)."""
+    areas = tuple(areas)
+    return sorted(
+        label
+        for label in labels
+        if label.startswith(INHERITED_PREFIXES) or areas_of(areas, (label,))
+    )
 
 
 def missing_sub_issues(

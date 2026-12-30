@@ -29,6 +29,7 @@ from github_issue_worker.application.merge_train import (
     pull_of,
 )
 from github_issue_worker.application.poller import PollResult, PollState
+from github_issue_worker.domain.area import Area, areas_of
 from github_issue_worker.domain.claim import (
     Claim,
     ClaimState,
@@ -187,6 +188,8 @@ class RepositoryWatch:
     """``mergeMethod`` is ``train`` or ``auto``: pull requests may wait at a merge train (F7.9)."""
     base_branch: str | None = None
     """The configured base; a pull request into it is not stacked, whatever was merged from it."""
+    areas: tuple[Area, ...] = ()
+    """Labels that bring a preferred worker, a limit and instructions of their own (F3.12)."""
 
     def require_access(self) -> None:
         """Stop a running job before its next outward write, keeping its checkpoint."""
@@ -299,6 +302,9 @@ class Manager:
     """With ``fewest-issues``, everything that waits for a worker in this pass."""
     _full: set[str] = field(default_factory=set, init=False)
     """Repositories found at their limit of active issues in this pass."""
+    _full_areas: set[tuple[str, Area]] = field(default_factory=set, init=False)
+    """Areas found at their limit in this pass, so a long queue in one costs a single look at the
+    claims (F3.12)."""
     _open_counts: dict[str, int] = field(default_factory=dict, init=False)
     _counted: set[str] = field(default_factory=set, init=False)
     """Repositories whose open-issue count still holds: no issue changed since."""
@@ -379,6 +385,7 @@ class Manager:
         self._counted -= self._recount
         self._recount.clear()
         self._full.clear()
+        self._full_areas.clear()
         if self.order == "fewest-issues":
             self._start_waiting(watches)
         for watch in watches:
@@ -416,7 +423,12 @@ class Manager:
             with self._lock:
                 now = self.clock.now()
                 free = {slot.name for slot in self._free(self.workers, now)}
-                able = [o for o in offers if any(slot.name in free for slot in o.eligible)]
+                able = [
+                    o
+                    for o in offers
+                    if any(slot.name in free for slot in o.eligible)
+                    and not self._in_full_area(o.watch, o.item.issue)
+                ]
                 if not able:
                     break
                 first = _by_urgency(able, now)[0]
@@ -821,26 +833,32 @@ class Manager:
             self._offer(watch, context, kind, repair, eligible, label=not at_train)
             return
 
+        if self._in_full_area(watch, issue):
+            self._hold_back(watch, number, label=not at_train)
+            return
+
         with self._lock:
             free = self._free(eligible, now)
             if not free or (self.order == "weight" and not self._turn(watch, free)):
                 self._wait(watch, number, eligible, label=not at_train)
                 return
-            if (
-                sum(
-                    1
-                    for number in watch.store.issues()
-                    if (stored := watch.store.read(number)) is not None
-                    and not watch.coordinator.policy.may_claim(stored.claim, now)
-                )
-                >= watch.max_active_issues_per_repository
-            ):
+            active = [
+                other
+                for other in watch.store.issues()
+                if (held := watch.store.read(other)) is not None
+                and not watch.coordinator.policy.may_claim(held.claim, now)
+            ]
+            if len(active) >= watch.max_active_issues_per_repository:
                 self._full.add(watch.name)
-                self._pending[watch.name].add(number)
-                if not at_train:
-                    self._label(watch, number, "worker:queued")
+                self._hold_back(watch, number, label=not at_train)
                 return
-            slot = min(free, key=lambda candidate: candidate.priority)
+            areas = areas_of(watch.areas, issue.labels)
+            self._note_full_areas(watch, areas, active)
+            if self._in_full_area(watch, issue):
+                self._hold_back(watch, number, label=not at_train)
+                return
+            preferred = {area.worker for area in areas}
+            slot = min(free, key=lambda one: (one.group not in preferred, one.priority))
             if self.stopping():
                 return
             self._serial += 1
@@ -864,6 +882,37 @@ class Manager:
                 self.poll_states.get(watch.name, PollState()), waiting_since=now
             )
             self._start(watch, slot, handle, issue, new_input(context), kind)
+
+    def _hold_back(self, watch: RepositoryWatch, number: int, label: bool) -> None:
+        """Queue an issue that a limit keeps from starting; it competes for no worker."""
+        self._pending[watch.name].add(number)
+        if label:
+            self._label(watch, number, "worker:queued")
+
+    def _in_full_area(self, watch: RepositoryWatch, issue: Issue) -> bool:
+        return any(
+            (watch.name, area) in self._full_areas for area in areas_of(watch.areas, issue.labels)
+        )
+
+    def _note_full_areas(
+        self, watch: RepositoryWatch, areas: Iterable[Area], active: list[int]
+    ) -> None:
+        """Remember which of ``areas`` have their limit of ``active`` issues (F3.12)."""
+        for area in areas:
+            if area.max_active_issues is None:
+                continue
+            held = sum(area.has(self._labels_of(watch, number)) for number in active)
+            if held >= area.max_active_issues:
+                self._full_areas.add((watch.name, area))
+
+    def _labels_of(self, watch: RepositoryWatch, number: int) -> frozenset[str]:
+        """The labels of a claimed issue; none when it was deleted or moved away since."""
+        try:
+            return self._issue(watch, number).labels
+        except GitHubError as error:
+            if error.status in (404, 410):
+                return frozenset()
+            raise
 
     def _offer(
         self,

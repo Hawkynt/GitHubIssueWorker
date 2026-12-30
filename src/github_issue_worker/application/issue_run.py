@@ -17,6 +17,7 @@ from typing import Any, Literal
 from github_issue_worker.application.coordinator import ClaimHandle, ClaimLost, Coordinator
 from github_issue_worker.application.merge_train import Diagnosis, diagnose
 from github_issue_worker.application.prompt import build_prompt
+from github_issue_worker.domain.area import Area, areas_of
 from github_issue_worker.domain.claim import RunEntry
 from github_issue_worker.domain.commit_message import CommitGate, change_lines
 from github_issue_worker.domain.conflict import MAX_CONFLICT_ATTEMPTS, OpenPull
@@ -184,6 +185,8 @@ class RunSettings:
     create_missing_labels: bool = False
     """Triage may create a label the repository does not have (F4.2); off, they are dropped."""
     gate: CommitGate = field(default_factory=CommitGate)
+    areas: tuple[Area, ...] = ()
+    """The repository's areas; the brief carries those the issue belongs to (F3.12)."""
 
 
 class _Stop(Exception):
@@ -266,6 +269,8 @@ class IssueRun:
     ) -> Verdict:
         self._handle = handle
         self._issue = issue
+        self._labels = issue.labels
+        """The issue's labels, with those this run gave it."""
         self.conflict_changed(handle.claim.merge_conflict)
         self._consumed = max((comment.id for comment in comments), default=None)
         self._threads: tuple[ReviewThread, ...] = ()
@@ -624,6 +629,7 @@ class IssueRun:
                 chosen.append(label)
         if chosen:
             self._fenced(partial(self.host.add_labels, issue.number, chosen))
+            self._labels |= frozenset(chosen)
 
     def _understand(
         self,
@@ -722,6 +728,7 @@ class IssueRun:
             may_split=may_split,
             open_pulls=self._open_pulls,
             may_wait=may_wait,
+            areas=areas_of(self.settings.areas, self._labels),
         )
         report = self.agent(
             AgentRun(
@@ -1142,7 +1149,7 @@ class IssueRun:
     def _create_sub_issues(self, issue: Issue, outcome: Outcome) -> None:
         """One queued sub-issue per part. Parts that already exist, from a run that crashed half
         way, are reused by title, so a retry creates no twin."""
-        labels = [*inherited_labels(issue.labels), "worker:queued"]
+        labels = [*inherited_labels(issue.labels, self.settings.areas), "worker:queued"]
         existing = self.host.sub_issues(issue.number)
         for part in missing_sub_issues(outcome.sub_issues, existing):
             body = sub_issue_body(issue.number, part)

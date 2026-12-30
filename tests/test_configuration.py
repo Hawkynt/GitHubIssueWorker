@@ -11,6 +11,7 @@ from github_issue_worker.configuration import (
     Configuration,
     ConfigurationError,
     default_path,
+    dump,
     load,
     parse,
     save,
@@ -480,3 +481,59 @@ def test_the_readme_configuration_table_documents_effort() -> None:
     text = README.read_text(encoding="utf-8")
     section = text[text.index("## ⚙️ Configuration") : text.index("## 🛡️ Security")]
     assert "| `workers[].effort` |" in section
+
+
+# --- areas (F3.12) -------------------------------------------------------------------------------
+
+
+def _areas(*areas: dict[str, object]) -> str:
+    return json.dumps(
+        {
+            "accounts": {"a": {}},
+            "workers": [{"name": "claude", "agent": "claude", "account": "a"}],
+            "repositories": [{"repository": "o/r", "areas": list(areas)}],
+        }
+    )
+
+
+def test_given_an_area_when_loaded_then_every_key_is_kept_and_saved_as_written() -> None:
+    area = {
+        "label": "area:ui",
+        "paths": ["src/ui/**"],
+        "worker": "claude",
+        "instructions": "Line one.\nLine two.",
+        "maxActiveIssues": 2,
+    }
+    config = parse(_areas(area))
+    (loaded,) = config.repositories[0].areas
+    assert (loaded.label, loaded.paths, loaded.worker) == ("area:ui", ["src/ui/**"], "claude")
+    assert (loaded.instructions, loaded.max_active_issues) == ("Line one.\nLine two.", 2)
+    assert json.loads(dump(config))["repositories"][0]["areas"] == [area]
+
+
+def test_given_no_areas_then_the_repository_has_none() -> None:
+    assert parse('{"repositories": [{"repository": "o/r"}]}').repositories[0].areas == []
+
+
+@pytest.mark.parametrize(
+    ("areas", "path"),
+    [
+        ([{"paths": ["src/**"]}], "label"),
+        ([{"label": ""}], "label"),
+        ([{"label": "area:ui", "maxActiveIssues": 0}], "maxActiveIssues"),
+        ([{"label": "area:ui", "worker": "nobody"}], "worker"),
+        ([{"label": "area:ui", "limit": 1}], "limit"),
+    ],
+)
+def test_given_an_invalid_area_then_it_is_refused_with_its_path(
+    areas: list[dict[str, object]], path: str
+) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        parse(_areas(*areas))
+    assert [p.path for p in caught.value.problems] == [f"repositories[0].areas[0].{path}"]
+
+
+def test_given_the_same_label_twice_in_other_case_then_the_second_area_is_refused() -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        parse(_areas({"label": "area:ui"}, {"label": "Area:UI"}))
+    assert [p.path for p in caught.value.problems] == ["repositories[0].areas[1].label"]

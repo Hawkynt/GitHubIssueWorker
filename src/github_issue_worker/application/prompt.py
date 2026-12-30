@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from github_issue_worker.domain.area import Area
 from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.work import RunKind
@@ -158,6 +159,33 @@ def _open_pulls(pulls: Iterable[OpenPull]) -> list[str]:
     return lines
 
 
+def _areas(areas: Iterable[Area]) -> list[str]:
+    """What the maintainer configured for the areas the issue belongs to (F3.12)."""
+    lines: list[str] = []
+    for area in areas:
+        if not area.paths and not area.instructions:
+            continue
+        lines += ["", f"### `{area.label}`"]
+        if area.paths:
+            globs = ", ".join(f"`{path}`" for path in area.paths)
+            lines += [
+                "",
+                f"This area lives in {globs}. Look there first, and change files elsewhere only "
+                "where the issue needs it.",
+            ]
+        if area.instructions:
+            lines += ["", area.instructions]
+    if not lines:
+        return []
+    return [
+        "",
+        "## Areas of the repository",
+        "",
+        "The maintainer set up what follows for the areas this issue belongs to. Follow it.",
+        *lines,
+    ]
+
+
 SPLIT = """\
 ## Splitting a large issue
 
@@ -184,6 +212,7 @@ def build_prompt(
     may_split: bool = False,
     open_pulls: Iterable[OpenPull] = (),
     may_wait: bool = False,
+    areas: Iterable[Area] = (),
 ) -> str:
     """``may_split`` offers the understanding run to split the issue into sub-issues (F4.6), and
     ``may_wait`` to put it off until one of ``open_pulls`` is closed (F4.7)."""
@@ -214,6 +243,7 @@ def build_prompt(
             "",
             understanding.strip(),
         ]
+    parts += _areas(areas)
     listed = _open_pulls(open_pulls)
     if listed:
         parts += [
