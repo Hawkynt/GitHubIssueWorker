@@ -1084,7 +1084,8 @@ left:
 - The quota is read from the agent, not learned from a refused run: `claude -p /usage` answers without
   a model call. Its weekly line for all models counts; an account without a five-hour limit has only
   that one. `codex app-server` answers `account/rateLimits/read`, also without a model call; the
-  window of seven days counts, whether or not there is a five-hour one. An agent that cannot tell
+  window of seven days counts, whether or not there is a five-hour one. `agy -p /usage` answers
+  without a turn; the week of the Gemini models counts. An agent that cannot tell
   leaves its account at `workers.min`.
 - `stopClaimingAt` does not hold a paced account back in its weekly window.
 
@@ -1899,6 +1900,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [ ] 🟧 **F13.12** The weekly quota of a `codex` account is read from Codex: `account/rateLimits/read`
   of `codex app-server`, tested against captured output, with and without a five-hour limit.
 - [x] 🟧 **F13.13** The UI and `status` show a paced account's weekly use and its number of workers.
+- [x] 🟧 **F13.14** The weekly quota of an `antigravity` account is read from `agy -p /usage`, the group of
+  the Gemini models, tested against captured output.
 
 ### F14 — Local UI
 
