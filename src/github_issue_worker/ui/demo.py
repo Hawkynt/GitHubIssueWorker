@@ -126,7 +126,19 @@ CONFIG = {
     "defaults": {"mergeMethod": "squash", "checksTimeout": "01:00:00"},
     "repositories": [
         {"repository": "acme/telemetry-gateway", "test": "pytest -q"},
-        {"repository": "acme/billing-cli", "mode": "labeled"},
+        {
+            "repository": "acme/billing-cli",
+            "mode": "labeled",
+            "areas": [
+                {
+                    "label": "area:invoices",
+                    "paths": ["src/invoices/**", "tests/invoices/**"],
+                    "worker": "claude",
+                    "instructions": "Amounts are integers in cents. Never round before the total.",
+                    "maxActiveIssues": 1,
+                }
+            ],
+        },
         {"repository": "acme/design-tokens"},
     ],
 }

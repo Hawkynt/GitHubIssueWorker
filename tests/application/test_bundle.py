@@ -94,7 +94,7 @@ class BundleFixture(Fixture):
             sessions={},
             clock=self.clock,
             sleep=lambda seconds: self.clock.advance(timedelta(seconds=seconds)),
-            settings=RunSettings(worker=worker.name, merge_method=self.method),
+            settings=RunSettings(worker=worker.name, merge_method=self.method, areas=watch.areas),
             trusted=lambda login: True,
         ).run(handle, item, comments, kind)
 

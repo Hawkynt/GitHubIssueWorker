@@ -16,11 +16,19 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from github_issue_worker.configuration import ModelColorsSettings, _format_duration
+from github_issue_worker.configuration import (
+    AreaSettings,
+    ModelColorsSettings,
+    RepositorySettings,
+    _format_duration,
+)
 
-FieldKind = Literal["bool", "number", "text", "duration", "choice", "list", "secret", "env"]
+FieldKind = Literal[
+    "bool", "number", "text", "duration", "choice", "list", "secret", "env", "lines"
+]
 
 SECRETS = frozenset({"ui.token"})
+MULTILINE = frozenset({"instructions"})
 ACRONYMS = {"Ci": "CI", "ci": "CI", "usd": "USD", "gb": "GB"}
 
 LABELS = {"bundle.max": "Issues per run", "defaults.bundle.max": "Issues per run"}
@@ -99,6 +107,11 @@ HELP: dict[str, str] = {
     "defaults.forbiddenWords": "Words commit messages must not contain, as regular expressions.",
     "defaults.maxProseLines": "Body lines a commit may have besides + - * # ! change lines.",
     "defaults.splitIssues": "Let a large issue with independent parts become parallel sub-issues.",
+    "areas.label": "Issues and pull requests with this label belong to the area.",
+    "areas.paths": "Globs of the files the area lives in, separated by commas; told to the agent.",
+    "areas.worker": "Takes the area's issues when it is free; otherwise another worker does.",
+    "areas.instructions": "Added to the brief of every run in the area.",
+    "areas.maxActiveIssues": "Issues of the area at once, across all machines. Empty: no limit.",
     "defaults.bundle.max": "Issues one run may work together when they fit. 1: each on its own.",
 }
 
@@ -151,6 +164,11 @@ def fields_of(
         if path in SECRETS:
             kind: FieldKind = "secret"
             choices: tuple[str, ...] = ()
+        elif path in MULTILINE:
+            kind, choices = "lines", ()
+        elif annotation is bool and optional:
+            # A checkbox cannot say "not set": saving would switch the repository's default off.
+            kind, choices = "choice", ("true", "false")
         elif annotation is bool:
             kind, choices = "bool", ()
         elif annotation in (int, float):
@@ -230,7 +248,7 @@ def _convert(field: FormField, raw: str | None) -> Any:
         return pairs
     if not text:
         return None
-    return text
+    return text.replace("\r\n", "\n") if field.kind == "lines" else text
 
 
 def apply_form(
@@ -257,6 +275,33 @@ def apply_form(
             continue
         _put(result, field.path, value)
     return result
+
+
+REPOSITORY_FIELDS = [
+    f for f in fields_of(RepositorySettings, skip=frozenset({"repository", "areas"}))
+]
+AREA_FIELDS = fields_of(AreaSettings)
+BLANK_AREA = AreaSettings.model_construct(label="")
+
+
+def area_name(index: int, key: str) -> str:
+    """The form field's name of ``key`` in the area at ``index``."""
+    return f"areas[{index}].{key}"
+
+
+def areas_from(form: Mapping[str, str]) -> list[dict[str, Any]] | None:
+    """The submitted areas without those removed or left blank; None when the form has none."""
+    if area_name(0, "label") not in form:
+        return None
+    areas = []
+    index = 0
+    while area_name(index, "label") in form:
+        row = {field.path: form.get(area_name(index, field.path), "") for field in AREA_FIELDS}
+        if area_name(index, "remove") not in form and any(value.strip() for value in row.values()):
+            area = apply_form({}, AREA_FIELDS, row, BLANK_AREA, BLANK_AREA)
+            areas.append({"label": "", **area})
+        index += 1
+    return areas
 
 
 def _copy(data: dict[str, Any]) -> dict[str, Any]:

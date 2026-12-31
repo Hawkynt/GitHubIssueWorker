@@ -55,6 +55,7 @@ from github_issue_worker.configuration import (
     load,
     save,
 )
+from github_issue_worker.domain.area import Area
 from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.claim import ClaimPolicy, RunEntry
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate
@@ -122,6 +123,7 @@ class RepositoryRun:
     max_prose_lines: int = 2
     split_issues: bool = True
     create_missing_labels: bool = False
+    areas: tuple[Area, ...] = ()
     max_bundle: int = 1
 
     @property
@@ -154,6 +156,16 @@ def repository_run(config: Configuration, repository: RepositorySettings) -> Rep
         max_prose_lines=int(pick("max_prose_lines")),  # type: ignore[call-overload]
         split_issues=bool(pick("split_issues")),
         create_missing_labels=bool(pick("create_missing_labels")),
+        areas=tuple(
+            Area(
+                area.label,
+                paths=tuple(area.paths),
+                worker=area.worker,
+                instructions=(area.instructions or "").strip(),
+                max_active_issues=area.max_active_issues,
+            )
+            for area in repository.areas
+        ),
         max_bundle=repository.bundle.max or defaults.bundle.max,
     )
 
@@ -405,6 +417,7 @@ class Runtime:
                 merge_train=run.merge_train,
                 max_bundle=run.max_bundle,
                 base_branch=run.base_branch,
+                areas=run.areas,
                 max_active_issues_per_repository=(
                     settings.max_active_issues_per_repository
                     if settings.max_active_issues_per_repository is not None
@@ -473,6 +486,7 @@ class Runtime:
                 gate=run.gate,
                 split_issues=run.split_issues,
                 create_missing_labels=run.create_missing_labels,
+                areas=run.areas,
             ),
             progress=lambda step: setattr(slot, "step", step),
             conflict_changed=lambda conflict: setattr(slot, "merge_conflict", conflict),
@@ -743,6 +757,7 @@ class Runtime:
                 run = repository_run(config, settings)
                 watch.settings = run
                 watch.merge_train, watch.base_branch = run.merge_train, run.base_branch
+                watch.areas = run.areas
                 watch.max_bundle = run.max_bundle
                 watch.mode = settings.mode or config.defaults.mode
                 watch.issues = _switch(settings.issues, config.defaults.issues)

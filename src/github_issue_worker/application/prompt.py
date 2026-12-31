@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from github_issue_worker.domain.area import Area
 from github_issue_worker.domain.bundle import own_labels
 from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
@@ -197,6 +198,33 @@ def _open_pulls(pulls: Iterable[OpenPull]) -> list[str]:
     return lines
 
 
+def _areas(areas: Iterable[Area]) -> list[str]:
+    """What the maintainer configured for the areas of the run's issues (F3.12)."""
+    lines: list[str] = []
+    for area in areas:
+        if not area.paths and not area.instructions:
+            continue
+        lines += ["", f"### `{area.label}`"]
+        if area.paths:
+            globs = ", ".join(f"`{path}`" for path in area.paths)
+            lines += [
+                "",
+                f"This area lives in {globs}. Look there first, and change files elsewhere only "
+                "where the issue needs it.",
+            ]
+        if area.instructions:
+            lines += ["", area.instructions]
+    if not lines:
+        return []
+    return [
+        "",
+        "## Areas of the repository",
+        "",
+        "The maintainer set up what follows for the areas this run belongs to. Follow it.",
+        *lines,
+    ]
+
+
 def _candidate_labels(candidates: list[Companion], choices: Iterable[str]) -> str:
     """How the candidates without a label get theirs (F4.1)."""
     bare = [other.issue.number for other in candidates if not own_labels(other.issue)]
@@ -236,6 +264,7 @@ def build_prompt(
     may_split: bool = False,
     open_pulls: Iterable[OpenPull] = (),
     may_wait: bool = False,
+    areas: Iterable[Area] = (),
     companions: Iterable[Companion] = (),
     bundle_labels: Iterable[str] = (),
 ) -> str:
@@ -284,6 +313,7 @@ def build_prompt(
             ]
             if other.understanding and phase != "understand":
                 parts += ["", "Agreed understanding:", "", other.understanding.strip()]
+    parts += _areas(areas)
     listed = _open_pulls(open_pulls)
     if listed:
         parts += [

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from github_issue_worker.configuration import (
     AccountSettings,
+    AreaSettings,
     Configuration,
     RepositorySettings,
     WorkerSettings,
@@ -96,7 +97,8 @@ def test_every_configuration_key_has_a_field_on_some_page(client: TestClient) ->
         "installation.root",
         "installation.profile",
     } <= worker
-    assert schema_paths(RepositorySettings) - repository == set()
+    assert schema_paths(RepositorySettings) - {"areas"} - repository == set()
+    assert {f"areas[0].{path}" for path in schema_paths(AreaSettings)} <= repository
     assert "accounts[0].name" in settings
     assert {f"accounts[0].{path}" for path in schema_paths(AccountSettings)} <= settings
     assert not any("maxConcurrentRuns" in name for name in settings)
@@ -225,6 +227,80 @@ def test_repository_overrides_and_removal(client: TestClient, backend: DemoBacke
     assert saved.test == "npm test" and saved.mode is None
     client.post("/repositories/remove", data={"repository": "acme/design-tokens"})
     assert "acme/design-tokens" not in {r.repository for r in backend.config().repositories}
+
+
+def test_given_unset_switches_when_overrides_are_saved_then_the_defaults_still_apply(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    html = client.get("/repositories").text
+    assert '<option value="" selected>default (true)</option>' in html
+    # What a browser sends for a form nobody touched but for one field.
+    untouched = {"issues": "", "pullRequests": "", "splitIssues": "false", "test": "npm test"}
+    client.post("/repositories/save", data={"repository": "acme/design-tokens", **untouched})
+    saved = next(r for r in backend.config().repositories if r.repository == "acme/design-tokens")
+    assert (saved.issues, saved.pull_requests, saved.split_issues) == (None, None, False)
+    client.post("/repositories/save", data={"repository": "acme/design-tokens", "splitIssues": ""})
+    saved = next(r for r in backend.config().repositories if r.repository == "acme/design-tokens")
+    assert saved.split_issues is None and saved.issues is None
+
+
+def _area_form(**fields: str) -> dict[str, str]:
+    return {"repository": "acme/design-tokens", **{f"areas[0].{k}": v for k, v in fields.items()}}
+
+
+def _areas_of(backend: DemoBackend, name: str = "acme/design-tokens") -> list[AreaSettings]:
+    return next(r.areas for r in backend.config().repositories if r.repository == name)
+
+
+def test_an_area_can_be_added_edited_and_removed(client: TestClient, backend: DemoBackend) -> None:
+    client.post(
+        "/repositories/save",
+        data=_area_form(
+            label=" area:ui ",
+            paths="src/ui/**, docs/*",
+            worker="claude",
+            instructions="One.\r\nTwo.",
+            maxActiveIssues="2",
+        )
+        | {"areas[1].label": "", "areas[1].instructions": ""},
+    )
+    (area,) = _areas_of(backend)
+    assert (area.label, area.paths, area.worker) == ("area:ui", ["src/ui/**", "docs/*"], "claude")
+    assert (area.instructions, area.max_active_issues) == ("One.\nTwo.", 2)
+    html = client.get("/repositories").text
+    assert ">One.\nTwo.</textarea>" in html and 'name="areas[1].label"' in html
+
+    client.post("/repositories/save", data=_area_form(label="area:ui"))
+    (area,) = _areas_of(backend)
+    assert area.model_dump(exclude_unset=True) == {"label": "area:ui"}
+
+    client.post("/repositories/save", data={"repository": "acme/design-tokens", "test": "x"})
+    assert len(_areas_of(backend)) == 1  # a form without the areas leaves them alone
+
+    client.post("/repositories/save", data=_area_form(label="area:ui", remove="true"))
+    assert _areas_of(backend) == []
+
+
+def test_an_area_without_a_label_is_refused_with_its_path(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    refused = client.post("/repositories/save", data=_area_form(label="", instructions="Hi."))
+    assert refused.status_code == 422
+    assert "repositories[2].areas[0].label" in refused.text
+    assert _areas_of(backend) == []
+
+
+def test_an_area_follows_its_preferred_worker_when_it_is_renamed_or_removed(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    client.post("/repositories/save", data=_area_form(label="area:ui", worker="copilot"))
+    form = {"name": "pilot", "agent": "copilot", "account": "github-copilot"}
+    renamed = client.post("/workers/copilot", data=form, follow_redirects=False)
+    assert renamed.status_code == 303
+    assert [area.worker for area in _areas_of(backend)] == ["pilot"]
+    removed = client.post("/workers/pilot/remove", follow_redirects=False)
+    assert removed.status_code == 303
+    assert [area.worker for area in _areas_of(backend)] == [None]
 
 
 def test_workers_can_be_added_edited_paused_and_removed(
