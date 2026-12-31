@@ -22,6 +22,7 @@ from github_issue_worker.adapters.agents.copilot import CopilotAdapter
 from github_issue_worker.adapters.disk import free_disk_gb
 from github_issue_worker.adapters.gh_api import GhApi
 from github_issue_worker.adapters.git_claims import GitClaimStore
+from github_issue_worker.adapters.git_presence import GitPresenceStore
 from github_issue_worker.adapters.history_evidence import HistoryEvidence
 from github_issue_worker.adapters.home import account_home
 from github_issue_worker.adapters.installations import EXECUTABLES, Unavailable, resolve
@@ -30,9 +31,10 @@ from github_issue_worker.adapters.process import run_invocation, terminate
 from github_issue_worker.adapters.state_store import JsonStateStore
 from github_issue_worker.adapters.verifier import Verifier
 from github_issue_worker.adapters.workspace import Workspace, WorkspaceError
+from github_issue_worker.application.account_sharing import AccountSharing
 from github_issue_worker.application.coordinator import ClaimHandle, Coordinator
 from github_issue_worker.application.disk_space import shortage
-from github_issue_worker.application.dry_run import DryRunClaims
+from github_issue_worker.application.dry_run import DryRunClaims, DryRunPresence
 from github_issue_worker.application.github_host import GitHubHost
 from github_issue_worker.application.history import HistoryStore, RunRecord
 from github_issue_worker.application.housekeeping import Housekeeping
@@ -57,6 +59,7 @@ from github_issue_worker.domain.claim import ClaimPolicy, RunEntry
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate
 from github_issue_worker.domain.issue import Actor, Comment, Issue
 from github_issue_worker.domain.model_name import display_model
+from github_issue_worker.domain.presence import AccountPresence
 from github_issue_worker.domain.quota import Pace, QuotaReading
 from github_issue_worker.domain.run_limit import RunCutOff, duration_text
 from github_issue_worker.domain.trust import is_trusted
@@ -72,6 +75,7 @@ from github_issue_worker.ports.agents import (
     RunReport,
 )
 from github_issue_worker.ports.claims import ClaimStore
+from github_issue_worker.ports.presence import PresenceStore
 from github_issue_worker.ports.repository import RepositoryHost
 
 log = logging.getLogger(__name__)
@@ -339,6 +343,7 @@ class Runtime:
     slots: list[WorkerSlot] = field(default_factory=list)
     configuration_lock: threading.RLock = field(default_factory=threading.RLock)
     _history_evidence: HistoryEvidence | None = field(default=None, init=False, repr=False)
+    _sharing: AccountSharing | None = field(default=None, init=False, repr=False)
     _auth_checked: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     _version_checked: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     probe: Callable[[WorkerSettings, Path], str] = worker_version
@@ -359,8 +364,11 @@ class Runtime:
             store: ClaimStore = GitClaimStore(
                 lambda: self.workspace.clone(name), home=self.home, push_url=remote_url(name)
             )
+            presence: PresenceStore = GitPresenceStore(
+                lambda: self.workspace.clone(name), home=self.home, push_url=remote_url(name)
+            )
             if self.dry_run:
-                store = DryRunClaims(store)
+                store, presence = DryRunClaims(store), DryRunPresence(presence)
             fleet = self.config.fleet
             coordinator = Coordinator(
                 store,
@@ -374,6 +382,7 @@ class Runtime:
                 host=host,
                 coordinator=coordinator,
                 store=store,
+                presence=presence,
                 mode=settings.mode or self.config.defaults.mode,
                 issues=_switch(settings.issues, self.config.defaults.issues),
                 pull_requests=_switch(settings.pull_requests, self.config.defaults.pull_requests),
@@ -531,13 +540,50 @@ class Runtime:
                 self._set_auth(worker, None)
 
     def refresh_workers(self) -> None:
-        """Before each pass: who is signed in, and how many workers each account runs."""
+        """Before each pass: who is signed in, and on which version."""
         self.refresh_auth()
+
+    def refresh_accounts(self, watches: list[RepositoryWatch]) -> None:
+        """How many workers each account runs, after hearing what the other managers run."""
+        self.sharing.refresh({w.name: w.presence for w in watches if w.presence is not None})
         self.pacer.refresh()
 
     @property
+    def sharing(self) -> AccountSharing:
+        if self._sharing is None:
+            self._sharing = AccountSharing(self.manager_id, self._account_presence, self.api.clock)
+        return self._sharing
+
+    def _account_presence(self) -> dict[str, AccountPresence]:
+        slots, paces = list(self.slots), self._paces()
+        accounts = {}
+        for account in dict.fromkeys([*paces, *(slot.account for slot in slots)]):
+            running = sum(1 for slot in slots if slot.busy and slot.account == account)
+            state = self.state.pace(account) if account in paces else None
+            accounts[account] = AccountPresence(
+                running=running,
+                maximum=paces[account].maximum if account in paces else None,
+                workers=state.workers if state else None,
+                reading=state.readings[-1] if state and state.readings else None,
+            )
+        return accounts
+
+    def worker_limit(self, account: str) -> int | None:
+        """How many workers of the account may run here: what the other managers leave."""
+        total = self.pacer.limit(account)
+        return None if total is None else self.sharing.room(account, total)
+
+    def reserve_worker(self, account: str) -> bool:
+        """Whether a paced account has a worker left when the other managers are asked now."""
+        return self.pacer.limit(account) is None or self.sharing.reserve(
+            account, lambda: self.pacer.limit(account) or 0
+        )
+
+    @property
     def pacer(self) -> Pacer:
-        return Pacer(self._paces, self._weekly_quota, self.state, self.api.clock)
+        return Pacer(
+            self._paces, self._weekly_quota, self.state, self.api.clock, self.sharing.others
+        )
 
     def _paces(self) -> dict[str, Pace]:
         return {
@@ -829,7 +875,9 @@ class Runtime:
             sweep=self._sweep,
             clean=lambda watch, issue, branch: self.workspace.remove(watch.name, issue, branch),
             refresh_workers=self.refresh_workers,
-            worker_limit=lambda account: self.pacer.limit(account),
+            refresh_accounts=self.refresh_accounts,
+            worker_limit=self.worker_limit,
+            reserve=self.reserve_worker,
             memory_low=self.memory_low,
             disk_shortage=self.disk_shortage,
             order=self.config.fleet.order,
