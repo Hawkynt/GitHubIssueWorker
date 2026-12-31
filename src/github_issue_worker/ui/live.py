@@ -352,6 +352,7 @@ class RuntimeBackend:
             if claim
             else False,
             agent_kind=slot.agent,
+            login_ends=slot.login_ends,
         )
 
     def _refresh_claims(self) -> None:
