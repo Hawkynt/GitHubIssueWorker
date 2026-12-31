@@ -56,6 +56,18 @@ def test_given_backlog_keys_on_an_owner_when_expanded_then_its_repositories_take
     assert (other.backlog_limit, other.backlog_labels) == (2, ["ready"])
 
 
+def test_given_a_bundle_size_on_an_owner_when_expanded_then_only_an_own_size_goes_before_it() -> (
+    None
+):
+    given = config(
+        {"owner": "Hawkynt", "bundle": {"max": 3}},
+        {"repository": "Hawkynt/a", "mode": "all"},
+        {"repository": "Hawkynt/b", "bundle": {"max": 1}},
+    )
+    found = watch_list(given, WRITABLE)
+    assert [settings.bundle.max for settings in found] == [3, 1, 3]
+
+
 def test_given_an_excepted_repository_with_its_own_entry_then_the_owners_keys_do_not_apply() -> (
     None
 ):

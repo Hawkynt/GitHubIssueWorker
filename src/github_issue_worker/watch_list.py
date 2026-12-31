@@ -6,6 +6,9 @@ Pure: what an owner has is read by the caller.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Any
+
+from pydantic import BaseModel
 
 from github_issue_worker.configuration import (
     Configuration,
@@ -34,16 +37,26 @@ def is_covered(config: Configuration, repository: str) -> bool:
     return _owner_of(config, repository) is not None
 
 
+def _first_set(own: Any, inherited: Any) -> Any:
+    """``own`` where it is set, else ``inherited``; key by key inside a group such as ``bundle``."""
+    if isinstance(own, BaseModel) and isinstance(inherited, BaseModel):
+        keys = type(own).model_fields
+        return own.model_copy(
+            update={key: _first_set(getattr(own, key), getattr(inherited, key)) for key in keys}
+        )
+    return inherited if own is None else own
+
+
 def settings_for(config: Configuration, repository: str) -> RepositorySettings:
     """The keys of ``repository``: its own entry's, then its owner's; the rest is unset."""
     own, owner = _own(config, repository), _owner_of(config, repository)
     if owner is None:
         return own or RepositorySettings(repository=repository)
     values = {}
-    for entry in (owner, own):
-        for key in RepositoryOverrides.model_fields:
-            if entry is not None and (value := getattr(entry, key)) is not None:
-                values[key] = value
+    for key in RepositoryOverrides.model_fields:
+        value = _first_set(getattr(own, key, None), getattr(owner, key))
+        if value is not None:
+            values[key] = value
     return RepositorySettings(repository=own.repository if own else repository, **values)
 
 
