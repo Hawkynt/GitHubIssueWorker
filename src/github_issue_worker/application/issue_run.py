@@ -7,7 +7,7 @@ fenced, the work verified and every commit passed the commit gate.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, MutableMapping
+from collections.abc import Callable, Collection, Iterable, MutableMapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -208,6 +208,8 @@ class Verdict:
     detail: str = ""
     companions: tuple[int, ...] = ()
     """The other issues of the bundle the run worked, as far as they were still in it (F4.11)."""
+    shipped: tuple[int, ...] = ()
+    """The issues it opened a pull request of their own for, which then left it (F4.10)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,10 +349,16 @@ class IssueRun:
         """What was said before such a question on an issue nobody has started on."""
         self._gone: set[int] = set()
         """Candidates this run let go: what was said on them is no longer its business."""
+        self._shipped: list[int] = []
+        """Those it opened a pull request of their own for (F4.10)."""
         verdict = self._concluded(issue, comments, kind)
         bundle = self._handle.claim.bundle
         agreed = bundle is not None and bundle.agreed
-        return replace(verdict, companions=tuple(self._companions) if agreed else ())
+        return replace(
+            verdict,
+            companions=tuple(self._companions) if agreed else (),
+            shipped=tuple(self._shipped),
+        )
 
     def _concluded(self, issue: Issue, comments: tuple[Comment, ...], kind: RunKind) -> Verdict:
         try:
@@ -764,10 +772,13 @@ class IssueRun:
         self._fenced(partial(self.host.comment, number, text))
         if number in self._companions:  # not labelled worker:skip just now
             # Until now the leader's claim counted what was read here; what came since is new.
-            before = self._handle.claim.consumed_through.comment
-            read = [comment.id for comment in self._given if comment.issue == number]
-            seen = max(read if before is None else [*read, before], default=None)
-            self._let_go([number], step, seen)
+            self._let_go([number], step, self._seen_on([number]))
+
+    def _seen_on(self, numbers: Collection[int]) -> int | None:
+        """The newest comment that this run or one before it read on these issues."""
+        before = self._handle.claim.consumed_through.comment
+        read = [comment.id for comment in self._given if comment.issue in numbers]
+        return max(read if before is None else [*read, before], default=None)
 
     def _leaving(self, outcome: Outcome) -> list[BundleAnswer]:
         """The issues of the bundle that the agent could not finish."""
@@ -909,14 +920,14 @@ class IssueRun:
         )
         self._handle = self.coordinator.fence(self._handle)
         step, label = (TRAIN_STEP, TRAIN_LABEL) if self._train else (SHIPPED_STEP, "worker:queued")
-        read = self._handle.claim.consumed_through.comment
-        consumed = max((n for n in (read, self._consumed) if n is not None), default=None)
+        consumed = self._seen_on(group)
         for number in group:
             self.host.set_worker_label(number, label)
             bundle = Bundle(first, tuple(rest) if number == first else (), agreed=number == first)
-            self.coordinator.ship(
-                self._companions.pop(number), bundle if rest else None, step, consumed
+            self.coordinator.leave(
+                self._companions.pop(number), step, consumed, bundle if rest else None
             )
+            self._shipped.append(number)
             self._others.pop(number)
             self._gone.add(number)
             log.info("%s#%d: shipped apart from #%d: %s", *self._where(number), pull.url)

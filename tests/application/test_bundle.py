@@ -975,6 +975,103 @@ def test_a_run_of_three_issues_adds_three_merges_and_its_time_and_cost_once(
     assert row.work_time == took and row.cost_usd == pytest.approx(1.5)
 
 
+def test_the_issues_left_after_one_left_the_bundle_are_shipped_apart(tmp_path: Path) -> None:
+    # F4.10 with F4.9: 2 cannot be done, its commit goes into no pull request.
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    commit = f.implement
+
+    def work(number: int) -> RunReport | None:
+        if not f.workspace.trees[number]:
+            commit(number)
+            return leaves(2)
+        take_out(f, number, 2)
+        return None
+
+    f.implement = work
+    f.three()
+    assert closes(f) == [["Closes #3"], ["Closes #1"]] and f.verified == 1
+    assert f.claim(2).step == "failed" and f.host.worker_label[2] == "worker:failed"
+    assert [(run.verdict, run.issues) for run in f.claim(3).runs] == [("handed-over", (1, 3))]
+
+
+def test_the_issues_that_go_on_without_the_first_are_shipped_apart(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i2="b", i3="c")
+    commit = f.implement
+    f.implement = lambda number: ASKS if number == 1 else commit(number)
+    f.three()
+    f.later()
+    assert f.runs_of("implement") == [1, 2] and closes(f) == [["Closes #3"], ["Closes #2"]]
+    assert f.claim(1).step == "needs-input"
+    assert {f.claim(n).step for n in (2, 3)} == {"train"}
+
+
+def test_issues_shipped_apart_count_as_merged_and_share_the_run(tmp_path: Path) -> None:
+    # F4.11 with F4.10: 2 leads a pull request with 3, both without a run of their own.
+    f = BundleFixture(tmp_path, method="train")
+    records: list[RunRecord] = []
+    f.manager.on_finished = records.append
+    f.apart(i1="a", i2="bc", i3="c")
+    commit = f.implement
+
+    def spend(number: int) -> None:
+        commit(number)
+        f.clock.advance(timedelta(minutes=30))
+        f.manager.workers[0].cost_usd = 1.5
+
+    f.implement = spend
+    f.three()
+    assert {(r.issue, r.verdict, r.issues) for r in records} == {
+        (n, "handed-over", (1, 2, 3)) for n in (1, 2, 3)
+    }
+    f.host.pulls = {
+        n: replace(pull, merged=True, state="closed", merge_sha="5a")
+        for n, pull in f.host.pulls.items()
+    }
+    f.later()
+    merges = [r for r in records if r.verdict == "merged"]
+    assert sorted(r.issue for r in merges) == [1, 2, 3]
+    row, total = statistics(f, merges)
+    assert total == 3 and (row.runs, row.merged) == (1, 3)
+    assert row.cost_usd == pytest.approx(1.5)
+
+
+def test_issues_shipped_apart_are_handed_over_whatever_becomes_of_the_first(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.apart(i1="a", i2="b", i3="c")
+    f.manager.stopping = lambda: f.runs_of("implement") == [1]
+    f.three()
+    runs = {n: [(run.verdict, run.issues) for run in f.claim(n).runs] for n in (1, 2, 3)}
+    assert runs == {
+        1: [("merged", (1, 2, 3))],
+        2: [("handed-over", (1, 2, 3))],
+        3: [("handed-over", (1, 2, 3))],
+    }
+
+
+def test_a_run_that_crashes_after_a_pull_request_counts_for_the_issue_shipped_with_it(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    create = f.host.create_pull_request
+
+    def fails(branch: str, base: str, title: str, body: str) -> PullRequest:
+        if "#3" in body:
+            raise GitHubError(502, "bad gateway")
+        return create(branch, base, title, body)
+
+    f.host.create_pull_request = fails  # type: ignore[method-assign]
+    f.three()
+    runs = {n: [(run.verdict, run.issues) for run in f.claim(n).runs] for n in (1, 2, 3)}
+    assert runs == {
+        1: [("crashed", (1, 3, 2))],
+        2: [("handed-over", (1, 3, 2))],
+        3: [("crashed", (1, 3, 2))],
+    }
+
+
 def test_only_the_issues_still_in_the_bundle_share_its_run(tmp_path: Path) -> None:
     f = BundleFixture(tmp_path)
     f.unfit = {2}

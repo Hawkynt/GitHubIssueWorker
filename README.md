@@ -512,8 +512,9 @@ one batch.
   they get `worker:train`, else `worker:queued` until a worker sees the pull request through.
 - A commit that names none of the issues, or commits that do not apply without the others, keep the
   whole bundle in one pull request. So does a pull request that is open already.
-- The finished run is recorded for every issue that was still in the bundle at its end. Its time and
-  cost are shared among them equally, so the cockpit counts three merged issues but one run.
+- The finished run is recorded for every issue that was still in the bundle at its end, and for those
+  it opened a pull request of their own for. Its time and cost are shared among them equally, so the
+  cockpit counts three merged issues but one run.
 
 The manager then hands the issue to its worker's agent with a fixed working contract, and checks
 the result itself instead of trusting the report. The contract, in order:
@@ -1564,8 +1565,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
   those with a file in common, also through a third issue, share one. Each separated issue has its
   claim released with its pull request open, and goes on from there without another agent run.
 - [x] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
-  them: the run is recorded in the claim of each issue still in the bundle at its end and in the
-  local history, and a merge by the train is credited to each. Merges and
+  them: the run is recorded in the claim of each issue still in the bundle at its end, or separated
+  by it (F4.10), and in the local history, and a merge by the train is credited to each. Merges and
   time to merge count per issue; runs, their hours and the flight log count the run once; its time
   and cost are shared equally. Candidates nobody agreed on yet are not counted.
 
