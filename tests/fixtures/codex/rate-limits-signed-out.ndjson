@@ -1,0 +1,3 @@
+{"id":0,"result":{"userAgent":"github-issue-worker/0.180.0 (Arch Linux Rolling Release; x86_64) unknown (github-issue-worker; 0)","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"method":"remoteControl/status/changed","params":{"status":"disabled","serverName":"machine","installationId":"00000000-0000-4000-8000-000000000000","environmentId":null},"emittedAtMs":1798666516624}
+{"error":{"code":-32600,"message":"codex account authentication required to read rate limits"},"id":1}
