@@ -19,6 +19,7 @@ from github_issue_worker.adapters.agents.claude import ClaudeAdapter, ClaudeLoca
 from github_issue_worker.adapters.agents.codex import CodexAdapter
 from github_issue_worker.adapters.agents.command import CommandAdapter
 from github_issue_worker.adapters.agents.copilot import CopilotAdapter
+from github_issue_worker.adapters.disk import free_disk_gb
 from github_issue_worker.adapters.gh_api import GhApi
 from github_issue_worker.adapters.git_claims import GitClaimStore
 from github_issue_worker.adapters.git_presence import GitPresenceStore
@@ -32,6 +33,7 @@ from github_issue_worker.adapters.verifier import Verifier
 from github_issue_worker.adapters.workspace import Workspace, WorkspaceError
 from github_issue_worker.application.account_sharing import AccountSharing
 from github_issue_worker.application.coordinator import ClaimHandle, Coordinator
+from github_issue_worker.application.disk_space import shortage
 from github_issue_worker.application.dry_run import DryRunClaims, DryRunPresence
 from github_issue_worker.application.github_host import GitHubHost
 from github_issue_worker.application.history import HistoryStore, RunRecord
@@ -53,6 +55,7 @@ from github_issue_worker.configuration import (
     load,
     save,
 )
+from github_issue_worker.domain.area import Area
 from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.claim import ClaimPolicy, RunEntry
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate
@@ -74,6 +77,7 @@ from github_issue_worker.ports.agents import (
     ObservableAgent,
     RunObservation,
     RunReport,
+    TokenUsage,
 )
 from github_issue_worker.ports.claims import ClaimStore
 from github_issue_worker.ports.presence import PresenceStore
@@ -120,6 +124,7 @@ class RepositoryRun:
     max_prose_lines: int = 2
     split_issues: bool = True
     create_missing_labels: bool = False
+    areas: tuple[Area, ...] = ()
     max_bundle: int = 1
 
     @property
@@ -152,6 +157,16 @@ def repository_run(config: Configuration, repository: RepositorySettings) -> Rep
         max_prose_lines=int(pick("max_prose_lines")),  # type: ignore[call-overload]
         split_issues=bool(pick("split_issues")),
         create_missing_labels=bool(pick("create_missing_labels")),
+        areas=tuple(
+            Area(
+                area.label,
+                paths=tuple(area.paths),
+                worker=area.worker,
+                instructions=(area.instructions or "").strip(),
+                max_active_issues=area.max_active_issues,
+            )
+            for area in repository.areas
+        ),
         max_bundle=repository.bundle.max or defaults.bundle.max,
     )
 
@@ -213,8 +228,10 @@ def execute(
     log: Path | None = None,
     name: str | None = None,
     on_observation: Callable[[RunObservation], None] | None = None,
+    on_usage: Callable[[TokenUsage], None] | None = None,
 ) -> RunReport:
-    """One agent run. Its output streams to ``log``; ``name`` lets the UI stop it (F14.4)."""
+    """One agent run. Its output streams to ``log``; ``name`` lets the UI stop it (F14.4).
+    ``on_usage`` is told what the run used, also when it was stopped."""
     report: RunReport | None = None
     stderr = ""
     observed_run = run
@@ -262,6 +279,8 @@ def execute(
         stderr = result.stderr
         # Read reported usage even on timeout or stop, before deciding the workflow's outcome.
         report = adapter.report(run, result.exit_code, result.stdout, result.stderr)
+        if on_usage is not None and report.usage is not None:
+            on_usage(report.usage)
         models.extend(model for model in report.models if model not in models)
         report = replace(report, models=tuple(models), worked=worked or report.did_work)
         if result.killed:
@@ -357,6 +376,8 @@ class Runtime:
     """Proves a worker's installation exists and says its version; replaceable in tests."""
     dry_run: bool = False
     """Write nothing outside the cache and log each write left out (F10.4)."""
+    free_disk: Callable[[], float] = lambda: float("inf")
+    """The free space, in GB, where the clones and worktrees are."""
     available_memory: Callable[[], float] = available_memory_gb
     """This machine's available memory in GB; replaceable in tests."""
     _memory_low: bool = field(default=False, init=False, repr=False)
@@ -401,6 +422,7 @@ class Runtime:
                 merge_train=run.merge_train,
                 max_bundle=run.max_bundle,
                 base_branch=run.base_branch,
+                areas=run.areas,
                 max_active_issues_per_repository=(
                     settings.max_active_issues_per_repository
                     if settings.max_active_issues_per_repository is not None
@@ -451,6 +473,7 @@ class Runtime:
                     log=self._new_log(slot, watch.name, issue.number),
                     name=slot.name,
                     on_observation=lambda observation: self._observe_signal(slot, observation),
+                    on_usage=lambda usage: self._add_cost(slot, usage),
                 ),
             ),
             verify=Verifier(
@@ -469,12 +492,19 @@ class Runtime:
                 gate=run.gate,
                 split_issues=run.split_issues,
                 create_missing_labels=run.create_missing_labels,
+                areas=run.areas,
             ),
             progress=lambda step: setattr(slot, "step", step),
             conflict_changed=lambda conflict: setattr(slot, "merge_conflict", conflict),
             blocked=lambda blocker: setattr(slot, "blocker", blocker),
             cancelled=watch.stopping.is_set,
+            disk_shortage=self.disk_shortage,
         ).run(handle, issue, comments, kind)
+
+    def disk_shortage(self) -> str:
+        """Why the disk has no room for a run right now (F10.13); empty while it has."""
+        needed = self.config.manager.min_free_disk_gb
+        return shortage(self.free_disk(), needed) if needed else ""
 
     def _new_log(self, slot: WorkerSlot, repository: str, issue: int) -> Path:
         """Each agent run's output gets its own file, kept for the issue's log page."""
@@ -502,6 +532,11 @@ class Runtime:
             ),
         )
         return report
+
+    def _add_cost(self, slot: WorkerSlot, usage: TokenUsage) -> None:
+        """An issue's run is several agent runs, each with a cost of its own."""
+        if usage.cost_usd is not None:
+            slot.cost_usd = (slot.cost_usd or 0.0) + usage.cost_usd
 
     def _observe_signal(self, slot: WorkerSlot, observation: RunObservation) -> None:
         slot.worked = slot.worked is True or observation.worked
@@ -733,6 +768,7 @@ class Runtime:
                 run = repository_run(config, settings)
                 watch.settings = run
                 watch.merge_train, watch.base_branch = run.merge_train, run.base_branch
+                watch.areas = run.areas
                 watch.max_bundle = run.max_bundle
                 watch.mode = settings.mode or config.defaults.mode
                 watch.issues = _switch(settings.issues, config.defaults.issues)
@@ -851,9 +887,14 @@ class Runtime:
                     record.finished,
                     active=record.active,
                     models=record.models,
+                    issues=record.issues,
+                    cost_usd=record.cost_usd,
                 ),
             )
         for issue, runs in entries.items():
+            stored = watch.store.read(issue) if busy else None
+            if stored is not None and stored.claim.leader in busy:
+                continue  # a write would take the claim from the run that works the bundle
             watch.coordinator.record_runs(issue, tuple(runs))
 
     @property
@@ -897,6 +938,7 @@ class Runtime:
             worker_limit=self.worker_limit,
             reserve=self.reserve_worker,
             memory_low=self.memory_low,
+            disk_shortage=self.disk_shortage,
             order=self.config.fleet.order,
             paused=self.state.paused,
         )
@@ -923,6 +965,7 @@ def build_runtime(
         workspace=Workspace(cache, remote_url, home, dry_run=dry_run),
         state_path=state_path,
         dry_run=dry_run,
+        free_disk=lambda: free_disk_gb(cache),
         log_root=dry_run_dir(cache) if dry_run else None,
     )
     runtime.sync_slots()

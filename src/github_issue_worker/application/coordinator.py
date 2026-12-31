@@ -102,10 +102,19 @@ class Coordinator:
         moved = self.policy.taken_over(claim, leader.holder, self.clock.now(), model=leader.model)
         return self._write(handle, moved.replace(step=f"with #{leader.issue}"))
 
-    def leave(self, handle: ClaimHandle, step: str) -> ClaimHandle:
-        """Release a companion that is no longer worked with its leader."""
+    def leave(
+        self,
+        handle: ClaimHandle,
+        step: str,
+        consumed: int | None = None,
+        bundle: Bundle | None = None,
+    ) -> ClaimHandle:
+        """Release a companion that is no longer worked with its leader; ``bundle`` is the one it
+        belongs to from now on."""
         return self.release(
-            ClaimHandle(handle.version, handle.claim.replace(bundle=None)), step=step
+            ClaimHandle(handle.version, handle.claim.replace(bundle=bundle)),
+            step=step,
+            consumed=consumed,
         )
 
     def ship(

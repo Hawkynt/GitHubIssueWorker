@@ -17,6 +17,7 @@ from typing import Any, Literal
 from github_issue_worker.application.coordinator import ClaimHandle, ClaimLost, Coordinator
 from github_issue_worker.application.merge_train import Diagnosis, diagnose, finish_companion
 from github_issue_worker.application.prompt import Companion, build_prompt
+from github_issue_worker.domain.area import Area, areas_of
 from github_issue_worker.domain.bundle import (
     Bundle,
     commit_problem,
@@ -31,7 +32,7 @@ from github_issue_worker.domain.conflict import MAX_CONFLICT_ATTEMPTS, OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.merge_train import HANDED_OVER, TRAIN_LABEL, TRAIN_STEP
 from github_issue_worker.domain.model_name import display_model
-from github_issue_worker.domain.outcome import Outcome, Question
+from github_issue_worker.domain.outcome import BundleAnswer, Outcome, Question
 from github_issue_worker.domain.pull_request import (
     FAILED_CONCLUSIONS,
     changes_requested_by,
@@ -148,6 +149,41 @@ def understanding_in(comments: list[Comment]) -> str | None:
     return None
 
 
+QUESTION_MARKER = f"{MARKER_PREFIX}question -->"
+_QUESTION_FOOTER = "Answer in a comment and the work continues."
+
+
+def _question_comment(summary: str, questions: Iterable[Question]) -> str:
+    lines = [summary, ""]
+    for number, question in enumerate(questions, start=1):
+        lines.append(f"**{number}. {question.text}**")
+        lines += [f"- {option}" for option in question.options]
+        if question.recommendation:
+            lines.append(f"\nRecommendation: {question.recommendation}")
+        lines.append("")
+    return "\n".join([*lines, _QUESTION_FOOTER, "", QUESTION_MARKER])
+
+
+def open_questions(comments: Iterable[Comment], consumed: int | None) -> list[Comment]:
+    """The questions a manager posted that no run has had an answer to yet, without their frame:
+    every run that ends reads the comments up to ``consumed``."""
+    return [
+        replace(
+            comment,
+            body=comment.body.partition(QUESTION_MARKER)[0].replace(_QUESTION_FOOTER, "").strip(),
+        )
+        for comment in comments
+        if QUESTION_MARKER in comment.body and (consumed is None or comment.id > consumed)
+    ]
+
+
+_LABEL_AT = {
+    WAIT_STEP: "worker:queued",
+    "needs-input": "worker:needs-input",
+    "failed": "worker:failed",
+}
+"""The label of an issue that left its bundle, by the step it is released at."""
+
 _REBASE = frozenset({"dirty", "behind"})
 _FAILED = frozenset({"failure", "timed_out", "cancelled", "action_required", "startup_failure"})
 _NOT_STARTED = ("job was not started", "spending limit", "billing")
@@ -170,6 +206,8 @@ class Verdict:
     kind: VerdictKind
     until: datetime | None = None
     detail: str = ""
+    companions: tuple[int, ...] = ()
+    """The other issues of the bundle the run worked, as far as they were still in it (F4.11)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +235,8 @@ class RunSettings:
     create_missing_labels: bool = False
     """Triage may create a label the repository does not have (F4.2); off, they are dropped."""
     gate: CommitGate = field(default_factory=CommitGate)
+    areas: tuple[Area, ...] = ()
+    """The repository's areas; the brief carries those the issue belongs to (F3.12)."""
 
 
 class _Stop(Exception):
@@ -273,14 +313,19 @@ class IssueRun:
     cancelled: Callable[[], bool] = lambda: False
     trusted: Callable[[str], bool] = lambda login: False
     """Whether a login's reviews on a pull request are input to act on (F2.4, F16.2)."""
+    disk_shortage: Callable[[], str] = lambda: ""
+    """The free and the needed space while the disk has too little (F10.13), else empty."""
 
     def run(
         self, handle: ClaimHandle, issue: Issue, comments: tuple[Comment, ...], kind: RunKind
     ) -> Verdict:
         self._handle = handle
         self._issue = issue
+        self._labels = issue.labels
+        """The issue's labels, with those this run gave it."""
         self.conflict_changed(handle.claim.merge_conflict)
         self._consumed = max((comment.id for comment in comments), default=None)
+        self._given = comments
         self._threads: tuple[ReviewThread, ...] = ()
         """The unresolved review threads this run answers (F16.8)."""
         self._review = ReviewState("")
@@ -296,8 +341,18 @@ class IssueRun:
         self._companions: dict[int, ClaimHandle] = {}
         """The issues worked together with this one, by their claims (F4.8)."""
         self._others: dict[int, Companion] = {}
+        self._asked: list[Comment] = []
+        """The questions the comments of this run answer (F4.9)."""
+        self._before: list[Comment] = []
+        """What was said before such a question on an issue nobody has started on."""
         self._gone: set[int] = set()
         """Candidates this run let go: what was said on them is no longer its business."""
+        verdict = self._concluded(issue, comments, kind)
+        bundle = self._handle.claim.bundle
+        agreed = bundle is not None and bundle.agreed
+        return replace(verdict, companions=tuple(self._companions) if agreed else ())
+
+    def _concluded(self, issue: Issue, comments: tuple[Comment, ...], kind: RunKind) -> Verdict:
         try:
             return self._run(issue, comments, kind)
         except RepositorySuspended as suspended:
@@ -356,7 +411,10 @@ class IssueRun:
 
         if kind in (RunKind.FIRST, RunKind.REOPEN):
             self._open_pulls = self._pulls_of_others(branch)
-        self._understanding = understanding_in(self.host.comments(issue.number))
+        said = self.host.comments(issue.number)
+        self._understanding = understanding_in(said)
+        if comments:
+            self._recall(issue, said, comments)
         if (
             self._understanding is None
             and self.settings.understand_first
@@ -429,8 +487,18 @@ class IssueRun:
                     label_choices = None
                 if outcome.kind == "blocked":
                     return self._blocked(issue, outcome)
+                leaving = self._leaving(outcome)
+                for answer in leaving:
+                    if not answer.questions and (held := self._no_room(issue, answer.reason)):
+                        return held
+                foreign = self._part_with(leaving, tree, base)
                 if outcome.kind != "done":
+                    if self._companions and self.host.find_pull_request(branch) is None:
+                        self._hand_on()
                     return self._ask(issue, outcome)
+                if foreign:
+                    feedback = foreign
+                    continue
                 unanswered = self._unanswered(outcome)
                 if unanswered:
                     corrections += 1
@@ -664,22 +732,93 @@ class IssueRun:
         self._handle = self.coordinator.pause(self._handle, until=until, reason=reason)
         self._label("worker:paused")
 
-    def _let_go(self, numbers: Iterable[int], step: str = WAIT_STEP) -> None:
+    def _let_go(
+        self, numbers: Iterable[int], step: str = WAIT_STEP, consumed: int | None = None
+    ) -> None:
         """Take issues out of the bundle and give them back at once: to the queue, where they are
-        started like new ones, or at another ``step`` without a label."""
+        started like new ones, or at another ``step``, where they wait for a comment after
+        ``consumed``."""
         numbers = tuple(numbers)
         if not numbers:
             return
         self._handle = self.coordinator.fence(self._handle)
         for number in numbers:
-            self.coordinator.leave(self._companions.pop(number), step)
-            self.host.set_worker_label(number, "worker:queued" if step == WAIT_STEP else None)
+            self.coordinator.leave(self._companions.pop(number), step, consumed)
+            self.host.set_worker_label(number, _LABEL_AT.get(step))
             self._others.pop(number, None)
             self._gone.add(number)
             log.info("%s#%d: no longer worked with #%d", *self._where(number))
         bundle = self._handle.claim.bundle
         if bundle is not None:
             self._handle = self.coordinator.set_bundle(self._handle, bundle.without(numbers))
+
+    def _dismiss(self, answer: BundleAnswer) -> None:
+        """Let one issue leave with its questions, or the reason why it cannot be done, posted on
+        it; whoever takes it after the answer need not be this worker (F4.9)."""
+        number = answer.issue
+        if answer.questions:
+            step, text = "needs-input", _question_comment(answer.reason, answer.questions)
+        else:
+            reason = answer.reason or "no reason given"
+            step, text = "failed", f"I gave up on this issue: {reason}"
+        self._fenced(partial(self.host.comment, number, text))
+        if number in self._companions:  # not labelled worker:skip just now
+            # Until now the leader's claim counted what was read here; what came since is new.
+            before = self._handle.claim.consumed_through.comment
+            read = [comment.id for comment in self._given if comment.issue == number]
+            seen = max(read if before is None else [*read, before], default=None)
+            self._let_go([number], step, seen)
+
+    def _leaving(self, outcome: Outcome) -> list[BundleAnswer]:
+        """The issues of the bundle that the agent could not finish."""
+        return [
+            answer
+            for answer in {answer.issue: answer for answer in outcome.bundle}.values()
+            if not answer.fits and answer.issue in self._companions
+        ]
+
+    def _part_with(self, leaving: list[BundleAnswer], tree: Path, base: str) -> str | None:
+        """Let the issues go that could not be finished; what to do about their commits."""
+        for answer in leaving:
+            if answer.issue in self._companions:
+                self._dismiss(answer)
+        return self._foreign(tree, base) if leaving else None
+
+    def _hand_on(self) -> None:
+        """The first issue leaves before anything of the bundle has a pull request: the others
+        return to the queue together, led by the next of them, on a branch of its own (F4.9)."""
+        lead, *rest = self._companions
+        self._handle = self.coordinator.fence(self._handle)
+        # The followers first: until the new leader names them, they are only freed one by one.
+        for number in rest:
+            self.coordinator.leave(self._companions[number], WAIT_STEP, bundle=Bundle(lead))
+        self.coordinator.leave(
+            self._companions[lead], WAIT_STEP, bundle=Bundle(lead, tuple(rest), agreed=True)
+        )
+        bundle = self._handle.claim.bundle
+        if bundle is not None:
+            self._handle = self.coordinator.set_bundle(self._handle, bundle.without((lead, *rest)))
+        for number in (lead, *rest):
+            self.host.set_worker_label(number, "worker:queued")
+            log.info("%s#%d: goes on without #%d", *self._where(number))
+        self._companions.clear()
+        self._others.clear()
+
+    def _recall(self, issue: Issue, said: list[Comment], comments: tuple[Comment, ...]) -> None:
+        """Find the questions that ``comments`` answer. On an issue without a restatement nobody
+        has started, and whoever does now was not told what was said before the question."""
+        consumed = self._handle.claim.consumed_through.comment
+        self._asked = open_questions(said, consumed)
+        if self._asked and self._understanding is None:
+            given = {comment.id for comment in comments}
+            self._before = [
+                comment
+                for comment in said
+                if comment.id < self._asked[0].id
+                and comment.id not in given
+                and not comment.is_own_output
+                and self.trusted(comment.author.login)
+            ]
 
     def _where(self, number: int) -> tuple[str, int, int]:
         return self.host.repository, number, self._issue.number
@@ -702,7 +841,12 @@ class IssueRun:
             if fits:
                 fitting.append(number)
             reason = answer.reason if answer and answer.reason else "no reason given"
-            lines.append(f"- #{number} {'fits' if fits else 'is worked on its own'}: {reason}")
+            asks = answer is not None and bool(answer.questions)
+            how = "fits" if fits else "waits for an answer" if asks else "is worked on its own"
+            lines.append(f"- #{number} {how}: {reason}")
+        for answer in answers.values():
+            if answer.questions and answer.issue in self._companions:
+                self._dismiss(answer)
         self._let_go([number for number in self._companions if number not in fitting])
         choices = {name for name in self.host.label_names() if not name.startswith("worker")}
         for number in fitting:
@@ -842,6 +986,7 @@ class IssueRun:
                 chosen.append(label)
         if chosen:
             self._fenced(partial(self.host.add_labels, issue.number, chosen))
+            self._labels |= frozenset(chosen)
 
     def _understand(
         self,
@@ -945,7 +1090,10 @@ class IssueRun:
             self.host.repository,
             branch,
             issue,
-            [comment for comment in comments if comment.issue not in self._gone],
+            [
+                *self._before,
+                *(comment for comment in comments if comment.issue not in self._gone),
+            ],
             kind,
             label_choices,
             feedback,
@@ -954,12 +1102,16 @@ class IssueRun:
             may_split=may_split,
             open_pulls=self._open_pulls,
             may_wait=may_wait,
+            areas=areas_of(
+                self.settings.areas, self._labels.union(*(other.issue.labels for other in others))
+            ),
             companions=others,
             bundle_labels=(
                 {name for name in self.host.label_names() if not name.startswith("worker")}
                 if bare
                 else ()
             ),
+            asked=self._asked,
         )
         report = self.agent(
             AgentRun(
@@ -1367,15 +1519,8 @@ class IssueRun:
         return Verdict("merged", detail=current.url)
 
     def _ask(self, issue: Issue, outcome: Outcome) -> Verdict:
-        lines = [outcome.summary, ""]
-        for number, question in enumerate(outcome.questions, start=1):
-            lines.append(f"**{number}. {question.text}**")
-            lines += [f"- {option}" for option in question.options]
-            if question.recommendation:
-                lines.append(f"\nRecommendation: {question.recommendation}")
-            lines.append("")
-        lines.append("Answer in a comment and the work continues.")
-        self._fenced(lambda: self.host.comment(issue.number, "\n".join(lines)))
+        text = _question_comment(outcome.summary, outcome.questions)
+        self._fenced(lambda: self.host.comment(issue.number, text))
         self._tell_companions("waits for an answer there. A comment here continues the work too.")
         self._release("worker:needs-input", "needs-input")
         return Verdict(
@@ -1404,7 +1549,7 @@ class IssueRun:
     def _create_sub_issues(self, issue: Issue, outcome: Outcome) -> None:
         """One queued sub-issue per part. Parts that already exist, from a run that crashed half
         way, are reused by title, so a retry creates no twin."""
-        labels = [*inherited_labels(issue.labels), "worker:queued"]
+        labels = [*inherited_labels(issue.labels, self.settings.areas), "worker:queued"]
         existing = self.host.sub_issues(issue.number)
         for part in missing_sub_issues(outcome.sub_issues, existing):
             body = sub_issue_body(issue.number, part)
@@ -1475,7 +1620,18 @@ class IssueRun:
         self._release("worker:awaiting-review", "awaiting-review")
         return Verdict("awaiting-review", detail=pull.url)
 
+    def _no_room(self, issue: Issue, reason: str) -> Verdict | None:
+        """Pause instead of failing while the disk has too little space: a full disk fails any
+        build, so it says nothing about the issue (F10.13)."""
+        shortage = self.disk_shortage()
+        if not shortage:
+            return None
+        log.info("%s#%d: %s", self.host.repository, issue.number, reason)
+        return self._blocked(issue, Outcome("blocked", f"low disk space, {shortage}"))
+
     def _fail(self, issue: Issue, reason: str) -> Verdict:
+        if held := self._no_room(issue, reason):
+            return held
         self._fenced(lambda: self.host.comment(issue.number, f"I gave up on this issue: {reason}"))
         self._tell_companions("failed; see there. A comment here starts the work again.")
         self._release("worker:failed", "failed")

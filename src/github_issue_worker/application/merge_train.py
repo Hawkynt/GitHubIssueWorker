@@ -91,25 +91,32 @@ def finish(
     issue: Issue,
     pull: PullRequest,
     clean: Callable[[], None],
-) -> RunEntry | None:
+) -> dict[int, RunEntry]:
     """Everything a merge by the manager itself does after it, for one the train made (F7.12).
     Every step may be repeated: a crash before the last one leaves the claim at the train. Returns
-    the run the merge is credited to."""
+    the run the merge is credited to, for each issue it closed."""
+    now, merged = clock.now(), {}
     if not issue.is_pull_request:
         said = f"Merged in {pull.url}"
         text = f"{said} ({pull.merge_sha or 'by the merge train'}).\n\n{_changes(pull)}".strip()
         for companion in coordinator.companions(handle.claim).values():
             companion = coordinator.follow(companion, handle.claim)
+            runs, run = credited(companion.claim.runs, now)
+            companion = replace(companion, claim=companion.claim.replace(runs=runs))
             consumed = handle.claim.consumed_through.comment
             finish_companion(host, coordinator, companion, said, text, consumed)
+            if run is not None:
+                merged[companion.claim.issue] = run
         host.delete_branch(handle.claim.branch)
         if host.issue(issue.number).state != "closed":
             host.close_issue(issue.number)
         if not any(c.is_own_output and said in c.body for c in host.comments(issue.number)):
             host.comment(issue.number, text)
     clean()
-    runs, run = credited(handle.claim.runs, clock.now())
+    runs, run = credited(handle.claim.runs, now)
     handle = coordinator.fence(handle)
     coordinator.complete(replace(handle, claim=handle.claim.replace(runs=runs, repairs=0)))
     host.set_worker_label(issue.number, None)
-    return run
+    if run is not None:
+        merged[issue.number] = run
+    return merged

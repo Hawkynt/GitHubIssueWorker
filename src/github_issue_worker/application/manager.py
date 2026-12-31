@@ -28,6 +28,7 @@ from github_issue_worker.application.merge_train import (
     pull_of,
 )
 from github_issue_worker.application.poller import PollResult, PollState
+from github_issue_worker.domain.area import Area, areas_of
 from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.bundle import Bundle, candidates, may_join
 from github_issue_worker.domain.claim import (
@@ -156,6 +157,8 @@ class WorkerSlot:
     worked: bool | None = None
     """Actual activity in this issue run; False while an observable invocation is only probing."""
     models: list[str] = field(default_factory=list)
+    cost_usd: float | None = None
+    """What the agent said the current run cost so far."""
     auth_error: str | None = None
     """An installation needing sign-in keeps its issues and takes no new work."""
     login_ends: datetime | None = None
@@ -198,6 +201,8 @@ class RepositoryWatch:
     """How many issues one run may work together (F4.8); 1: each on its own."""
     base_branch: str | None = None
     """The configured base; a pull request into it is not stacked, whatever was merged from it."""
+    areas: tuple[Area, ...] = ()
+    """Labels that bring a preferred worker, a limit and instructions of their own (F3.12)."""
 
     def require_access(self) -> None:
         """Stop a running job before its next outward write, keeping its checkpoint."""
@@ -266,6 +271,12 @@ class Manager:
     """While paused the manager polls and shows, but claims, labels and starts nothing; what it
     saw waits until it is resumed (F10.10). A run already going finishes."""
     refresh_workers: Callable[[], None] | None = None
+    disk_shortage: Callable[[], str] = lambda: ""
+    """The free and the needed space while the disk has too little (F10.13), else empty."""
+    clear_every: timedelta = timedelta(minutes=10)
+    """How often low space brings the sweep forward."""
+    low_disk: str = field(default="", init=False)
+    """The shortage this pass was left with; while there is one, no run starts or continues."""
     worker_limit: Callable[[str], int | None] = lambda account: None
     """How many workers of an account may run here at once (F13.8); None for all of them."""
     refresh_accounts: Callable[[list[RepositoryWatch]], None] | None = None
@@ -286,6 +297,8 @@ class Manager:
     _untrusted_issues: set[tuple[str, int]] = field(default_factory=set)
     _untrusted_comments: set[tuple[str, int]] = field(default_factory=set)
     _swept: dict[str, datetime] = field(default_factory=dict)
+    _cleared: datetime | None = field(default=None, init=False)
+    """When low space last brought the sweep forward."""
     _train_seen: dict[str, datetime] = field(default_factory=dict, init=False)
     _access_checked: dict[str, tuple[RepositoryWatch, datetime]] = field(
         default_factory=dict, init=False
@@ -322,6 +335,9 @@ class Manager:
     """What was claimed along with another issue in this pass; it waits no longer (F4.8)."""
     _full: set[str] = field(default_factory=set, init=False)
     """Repositories found at their limit of active issues in this pass."""
+    _full_areas: set[tuple[str, Area]] = field(default_factory=set, init=False)
+    """Areas found at their limit in this pass, so a long queue in one costs a single look at the
+    claims (F3.12)."""
     _open_counts: dict[str, int] = field(default_factory=dict, init=False)
     _counted: set[str] = field(default_factory=set, init=False)
     """Repositories whose open-issue count still holds: no issue changed since."""
@@ -410,10 +426,12 @@ class Manager:
             start = self._rotation % len(watches)
             watches = watches[start:] + watches[:start]
             self._rotation += 1
+        self._make_room(watches)
         self._offers = []
         self._counted -= self._recount
         self._recount.clear()
         self._full.clear()
+        self._full_areas.clear()
         self._joined.clear()
         if self.order == "fewest-issues":
             self._start_waiting(watches)
@@ -435,6 +453,28 @@ class Manager:
             self._hand_out()
         else:
             self._show_shares()
+
+    def _make_room(self, watches: list[RepositoryWatch]) -> None:
+        """With little space left, remove what finished issues left behind; if that is not
+        enough, nothing starts until there is room again (F10.13)."""
+        shortage = self.disk_shortage()
+        now = self.clock.now()
+        due = self._cleared is None or now - self._cleared >= self.clear_every
+        if shortage and due and not self.paused():
+            self._cleared = now
+            for watch in watches:
+                try:
+                    with self._lock:
+                        if not (watch.stopping.is_set() or watch.suspension_reason):
+                            self._sweep_now(watch)
+                except Exception:
+                    log.exception("%s: clean-up for low disk space failed", watch.name)
+            shortage = self.disk_shortage()
+        if shortage and not self.low_disk:
+            log.warning("low disk space, nothing new starts: %s", shortage)
+        elif self.low_disk and not shortage:
+            log.info("enough disk space again; work goes on")
+        self.low_disk = shortage
 
     def show_presence(self) -> None:
         """While the last runs finish without further passes, the other managers still count them,
@@ -462,7 +502,12 @@ class Manager:
             with self._lock:
                 now = self.clock.now()
                 free = {slot.name for slot in self._free(self.workers, now)}
-                able = [o for o in offers if any(slot.name in free for slot in o.eligible)]
+                able = [
+                    o
+                    for o in offers
+                    if any(slot.name in free for slot in o.eligible)
+                    and not self._in_full_area(o.watch, o.item.issue)
+                ]
                 if not able:
                     break
                 first = _by_urgency(able, now)[0]
@@ -619,7 +664,9 @@ class Manager:
 
         busy = pending | own
         if watch.backlog.limit is not None:
-            for number in own:  # a bundle's other issues are in work as well (F4.8)
+            # A bundle's other issues are in work as well (F4.8), also while the next of them waits
+            # for a worker to lead the rest (F4.9).
+            for number in own | (taken & pending):
                 stored = watch.store.read(number)
                 busy.update(stored.claim.companions if stored else ())
         taken |= waiting & busy
@@ -734,9 +781,13 @@ class Manager:
         """Every ``sweep_every``, finished issues lose their branch and worktree (F5.5)."""
         now = self.clock.now()
         last = self._swept.get(watch.name)
-        if self.sweep is None or (last is not None and now - last < self.sweep_every):
+        if last is None or now - last >= self.sweep_every:
+            self._sweep_now(watch)
+
+    def _sweep_now(self, watch: RepositoryWatch) -> None:
+        if self.sweep is None:
             return
-        self._swept[watch.name] = now
+        self._swept[watch.name] = self.clock.now()
         claimed: set[int] = set()
         mine: set[int] = set()
         for number in watch.store.issues():
@@ -968,30 +1019,37 @@ class Manager:
             self._offer(watch, context, kind, repair, eligible, label=not at_train)
             return
 
+        if self._in_full_area(watch, issue):
+            self._hold_back(watch, number, label=not at_train)
+            return
+
         with self._lock:
             free = self._free(eligible, now)
             if not free or (self.order == "weight" and not self._turn(watch, free)):
                 self._wait(watch, number, eligible, label=not at_train)
                 return
-            if (
-                sum(
-                    1
-                    for number in watch.store.issues()
-                    if (stored := watch.store.read(number)) is not None
-                    and stored.claim.leader is None  # a bundle counts as one
-                    and not watch.coordinator.policy.may_claim(stored.claim, now)
-                )
-                >= watch.max_active_issues_per_repository
-            ):
+            active = [
+                held.claim
+                for other in watch.store.issues()
+                if (held := watch.store.read(other)) is not None
+                and not watch.coordinator.policy.may_claim(held.claim, now)
+            ]
+            # A bundle counts as one.
+            alone = sum(held.leader is None for held in active)
+            if alone >= watch.max_active_issues_per_repository:
                 self._full.add(watch.name)
-                self._pending[watch.name].add(number)
-                if not at_train:
-                    self._label(watch, number, "worker:queued")
+                self._hold_back(watch, number, label=not at_train)
+                return
+            areas = areas_of(watch.areas, issue.labels)
+            self._note_full_areas(watch, areas, active)
+            if self._in_full_area(watch, issue):
+                self._hold_back(watch, number, label=not at_train)
                 return
             if self.stopping():
                 return
-            by_priority = sorted(free, key=lambda candidate: candidate.priority)
-            slot = next((s for s in by_priority if self.reserve(s.account)), None)
+            preferred = {area.worker for area in areas}
+            by_preference = sorted(free, key=lambda one: (one.group not in preferred, one.priority))
+            slot = next((s for s in by_preference if self.reserve(s.account)), None)
             if slot is None:
                 self._wait(watch, number, eligible, label=not at_train)
                 return
@@ -1014,7 +1072,7 @@ class Manager:
                 )
             comments = new_input(context)
             if kind is RunKind.FIRST:
-                handle, said_there = self._gather(watch, slot, handle, context)
+                handle, said_there = self._gather(watch, slot, handle, context, active, free)
                 comments += said_there
             self.poll_states[watch.name] = replace(
                 self.poll_states.get(watch.name, PollState()), waiting_since=now
@@ -1022,23 +1080,38 @@ class Manager:
             self._start(watch, slot, handle, issue, comments, kind)
 
     def _gather(
-        self, watch: RepositoryWatch, slot: WorkerSlot, handle: ClaimHandle, context: WorkContext
+        self,
+        watch: RepositoryWatch,
+        slot: WorkerSlot,
+        handle: ClaimHandle,
+        context: WorkContext,
+        active: list[Claim],
+        free: list[WorkerSlot],
     ) -> tuple[ClaimHandle, tuple[Comment, ...]]:
         """Claim further queued issues for a run that starts on a new one (F4.8), and return what
-        was said on them. Whether they fit is for the understanding run to say."""
+        was said on them. Whether they fit is for the understanding run to say. ``active`` are the
+        claims that were live before this run, ``free`` the workers it could have gone to."""
         leader = context.issue
-        if watch.max_bundle < 2 or not may_join(leader):
+        if watch.max_bundle < 2 or not may_join(leader) or handle.claim.bundle is not None:
             return handle, ()
         queued = self._pending.get(watch.name, set()) | set(self._turns.get(watch.name, ()))
         known = [self._known.get((watch.name, n)) for n in self._in_turn(watch, queued)]
         joined: list[int] = []
         said: list[Comment] = []
+        entered = set(areas_of(watch.areas, leader.labels))
         try:
             for issue in candidates(leader, [item for item in known if item is not None]):
                 if len(joined) + 1 >= watch.max_bundle:
                     break
                 number = issue.number
                 if not self._serves(slot, issue) or watch.store.read(number) is not None:
+                    continue
+                areas = areas_of(watch.areas, issue.labels)
+                if self._preferred_elsewhere(slot, issue, areas, free):
+                    continue
+                further = [area for area in areas if area not in entered]
+                self._note_full_areas(watch, further, active)
+                if any((watch.name, area) in self._full_areas for area in further):
                     continue
                 comments = tuple(watch.host.comments(number))
                 there = replace(
@@ -1057,6 +1130,7 @@ class Manager:
                 if taken is None:
                     continue  # another manager was faster
                 joined.append(number)
+                entered.update(areas)
                 self._joined.add((watch.name, number))
                 said += new_input(there)
                 # Looked at once more, should the leader's claim not get to name it.
@@ -1069,6 +1143,15 @@ class Manager:
             listed = ", ".join(f"#{number}" for number in joined)
             log.info("%s#%d: may be worked with %s", watch.name, leader.number, listed)
         return handle, tuple(said)
+
+    def _preferred_elsewhere(
+        self, slot: WorkerSlot, issue: Issue, areas: Iterable[Area], free: list[WorkerSlot]
+    ) -> bool:
+        """Whether a free worker other than ``slot`` is the one the issue's areas prefer."""
+        preferred = {area.worker for area in areas}
+        return slot.group not in preferred and any(
+            other.group in preferred and self._serves(other, issue) for other in free
+        )
 
     def _consider_companion(
         self, watch: RepositoryWatch, handle: ClaimHandle, context: WorkContext
@@ -1109,6 +1192,42 @@ class Manager:
         watch.coordinator.set_bundle(handle, bundle.without(bundle.issues))
         for companion in found.values():
             self._queue_alone(watch, companion)
+
+    def _hold_back(self, watch: RepositoryWatch, number: int, label: bool) -> None:
+        """Queue an issue that a limit keeps from starting; it competes for no worker."""
+        self._pending[watch.name].add(number)
+        if label:
+            self._label(watch, number, "worker:queued")
+
+    def _in_full_area(self, watch: RepositoryWatch, issue: Issue) -> bool:
+        return any(
+            (watch.name, area) in self._full_areas for area in areas_of(watch.areas, issue.labels)
+        )
+
+    def _note_full_areas(
+        self, watch: RepositoryWatch, areas: Iterable[Area], active: list[Claim]
+    ) -> None:
+        """Remember which of ``areas`` have their limit of ``active`` claims (F3.12). A bundle
+        counts once in every area one of its issues belongs to."""
+        for area in areas:
+            if area.max_active_issues is None:
+                continue
+            held = {
+                claim.leader or claim.issue
+                for claim in active
+                if area.has(self._labels_of(watch, claim.issue))
+            }
+            if len(held) >= area.max_active_issues:
+                self._full_areas.add((watch.name, area))
+
+    def _labels_of(self, watch: RepositoryWatch, number: int) -> frozenset[str]:
+        """The labels of a claimed issue; none when it was deleted or moved away since."""
+        try:
+            return self._issue(watch, number).labels
+        except GitHubError as error:
+            if error.status in (404, 410):
+                return frozenset()
+            raise
 
     def _offer(
         self,
@@ -1225,7 +1344,7 @@ class Manager:
         try:
             handle = watch.coordinator.move(handle, holder)
             if pull.merged:
-                run = finish(
+                merges = finish(
                     watch.host,
                     watch.coordinator,
                     self.clock,
@@ -1234,8 +1353,9 @@ class Manager:
                     pull,
                     lambda: self.clean(watch, number, handle.claim.branch),
                 )
-                if run is not None and run.manager == self.manager_id:
-                    self._remember(watch, number, run)
+                for merged, run in merges.items():
+                    if run.manager == self.manager_id:
+                        self._remember(watch, merged, run)
                 log.info("%s#%d: merged by the merge train: %s", watch.name, number, pull.url)
                 return
             if issue.state == "open" and not issue.is_pull_request:
@@ -1252,7 +1372,8 @@ class Manager:
             log.info("%s#%d: another manager finishes it", watch.name, number)
 
     def _remember(self, watch: RepositoryWatch, number: int, run: RunEntry) -> None:
-        """The local history gets the merge too; its line replaces the run's earlier one."""
+        """Put a run into the local history; a later line for the same run, with the merge the
+        train made, replaces the earlier one."""
         if self.on_finished is None:
             return
         self.on_finished(
@@ -1270,6 +1391,8 @@ class Manager:
                 manager=run.manager,
                 active=run.active,
                 models=run.models,
+                issues=run.issues,
+                cost_usd=run.cost_usd,
             )
         )
 
@@ -1483,7 +1606,9 @@ class Manager:
         return not slot.busy and slot.name not in self._own.values()
 
     def _may_start(self, slot: WorkerSlot) -> bool:
-        """Its account's number of workers and the machine's memory leave room for a run."""
+        """Its account's number of workers and the machine's disk and memory leave room."""
+        if self.low_disk:
+            return False
         limit = self.worker_limit(slot.account)
         if limit is not None:
             running = sum(1 for s in self.workers if s.busy and s.account == slot.account)
@@ -1509,6 +1634,7 @@ class Manager:
         slot.busy = True
         slot.worked = None
         slot.models.clear()
+        slot.cost_usd = None
         slot.current = (watch.name, issue.number)
         slot.issue_title = issue.title
         slot.started_at = self.clock.now()
@@ -1547,7 +1673,13 @@ class Manager:
             finally:
                 try:
                     self._record(
-                        watch, slot, issue, kind, "crashed" if crashed else verdict.kind, started
+                        watch,
+                        slot,
+                        issue,
+                        kind,
+                        "crashed" if crashed else verdict.kind,
+                        started,
+                        self._agreed(watch, issue.number) if crashed else verdict.companions,
                     )
                 finally:
                     # A worker stays occupied through its last outward write. Otherwise a
@@ -1596,6 +1728,16 @@ class Manager:
 
         self.spawn(job)
 
+    def _agreed(self, watch: RepositoryWatch, number: int) -> tuple[int, ...]:
+        """The other issues a crashed run worked: only the claim still knows them."""
+        try:
+            stored = watch.store.read(number)
+        except Exception:
+            log.exception("%s#%d: its bundle could not be read", watch.name, number)
+            return ()
+        bundle = stored.claim.bundle if stored else None
+        return bundle.issues if bundle is not None and bundle.agreed else ()
+
     def _record(
         self,
         watch: RepositoryWatch,
@@ -1604,61 +1746,43 @@ class Manager:
         kind: RunKind,
         verdict: str,
         started: datetime,
+        companions: tuple[int, ...] = (),
     ) -> None:
+        """Keep a finished run, for every issue it worked (F4.11)."""
         if verdict not in ("merged", HANDED_OVER) and (
             slot.worked is False
             or (verdict in ("paused", "auth-blocked") and slot.worked is not True)
         ):
             return  # A quota-only probe keeps its transcript, not a work-history entry.
-        model = _model_of(slot) or "unknown model"
-        models = tuple(dict.fromkeys(display_model(name) for name in slot.models))
-        finished = self.clock.now()
-        try:
-            # In the claim, so every manager of the fleet counts the run the same way.
-            watch.require_access()
-            watch.coordinator.record_run(
-                issue.number,
-                RunEntry(
-                    self.manager_id,
-                    slot.name,
-                    slot.agent,
-                    model,
-                    kind.value,
-                    verdict,
-                    started,
-                    finished,
-                    active=True,
-                    models=models,
-                ),
-            )
-        except RepositorySuspended:
-            pass  # The local history is published after access returns.
-        except Exception:
-            log.exception(
-                "%s#%d: the run could not be recorded in its claim", watch.name, issue.number
-            )
-        if self.on_finished is None:
-            return
-        try:
-            self.on_finished(
-                RunRecord(
-                    repository=watch.name,
-                    issue=issue.number,
-                    worker=slot.name,
-                    agent=slot.agent,
-                    model=model,
-                    kind=kind.value,
-                    verdict=verdict,
-                    started=started,
-                    finished=finished,
-                    issue_started=started,
-                    manager=self.manager_id,
-                    active=True,
-                    models=models,
+        run = RunEntry(
+            self.manager_id,
+            slot.name,
+            slot.agent,
+            _model_of(slot) or "unknown model",
+            kind.value,
+            verdict,
+            started,
+            self.clock.now(),
+            active=True,
+            models=tuple(dict.fromkeys(display_model(name) for name in slot.models)),
+            issues=(issue.number, *companions) if companions else (),
+            cost_usd=slot.cost_usd,
+        )
+        for number in (issue.number, *companions):
+            try:
+                # In the claim, so every manager of the fleet counts the run the same way.
+                watch.require_access()
+                watch.coordinator.record_run(number, run)
+            except RepositorySuspended:
+                pass  # The local history is published after access returns.
+            except Exception:
+                log.exception(
+                    "%s#%d: the run could not be recorded in its claim", watch.name, number
                 )
-            )
-        except Exception:
-            log.exception("%s#%d: the run could not be recorded", watch.name, issue.number)
+            try:
+                self._remember(watch, number, run)
+            except Exception:
+                log.exception("%s#%d: the run could not be recorded", watch.name, number)
 
     def _label(self, watch: RepositoryWatch, number: int, label: str) -> None:
         if self._labelled.get((watch.name, number)) != label:

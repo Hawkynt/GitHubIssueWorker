@@ -108,6 +108,8 @@ on a repository that account cannot push to.
 - **Fewer conflicts, and those that remain are repaired** — a new issue is started knowing which
   files the open pull requests touch and may wait for one of them; a pull request that conflicts
   with its base is repaired, the bottom of a stack first. See [Conflicts](#conflicts).
+- **Areas of a repository** — a label can bring its own paths, instructions, preferred worker and
+  limit of issues at once. See [Fleet coordination](#-fleet-coordination).
 - **Automatic triage** — an unlabelled issue gets labels chosen from the repository's existing label
   set; a label it lacks is only created with `createMissingLabels` on.
 - **Spec → scenarios → domain → tests → code** — every issue is worked SDD, BDD, DDD and TDD, in that
@@ -467,8 +469,8 @@ question instead.
 sub-issues, when it has two or more parts that can each be implemented, tested and merged on their
 own, in any order. Parts that have to be done one after the other are not split: the issue is worked
 as one. The manager creates the sub-issues, each with a link to the parent, its own scenarios, the
-parent's `agent:*`, `needs:*` and `priority:*` labels and `worker:queued`, so idle workers on any
-machine take them in parallel. The parent gets its restatement, is labelled `worker:split` and
+parent's `agent:*`, `needs:*`, `priority:*` and area labels and `worker:queued`, so idle workers on
+any machine take them in parallel. The parent gets its restatement, is labelled `worker:split` and
 releases its claim; nothing is implemented on it. Once every sub-issue is closed as completed, a
 manager closes the parent with one comment listing the sub-issues and their pull requests. A
 sub-issue closed as not planned leaves the parent open for you. Sub-issues are never split again,
@@ -491,9 +493,18 @@ one batch.
   issues and issues that wait for an answer never are, and large ones do not fit.
 - When the first issue turns into a question, a split or a wait before any work began, the others go
   back to the queue at once. So they do when the first issue is closed or labelled `worker:skip`.
-- Once the work has begun the bundle stays together: a question, a pause or the merge train holds
-  all of its issues, each with the label and a comment that says where to answer. A trusted comment
-  on any of them continues the work.
+- A question about a candidate is posted on that candidate. Nobody has started on it, so its claim is
+  released at once, and after the answer any worker on any machine may take it, with the question,
+  the answer and what was said before in its brief.
+- An issue that raises a question or cannot be done during the work leaves the bundle: it gets the
+  question or the reason as a comment, `worker:needs-input` or `worker:failed`, and its claim is
+  released. Its commits are taken out before anything is pushed, and the others go on.
+- When that is the first issue, whose branch the run works on, the others return to the queue
+  together: the next of them leads, on a branch of its own, and their restatements are kept. Once
+  their pull request is open they stay together instead and wait for the answer.
+- Whatever concerns the whole run holds all of its issues: a pause, the merge train, a used-up
+  budget, checks that stay red. Each gets the label and a comment that says where to answer, and a
+  trusted comment on any of them continues the work.
 - `worker:skip` on one of the others takes only that one out: the run stops, and the next one removes
   its commits and its `Closes` line before anything else is pushed.
 - Issues with a pull request of their own leave the bundle when it is opened: from then on they are
@@ -501,6 +512,8 @@ one batch.
   they get `worker:train`, else `worker:queued` until a worker sees the pull request through.
 - A commit that names none of the issues, or commits that do not apply without the others, keep the
   whole bundle in one pull request. So does a pull request that is open already.
+- The finished run is recorded for every issue that was still in the bundle at its end. Its time and
+  cost are shared among them equally, so the cockpit counts three merged issues but one run.
 
 The manager then hands the issue to its worker's agent with a fixed working contract, and checks
 the result itself instead of trusting the report. The contract, in order:
@@ -677,7 +690,8 @@ Every agent is driven through the same contract, so agents are interchangeable m
 - **Output:** `.ghiw/outcome.json` in the worktree (`outcome`: `done` / `needs-input` / `impossible`
   / `blocked`, `summary`, `scenarios`, `questions[]` with options and a recommendation, and on a
   pull request `threads[]`, the answer to each review thread, and `waitFor`, the open pull request a
-  new issue waits for, else 0). Questions
+  new issue waits for, else 0; with several issues in one run also `bundle[]`, which of the others
+  fit or have to leave, and their questions). Questions
   go to the issue, so they are about the issue only. A problem of the machine (a missing tool, an
   interpreter on PATH) is `blocked`: it stays in the manager's log and UI, the issue is only
   labelled `worker:paused`, and the run tries again an hour later, doubling the wait after
@@ -848,7 +862,10 @@ older than this field do not know that, so update all of them before setting `bu
 run on the issue, by any manager, appended with a compare-and-swap like every claim write. The
 cockpit's statistics come from the `runs` of all claims in the watched repositories, so managers
 on different machines that watch the same repositories compute the same numbers; time to merge runs
-from the issue's first run since its last merge, wherever that ran.
+from the issue's first run since its last merge, wherever that ran. An entry has two more fields when
+they apply: `costUsd`, what the run cost as far as its agent says, and `issues`, all issues a bundle's
+run worked, its first one first. Each of their claims carries the entry with the whole time and cost;
+whoever adds them up divides both by the number of issues and counts the run itself once.
 
 **One claim per worker, held up to seven days.** A worker holds at most one claim, or those of one
 bundle. The claim is valid
@@ -967,6 +984,28 @@ tie the one that started an issue longest ago. A repository with priority 2 gets
 workers of one with priority 1, yet every waiting repository gets its turn, and a repository whose
 issues the free worker cannot run holds nothing back. A repository alone with work takes every
 worker. This is `fleet.order: "weight"`, the default.
+
+**Areas** divide a repository whose parts need different treatment. Each entry of a repository's
+`areas` names a label; an issue or pull request that carries it, in any case, belongs to the area:
+
+- `paths` are the globs the area lives in, and `instructions` are more of your text. The brief of
+  every run in the area carries both. The paths tell the agent where to look; they assign nothing
+  and forbid nothing.
+- `worker` is preferred: it takes the item when it is free, whatever its `priority`. When it is not,
+  another worker takes the item, so nothing waits for one worker. `agent:<kind>` and `needs:<tag>`
+  still decide who may take it at all.
+- `maxActiveIssues` is a soft limit like the one of the repository, which holds as well: working and
+  paused claims of all managers count. Issues of a full area stay queued, and the issues behind them
+  go first. Work that already holds a claim goes on. A [bundle](#-how-an-issue-is-worked) counts as one in every
+  area its issues belong to.
+
+An item with the labels of several areas belongs to each of them: it gets all their instructions,
+starts only when none is full, and prefers any of their workers. An issue that gets its area label
+from triage has the instructions from its next run on and counts from then on; the sub-issues of a
+split issue inherit its area labels. A run on several issues has the instructions of all their areas;
+an issue whose area is full, or whose preferred worker is free, is not taken along by another
+worker's run. The labels are yours to create. Areas are read by the manager
+that has them in its configuration, so give all managers of a repository the same.
 
 **Few open issues first** is the other order, `fleet.order: "fewest-issues"`; `priority` then has no
 effect. Each pass first collects what every repository has waiting, then hands the free workers out
@@ -1089,7 +1128,7 @@ not a second program: what the UI changes, the manager does, with the same check
 | Page | Shows | Lets you |
 | --- | --- | --- |
 | **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), a login that ends within a week, current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. Finish the running work and exit (F10.11). |
-| **Repositories** | The watch list with last poll, push-access check, and issue counts per state. | Add a repository by URL (push access is verified before it is saved), with the box completing the owner and then, after the `/`, that owner's repositories your account can push to and does not watch yet; the list is read in the background and kept in memory for 10 minutes. Edit its per-repository overrides, remove one. |
+| **Repositories** | The watch list with last poll, push-access check, and issue counts per state. | Add a repository by URL (push access is verified before it is saved), with the box completing the owner and then, after the `/`, that owner's repositories your account can push to and does not watch yet; the list is read in the background and kept in memory for 10 minutes. Edit its per-repository overrides and its areas, remove one. |
 | **Settings** | Every other key of the configuration (see Configuration below): manager, polling, trusted users, UI, accounts, model colours, fleet behaviour, defaults. Each field shows its default and whether the current value comes from the file or the default. | Edit with inline validation; every value that differs from what the page loaded, so is not yet saved, has its own background until *Save*. *Save* writes the file atomically and applies the change live. Invalid values are refused with the same message the file would get, and what was typed stays marked as not yet saved. The model colours are edited on a colour wheel as well (F14.20). |
 | **Fleet** | Per repository: every claim with holder (manager and worker), state, step, renewal and expiry, paused issues with their reset, unserved issues. Other managers from presence, online or offline. | Release a claim of a worker you know is gone, after a typed confirmation. |
 | **Issue** (`/issues/<owner>/<repo>/<number>`, linked from every row of Issues and Fleet) | One issue's holder, state, step, branch, renewal and expiry; every finished run of it, from its claim and this manager's history; the journal and the outcome from this machine's worktree of the issue; the last 200 lines of a local agent's log, as on the Log page; and the claim's history, newest first, read from the commits of its claim ref, with consecutive renewals folded into one row. Journal and outcome of an issue worked on another machine say they are not available here. | Skip it (adds `worker:skip`; a run in progress stops at its next checkpoint), release it (a run of this manager is stopped as by *stop & release*; another manager's claim only after typing `<repo>#<number>`), open its pull request. |
@@ -1150,7 +1189,7 @@ first, and a moved UI listener reopens on its new address.
 
 ```json
 {
-  "manager": { "name": "office-pc", "tags": ["linux", "gpu"] },
+  "manager": { "name": "office-pc", "tags": ["linux", "gpu"], "minFreeDiskGb": 5 },
   "pollInterval": "00:01:00",
   "trustedUsers": [],
   "ui": { "port": 8765 },
@@ -1209,7 +1248,9 @@ first, and a moved UI listener reopens on its new address.
   },
   "repositories": [
     { "repository": "Hawkynt/ShiftDiff" },
-    { "repository": "Hawkynt/MediaUploadService", "mode": "labeled", "test": "pytest -q" }
+    { "repository": "Hawkynt/MediaUploadService", "mode": "labeled", "test": "pytest -q",
+      "areas": [ { "label": "area:ui", "paths": ["src/ui/**"], "worker": "claude",
+                   "instructions": "Keep every page usable without a mouse.", "maxActiveIssues": 1 } ] }
   ]
 }
 ```
@@ -1220,6 +1261,7 @@ first, and a moved UI listener reopens on its new address.
 | `manager.tags` | `[]` | Capabilities of this machine, matched against `needs:<tag>` routing labels, inherited by every worker. |
 | `manager.home` | account home | Home directory `gh` and networked `git` run with. The default comes from the OS user database, so a relocated `HOME` does not hide `gh`'s login. |
 | `manager.portableRoots` | `[]` | ClaudeCodePortable folders worker detection searches besides `~/ClaudeCodePortable` and the root of the portable session the manager runs in. `~` means the account home. |
+| `manager.minFreeDiskGb` | 5 | Free disk space, in GB, below which the manager removes the worktrees of finished issues and, if that is not enough, starts no run until there is space again (F10.13). 0 switches the check off. |
 | `manager.minAvailableMemoryGb` | 6 | No new run starts while less memory (GB of 2^30 bytes) is available on this machine. `0` switches the check off. |
 | `pollInterval` | 1 min | Time between polls of one repository, with a random jitter of ±10 %. |
 | `trustedUsers` | `[]` | Logins trusted in addition to everyone with write access. |
@@ -1262,6 +1304,11 @@ first, and a moved UI listener reopens on its new address.
 | `createMissingLabels` | `false` | Let triage create a label that does not exist yet. The `worker:*` labels are always created. |
 | `priority` | 1 | With `fleet.order: "weight"`, the repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
 | `maxActiveIssuesPerRepository` | 4 | Fleet-wide soft limit of live working and paused claims in one repository, including takeover grace. Defaults to 4; a repository override takes precedence. |
+| `repositories[].areas[].label` | — | Issues and pull requests with this label belong to the area. Once per repository, in any case. Areas have no defaults for all repositories. See [Fleet coordination](#-fleet-coordination). |
+| `repositories[].areas[].paths` | `[]` | Globs of the files the area lives in, named in the brief. |
+| `repositories[].areas[].worker` | none | The name of the worker of this manager that takes the area's issues when it is free. |
+| `repositories[].areas[].instructions` | none | Text the brief of every run in the area carries. |
+| `repositories[].areas[].maxActiveIssues` | no limit | Fleet-wide soft limit of live working and paused claims in the area. |
 | `runTimeout` | 2 h | Wall-clock limit of one agent run. A run that reaches it is stopped and the issue parked with what was finished and what was not (F6.7). |
 | `checksTimeout` | 2 h | How long a mergeable-looking pull request may wait for required checks or a review before it is labelled `worker:awaiting-review` and released. |
 | `build` / `test` | detected | Verification commands. Detected from `AGENTS.md`/`CONTRIBUTING.md`, then from the stack (`*.sln[x]`, `package.json`, `pyproject.toml`, `Cargo.toml`, …). |
@@ -1294,6 +1341,13 @@ released or lost, the manager removes that issue's worktree and local branch, de
 issue branch after a merge, deletes the checkpoint ref once the issue is done, prunes the worktree
 list, and resets the cached clone to the fetched base. Between issues, `git worktree list` shows only
 the cached clone and `git branch` only the base branch.
+
+**Low disk space.** While the disk with the clones and worktrees has less than
+`manager.minFreeDiskGb` free, the manager first removes the worktrees of finished issues at once
+instead of at the next hourly sweep. If that is not enough it starts and continues no issue, says so
+in the log and on the Issues and Cockpit pages, and goes on by itself once there is space again.
+Issues wait in the queue meanwhile, and a run that fails while space is short is paused and tried
+again later instead of being given up.
 
 ## 🛡️ Security
 
@@ -1459,6 +1513,12 @@ operational items, demonstrated on a real repository. Commits that implement an 
   waiting time restarts when the repository is given a worker, so none is shut out.
 - [x] 🟧 **F3.11** The Issues page numbers the waiting items in the order they are taken and says why
   each stands where it does; with `weight` it does so for the first item of each repository.
+- [x] 🟧 **F3.12** Areas of a repository: `areas` ties a label to path globs, a preferred worker,
+  instructions and `maxActiveIssues`. The brief of a run carries the paths and instructions of the
+  issue's areas; the preferred worker gets the issue when it is free, else another; an issue whose
+  area is full stays queued and holds back no other issue or repository. A bundle (F4.8) counts once
+  in each of its areas, its brief carries them all, and it takes along no issue of a full area or
+  one whose preferred worker is free. Editable in the UI and applied live.
 
 ### F4 — Triage
 
@@ -1477,8 +1537,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
   question instead (F8). An existing restatement is reused, not posted again.
 - [ ] 🟧 **F4.6** With `splitIssues` on, the understanding run may split a large issue whose parts
   are independent into GitHub sub-issues (outcome `subIssues`, at least two). Each sub-issue links
-  the parent, carries its scenarios, inherits `agent:*`, `needs:*` and `priority:*` and is queued;
-  the parent is labelled `worker:split`, its claim released, and it is closed with a summary once
+  the parent, carries its scenarios, inherits `agent:*`, `needs:*`, `priority:*` and area labels and
+  is queued; the parent is labelled `worker:split`, its claim released, and it is closed with a summary once
   every sub-issue is completed (not when one is not planned). Sub-issues are never split again,
   existing ones are reused after a crash, and sequential work is never split.
 - [x] 🟧 **F4.7** An issue is started with the files that open pull requests touch (own branches and
@@ -1493,15 +1553,21 @@ operational items, demonstrated on a real repository. Commits that implement an 
   bundle. An issue taken along no longer counts as waiting (F3.10, F3.11). Never bundled: pull
   requests, sub-issues, `priority:high`, issues that were started before, backlog issues left out or
   not yet their turn (F2.9). Every backlog issue of a bundle counts towards `backlogLimit`.
-- [ ] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
+- [x] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
   and the others go on. One nobody has started on is released at once with its question posted, and
-  whoever takes it after the answer gets both in the brief.
+  whoever takes it after the answer gets both in the brief. When the first issue leaves before a pull
+  request is open, the next one leads the others, which still count towards `backlogLimit`;
+  afterwards its question holds the bundle. While disk space is short (F10.13) an issue that would
+  fail pauses the bundle instead of leaving it.
 - [x] 🟧 **F4.10** Bundled issues that touch different files get a branch and a pull request each, all
   pushed after one common build and test run, so that the merge train can take them in one batch;
   those with a file in common, also through a third issue, share one. Each separated issue has its
   claim released with its pull request open, and goes on from there without another agent run.
-- [ ] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
-  them. Until then a bundle's runs are counted for its first issue.
+- [x] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
+  them: the run is recorded in the claim of each issue still in the bundle at its end and in the
+  local history, and a merge by the train is credited to each. Merges and
+  time to merge count per issue; runs, their hours and the flight log count the run once; its time
+  and cost are shared equally. Candidates nobody agreed on yet are not counted.
 
 ### F5 — Workspace
 
@@ -1663,6 +1729,13 @@ operational items, demonstrated on a real repository. Commits that implement an 
   interrupt the manager, and no other manager of the configuration starts during the installation.
   When the installation fails or the new version does not come up, the version before is installed
   again, without the network unless dependencies changed, and started.
+- [x] 🟧 **F10.13** Low disk space: with less than `manager.minFreeDiskGb` (default 5 GB, 0 switches
+  the check off) free where the clones and worktrees are, a pass first runs the sweep of F5.5 at
+  once, at most every 10 minutes. Still short after that, no run starts and no held issue continues;
+  waiting issues stay queued, runs already going finish, and polling, merges and clean-up go on. The
+  log says so once and the Issues and Cockpit pages while it lasts, with the free and the needed
+  space. A run that would fail its issue while space is short is paused as blocked (F8.5) instead.
+  Work goes on by itself once enough is free. Tested with a faked free space.
 
 ### F11 — Fleet coordination
 
@@ -1828,8 +1901,9 @@ operational items, demonstrated on a real repository. Commits that implement an 
   claims during the hourly sweep. Claims carry their holder's model for remote rows. Readouts (merged today, last 7 days with a
   30-day trace, all time, median time from first run to merge, merge rate), issues merged per day
   split by model, agent or repository over 30/90/180 days, runs per model per week over 26 weeks,
-  time to merge by model, agent or repository, a model ledger (runs, merged, median time, first
-  and last use), a flight log of runs per worker with the running ones live. Its default compressed
+  time to merge by model, agent or repository, a model ledger (runs, merged, median time, work
+  time, cost where the agent reports one, first and last use; time and cost belong to a run's final
+  model), a flight log of runs per worker with the running ones live. Its default compressed
   scale gives the latest 12 hours half the width and halves the space of each older 12-hour band;
   older work stays visible. Marks too narrow to distinguish are grouped per worker, with counts
   and run details on hover or keyboard focus; mixed-model groups are grey. A table retains every

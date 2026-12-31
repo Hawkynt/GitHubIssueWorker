@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from html import escape
 from typing import Any, Literal
@@ -20,6 +20,7 @@ from github_issue_worker.application.history import (
     daily_merged,
     kpis,
     model_ledger,
+    once_per_run,
     resolve_times,
     weekly_mix,
 )
@@ -46,7 +47,18 @@ from github_issue_worker.ui.charts import (
     stacked_columns,
     timeline,
 )
-from github_issue_worker.ui.forms import HELP, FormField, display, fields_of, is_set, value_at
+from github_issue_worker.ui.forms import (
+    AREA_FIELDS,
+    BLANK_AREA,
+    HELP,
+    REPOSITORY_FIELDS,
+    FormField,
+    area_name,
+    display,
+    fields_of,
+    is_set,
+    value_at,
+)
 from github_issue_worker.ui.hue_wheel import LABELS, hue_wheel
 from github_issue_worker.ui.model import (
     LOG_TAIL,
@@ -1319,6 +1331,11 @@ def _readouts(history: list[RunRecord], now: datetime) -> str:
     return _readout_row(cells)
 
 
+def _issues_of(record: RunRecord) -> str:
+    """ "#41, #42": every issue the run worked."""
+    return ", ".join(f"#{number}" for number in record.issues or (record.issue,))
+
+
 def _flight_log(
     snapshot: Snapshot, history: list[RunRecord], palette: Palette, view: CockpitView = DEFAULT_VIEW
 ) -> str:
@@ -1347,10 +1364,10 @@ def _flight_log(
             record.started,
             record.finished,
             palette.models.get(record.model, GREY),
-            f"{record.repository}#{record.issue}: {record.kind} run, {record.verdict}, "
+            f"{record.repository}{_issues_of(record)}: {record.kind} run, {record.verdict}, "
             f"{', '.join(record.models_used)}, {span(record.finished - record.started)}",
         )
-        for record in history
+        for record in once_per_run(history)
         if record.finished >= start
     ]
     for worker in snapshot.workers:
@@ -1593,18 +1610,32 @@ def _ledger(history: list[RunRecord], palette: Palette) -> str:
     body = "".join(
         f'<tr><td><i class=key style="--c:{palette.models.get(row.model, GREY)}"></i>{e(row.model)}</td>'
         f"<td>{e(row.agent)}</td><td class=n>{row.runs}</td><td class=n>{row.merged}</td>"
-        f"<td class=n>{row.merged / row.runs:.0%}</td>"
+        f"<td class=n>{row.merge_share:.0%}</td>"
         f"<td class=n>{span(row.median_resolve) if row.median_resolve else '-'}</td>"
+        f"<td class=n>{span(row.work_time)}</td>"
+        f"<td class=n>{'-' if row.cost_usd is None else f'${row.cost_usd:.2f}'}</td>"
         f"<td class=n>{row.first_used:%Y-%m-%d}</td><td class=n>{row.last_used:%Y-%m-%d}</td></tr>"
         for row in rows
     )
     return (
         '<section class="panel wide" id="ledger" aria-label="Model ledger">'
         "<header><h2>Model ledger</h2></header>"
-        "<p class=sub>Every model this manager has run, most runs first.</p>"
+        "<p class=sub>Every model this manager has run, most runs first. Work time and cost belong to "
+        "a run's final model; a cost is known only where the agent reports one.</p>"
         "<div class=scroll><table><tr><th>Model</th><th>Agent</th><th class=n>Runs</th>"
         "<th class=n>Merged</th><th class=n>Merge share</th><th class=n>Median to merge</th>"
+        "<th class=n>Work time</th><th class=n>Cost</th>"
         f"<th class=n>First used</th><th class=n>Last used</th></tr>{body}</table></div></section>"
+    )
+
+
+def _low_disk(snapshot: Snapshot) -> str:
+    """Inside the live part of a page, so it comes and goes with the shortage (F10.13)."""
+    if not snapshot.low_disk:
+        return ""
+    return (
+        "<p class=paused-all role=status><strong>Low disk space.</strong> Nothing new starts until "
+        f"there is room again: {e(snapshot.low_disk)}.</p>"
     )
 
 
@@ -1619,6 +1650,7 @@ def cockpit_fragment(
     models = _palette(history, "model", settings)
     return (
         _clock(snapshot.now)
+        + _low_disk(snapshot)
         + "<p class=status><i class=dot aria-hidden=true></i>Live: updated "
         + ticking(snapshot.now, snapshot.now)
         + " ago, manager clock <time data-clock>"
@@ -1752,7 +1784,7 @@ def repositories_page(
                 _out(f"https://github.com/{repository.name}", e(repository.name)),
                 f"{'Watching since ' + e(when(since, snapshot.now)) if since else 'Not polled yet'}"
                 f"; {e(counts) or 'no active issues'}.",
-                _override_form(overrides, config.defaults),
+                _override_form(overrides, config.defaults, [w.name for w in config.workers]),
                 repository.name,
                 stop,
             )
@@ -1779,8 +1811,35 @@ def repositories_page(
     )
 
 
-def _override_form(repository: RepositorySettings, defaults: DefaultsSettings) -> str:
-    fields = [f for f in fields_of(RepositorySettings) if f.path != "repository"]
+def _area_rows(repository: RepositorySettings, workers: Iterable[str]) -> str:
+    """One group of fields per area and an empty one for the next (F3.12)."""
+    groups = []
+    for index, area in enumerate([*repository.areas, BLANK_AREA]):
+        inputs = "".join(
+            _input(
+                replace(
+                    field,
+                    path=area_name(index, field.path),
+                    kind="choice" if field.path == "worker" else field.kind,
+                    choices=tuple(workers) if field.path == "worker" else field.choices,
+                ),
+                display(value_at(area, field.path)),
+                placeholder="none" if field.path == "worker" else "",
+                help_text=HELP[f"areas.{field.path}"],
+            )
+            for field in AREA_FIELDS
+        )
+        if area.label:
+            name = area_name(index, "remove")
+            inputs += f'<p><label><input type=checkbox name="{name}" value=true> Remove</label></p>'
+        title = f"Area {area.label}" if area.label else "New area"
+        groups.append(f"<fieldset><legend>{e(title)}</legend>{inputs}</fieldset>")
+    return "".join(groups)
+
+
+def _override_form(
+    repository: RepositorySettings, defaults: DefaultsSettings, workers: Iterable[str]
+) -> str:
     inputs = "".join(
         _input(
             field,
@@ -1788,12 +1847,13 @@ def _override_form(repository: RepositorySettings, defaults: DefaultsSettings) -
             placeholder=display(value_at(defaults, field.path)),
             source="",
         )
-        for field in fields
+        for field in REPOSITORY_FIELDS
     )
     return (
         f'<details><summary>Overrides</summary><form method=post action="/repositories/save">'
         f'<input type=hidden name="repository" value="{e(repository.repository)}">'
         f"<p class=quiet>Empty fields use the defaults from Settings.</p>{inputs}"
+        f"{_area_rows(repository, workers)}"
         "<button class=primary>Save overrides</button></form></details>"
     )
 
@@ -1929,6 +1989,7 @@ def _input(
     source: str = "",
     error: bool = False,
     saved: str | None = None,
+    help_text: str | None = None,
 ) -> str:
     name = e(field.path)
     ident = _ident(field)
@@ -1952,6 +2013,8 @@ def _input(
         )
     elif field.kind == "env":
         control = f'<textarea id="{ident}" name="{name}" rows=3 cols=34 placeholder="NAME=value"{hint}>{e(value)}</textarea>'
+    elif field.kind == "lines":
+        control = f'<textarea id="{ident}" name="{name}" rows=4 cols=34{hint}>{e(value)}</textarea>'
     elif field.kind == "secret":
         state = "set; leave empty to keep" if value else "not set"
         control = f'<input type=password id="{ident}" name="{name}" placeholder="{state}" autocomplete=off{hint}>'
@@ -1962,7 +2025,8 @@ def _input(
             f'<input type={kind}{step} id="{ident}" name="{name}" value="{e(value)}" '
             f'placeholder="{e(placeholder)}" size=30{hint}>'
         )
-    help_text = HELP.get(field.path, "")
+    if help_text is None:
+        help_text = HELP.get(field.path, "")
     note = f"<div class=source>{e(source)}</div>" if source else ""
     return (
         f'<div class="field{" error" if error else ""}"><label for="{ident}">{e(field.label)}</label>'
@@ -2560,7 +2624,9 @@ def issues_fragment(snapshot: Snapshot) -> str:
         listed,
         "Open issues",
     )
-    return _clock(snapshot.now) + f"{readouts}<div class=deck-grid>{board}</div>"
+    return (
+        _clock(snapshot.now) + _low_disk(snapshot) + f"{readouts}<div class=deck-grid>{board}</div>"
+    )
 
 
 def issues_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = ()) -> str:
@@ -2675,6 +2741,12 @@ def _claim_panel(detail: IssueDetail, now: datetime) -> str:
     return _panel("Claim", "Who works it, at which step, and until when.", content, "Claim")
 
 
+def _with(run: RunRecord) -> str:
+    """The other issues of the bundle the run worked."""
+    others = ", ".join(f"#{number}" for number in run.issues if number != run.issue)
+    return f" <span class=quiet>with {others}</span>" if others else ""
+
+
 def _runs_panel(detail: IssueDetail) -> str:
     if not detail.runs:
         content = "<p class=empty>No run has finished on this issue yet.</p>"
@@ -2683,7 +2755,7 @@ def _runs_panel(detail: IssueDetail) -> str:
             f"<tr><td class=nowrap>{run.started:%Y-%m-%d %H:%M}</td>"
             f"<td class=nowrap>{span(run.finished - run.started)}</td>"
             f"<td>{_holder(f'{run.manager or "?"}/{run.worker}', False)}</td>"
-            f"<td>{e(run.agent)}</td><td>{e(', '.join(run.models_used))}</td><td>{e(run.kind)}</td>"
+            f"<td>{e(run.agent)}</td><td>{e(', '.join(run.models_used))}</td><td>{e(run.kind)}{_with(run)}</td>"
             f"<td>{e(run.verdict)}</td></tr>"
             for run in detail.runs
         )

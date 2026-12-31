@@ -163,3 +163,16 @@ def test_the_answers_about_a_bundle_parse_and_only_a_plain_yes_fits() -> None:
     ]
     with pytest.raises(OutcomeError, match="number of its issue"):
         Outcome.parse(json.dumps({"outcome": "done", "summary": "ok", "bundle": [{"fits": True}]}))
+
+
+def test_an_issue_of_a_bundle_may_have_questions_of_its_own() -> None:
+    entry = {
+        "issue": 3,
+        "fits": True,
+        "reason": "Two readings.",
+        "questions": [{"text": "Which?", "options": ["a", "b"], "recommendation": "a"}],
+    }
+    outcome = Outcome.parse(json.dumps({"outcome": "done", "summary": "x", "bundle": [entry]}))
+    assert [question.text for question in outcome.bundle[0].questions] == ["Which?"]
+    assert not outcome.bundle[0].fits  # it waits for the answer, whatever else was said
+    assert "questions" in OUTCOME_SCHEMA["properties"]["bundle"]["items"]["required"]

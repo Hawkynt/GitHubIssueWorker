@@ -74,6 +74,11 @@ class RunEntry:
     finished: datetime
     active: bool | None = None
     models: tuple[str, ...] = ()
+    issues: tuple[int, ...] = ()
+    """All issues a bundle's run worked, its leader first; empty for an issue worked alone. They
+    share the run's time and cost (F4.11)."""
+    cost_usd: float | None = None
+    """What the whole run cost, None when its agent does not say."""
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -87,10 +92,13 @@ class RunEntry:
             "finished": _timestamp(self.finished),
             **({"active": self.active} if self.active is not None else {}),
             **({"models": list(self.models)} if self.models else {}),
+            **({"issues": list(self.issues)} if self.issues else {}),
+            **({"costUsd": self.cost_usd} if self.cost_usd is not None else {}),
         }
 
     @staticmethod
     def from_json(data: dict[str, Any]) -> RunEntry:
+        cost = data.get("costUsd")
         return RunEntry(
             manager=str(data["manager"]),
             worker=str(data["worker"]),
@@ -102,6 +110,8 @@ class RunEntry:
             finished=_parse_timestamp(data["finished"]),
             active=data.get("active") if isinstance(data.get("active"), bool) else None,
             models=tuple(str(model) for model in data.get("models") or ()),
+            issues=tuple(int(number) for number in data.get("issues") or ()),
+            cost_usd=float(cost) if isinstance(cost, int | float) else None,
         )
 
     @property
