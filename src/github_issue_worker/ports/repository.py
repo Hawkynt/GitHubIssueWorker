@@ -222,6 +222,10 @@ class RepositoryHost(Protocol):
         """Let the pull request go into ``base`` instead (F7.11)."""
         ...
 
+    def set_body(self, number: int, body: str) -> None:
+        """Replace the pull request's description."""
+        ...
+
     def close_issue(self, issue: int) -> None: ...
     def create_sub_issue(self, parent: int, title: str, body: str, labels: list[str]) -> int:
         """Open an issue and attach it to ``parent`` as a sub-issue; returns its number."""

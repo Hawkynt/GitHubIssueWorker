@@ -1317,3 +1317,21 @@ def test_the_configured_minimum_of_free_space_decides_and_is_read_live(tmp_path:
     runtime.config = parse('{"manager": {"minFreeDiskGb": 0}}')
     runtime.free_disk = lambda: 0.0
     assert manager.disk_shortage() == ""
+
+
+def test_bundles_are_off_by_default_and_a_repository_may_have_its_own_size() -> None:
+    config = parse(
+        json.dumps(
+            {
+                "defaults": {"bundle": {"max": 3}},
+                "repositories": [
+                    {"repository": "o/a"},
+                    {"repository": "o/b", "bundle": {"max": 1}},
+                    {"repository": "o/c", "bundle": {}},
+                ],
+            }
+        )
+    )
+    assert [repository_run(config, r).max_bundle for r in config.repositories] == [3, 1, 3]
+    plain = parse('{"repositories": [{"repository": "o/a"}]}')
+    assert repository_run(plain, plain.repositories[0]).max_bundle == 1

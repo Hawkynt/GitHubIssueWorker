@@ -614,6 +614,10 @@ class RuntimeBackend:
         stored = watch.store.read(issue) if watch else None
         if watch is None or stored is None or not stored.claim.state.holds:
             raise ActionError(f"{repository}#{issue} holds no claim")
+        if stored.claim.leader is not None:
+            raise ActionError(
+                f"{repository}#{issue} is worked with #{stored.claim.leader}; release that one"
+            )
         if stored.claim.holder.manager != self._runtime.manager_id and not force:
             raise ActionError(f"{repository}#{issue} is claimed by {stored.claim.holder}")
         watch.coordinator.release(ClaimHandle(stored.version, stored.claim), step="released")

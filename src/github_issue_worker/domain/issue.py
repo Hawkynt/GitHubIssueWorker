@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -45,3 +46,9 @@ class Comment:
     def is_own_output(self) -> bool:
         """Written by a manager, on any machine: it carries the hidden marker (F2.3)."""
         return MARKER_PREFIX in self.body
+
+
+def branch_name(issue: Issue) -> str:
+    """The branch an issue is worked on."""
+    slug = re.sub(r"[^a-z0-9]+", "-", issue.title.lower()).strip("-")[:40].rstrip("-")
+    return f"issue/{issue.number}-{slug or 'work'}"

@@ -64,6 +64,25 @@ def _changes(pull: PullRequest) -> str:
     return "\n".join(change_lines(lines))
 
 
+def finish_companion(
+    host: RepositoryHost,
+    coordinator: Coordinator,
+    handle: ClaimHandle,
+    said: str,
+    text: str,
+    consumed: int | None,
+) -> None:
+    """Close an issue that was merged with the one leading its bundle (F4.8). Every step may be
+    repeated; ``said`` is how an earlier attempt's comment is recognised."""
+    number = handle.claim.issue
+    if host.issue(number).state != "closed":
+        host.close_issue(number)
+    if not any(c.is_own_output and said in c.body for c in host.comments(number)):
+        host.comment(number, text)
+    host.set_worker_label(number, None)
+    coordinator.complete(handle, consumed=consumed)
+
+
 def finish(
     host: RepositoryHost,
     coordinator: Coordinator,
@@ -78,12 +97,16 @@ def finish(
     the run the merge is credited to."""
     if not issue.is_pull_request:
         said = f"Merged in {pull.url}"
+        text = f"{said} ({pull.merge_sha or 'by the merge train'}).\n\n{_changes(pull)}".strip()
+        for companion in coordinator.companions(handle.claim).values():
+            companion = coordinator.follow(companion, handle.claim)
+            consumed = handle.claim.consumed_through.comment
+            finish_companion(host, coordinator, companion, said, text, consumed)
         host.delete_branch(handle.claim.branch)
         if host.issue(issue.number).state != "closed":
             host.close_issue(issue.number)
         if not any(c.is_own_output and said in c.body for c in host.comments(issue.number)):
-            text = f"{said} ({pull.merge_sha or 'by the merge train'}).\n\n{_changes(pull)}"
-            host.comment(issue.number, text.strip())
+            host.comment(issue.number, text)
     clean()
     runs, run = credited(handle.claim.runs, clock.now())
     handle = coordinator.fence(handle)

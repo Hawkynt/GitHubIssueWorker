@@ -844,3 +844,9 @@ def test_a_stacked_pull_request_is_moved_and_its_distance_read() -> None:
     assert gh.behind("main", "abc")
     gh.retarget(5, "main")
     assert api.calls[-1] == ("PATCH", f"repos/{REPO}/pulls/5", {"base": "main"})
+
+
+def test_the_description_of_a_pull_request_is_replaced() -> None:
+    github, api = host({("PATCH", "repos/Hawkynt/ShiftDiff/pulls/7"): {}})
+    github.set_body(7, "+ a\n\nCloses #1")
+    assert api.calls[-1][-1] == {"body": "+ a\n\nCloses #1"}

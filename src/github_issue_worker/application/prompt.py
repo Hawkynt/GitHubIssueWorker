@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 
+from github_issue_worker.domain.bundle import own_labels
 from github_issue_worker.domain.conflict import OpenPull
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.work import RunKind
+
+
+@dataclass(frozen=True, slots=True)
+class Companion:
+    """An issue that is worked, or may be worked, together with the one of the run (F4.8)."""
+
+    issue: Issue
+    understanding: str | None = None
+
 
 _KIND = {
     RunKind.FIRST: "This is the first run on this issue.",
@@ -109,7 +120,18 @@ Write `.ghiw/outcome.json`, following the JSON schema in `.ghiw/outcome.schema.j
 - `threads`: on a pull request, one entry for every unresolved review thread listed below, by its
   id: the `reply` posted to it (what you changed, or why you did not), and `resolved` true when your
   change settles it; otherwise an empty list;
-- `waitFor`: 0.
+- `waitFor`: 0;
+- `bundle`: an empty list.
+"""
+
+TOGETHER = """\
+## Commits of a run with several issues
+
+This run works {issues} together, on this one branch and with one pull request. Everything above
+applies to each of them. Make one commit per issue, with its specification, tests, code and
+documentation, and put the issue's number at the end of the subject, like
+`+ retries are counted (#{example})`. No commit may contain or name two issues. Run the whole build
+and test suite once, after the last issue.
 """
 
 
@@ -135,7 +157,24 @@ Write `.ghiw/outcome.json` following `.ghiw/outcome.schema.json`:
 - `questions`: for `needs-input`, otherwise an empty list;
 - `subIssues`: {sub_issues};
 - `threads`: an empty list;
-- `waitFor`: {wait_for}.
+- `waitFor`: {wait_for};
+- `bundle`: {bundle}.
+"""
+
+BUNDLE = """\
+## Working several issues in this run
+
+The candidates listed above are queued issues of the same repository. Working some of them together
+with this issue saves a build, a test run and a pull request each. Put one entry per candidate in
+`bundle`: its number in `issue`, whether it `fits`, and the `reason` in one sentence.
+
+A candidate fits when it is small and clear, and either changes the same area or files as this issue
+or does not get in its way at all. It does not fit when it is large, when it needs a decision or an
+answer first, when it depends on something that is not merged yet, or when this issue is large
+itself. If in doubt it does not fit: it is then worked on its own, and nothing is lost.
+
+For each candidate that fits, `restatement` restates it in the same way as this issue; without one
+it does not fit. {labels}
 """
 
 WAIT = """\
@@ -156,6 +195,19 @@ def _open_pulls(pulls: Iterable[OpenPull]) -> list[str]:
         files = ", ".join(pull.files) + (f" and {more} more" if more > 0 else "")
         lines.append(f"- #{pull.number} {pull.title}: {files}")
     return lines
+
+
+def _candidate_labels(candidates: list[Companion], choices: Iterable[str]) -> str:
+    """How the candidates without a label get theirs (F4.1)."""
+    bare = [other.issue.number for other in candidates if not own_labels(other.issue)]
+    names = ", ".join(f"`{name}`" for name in sorted(choices))
+    if not bare or not names:
+        return "`labels` is an empty list."
+    listed = ", ".join(f"#{number}" for number in bare)
+    return (
+        f"For {listed}, which have no labels yet, choose one to three from exactly this list and "
+        f"put them in `labels`: {names}. For the others `labels` is an empty list."
+    )
 
 
 SPLIT = """\
@@ -184,9 +236,14 @@ def build_prompt(
     may_split: bool = False,
     open_pulls: Iterable[OpenPull] = (),
     may_wait: bool = False,
+    companions: Iterable[Companion] = (),
+    bundle_labels: Iterable[str] = (),
 ) -> str:
     """``may_split`` offers the understanding run to split the issue into sub-issues (F4.6), and
-    ``may_wait`` to put it off until one of ``open_pulls`` is closed (F4.7)."""
+    ``may_wait`` to put it off until one of ``open_pulls`` is closed (F4.7). ``companions`` are
+    the issues worked in the same run; to the understanding run they are candidates (F4.8)."""
+    others = list(companions)
+    numbers = {other.issue.number for other in others}
     parts = [
         f"# Issue #{issue.number} of {repository}: {issue.title}",
         "",
@@ -201,7 +258,8 @@ def build_prompt(
     if comments:
         parts += ["", "## Comments", ""]
         for comment in comments:
-            parts += [f"**{comment.author.login}** wrote:", "", comment.body.strip(), ""]
+            where = f" on #{comment.issue}" if comment.issue in numbers else ""
+            parts += [f"**{comment.author.login}** wrote{where}:", "", comment.body.strip(), ""]
 
     choices = sorted(label_choices) if label_choices is not None else None
     if understanding:
@@ -214,6 +272,18 @@ def build_prompt(
             "",
             understanding.strip(),
         ]
+    if others:
+        title = "Candidates for this run" if phase == "understand" else "Also worked in this run"
+        parts += ["", f"## {title}"]
+        for other in others:
+            parts += [
+                "",
+                f"### Issue #{other.issue.number}: {other.issue.title}",
+                "",
+                other.issue.body.strip() or "(no description)",
+            ]
+            if other.understanding and phase != "understand":
+                parts += ["", "Agreed understanding:", "", other.understanding.strip()]
     listed = _open_pulls(open_pulls)
     if listed:
         parts += [
@@ -233,14 +303,20 @@ def build_prompt(
             UNDERSTAND.format(
                 sub_issues=offer if may_split else "an empty list",
                 wait_for=wait if may_wait else "0",
+                bundle="one entry per candidate, see below" if others else "an empty list",
             ),
         ]
         if may_split:
             parts.append(SPLIT)
         if may_wait:
             parts.append(WAIT)
+        if others:
+            parts.append(BUNDLE.format(labels=_candidate_labels(others, bundle_labels)))
     else:
         parts += ["", CONTRACT]
+        if others:
+            listing = ", ".join(f"#{number}" for number in (issue.number, *sorted(numbers)))
+            parts.append(TOGETHER.format(issues=listing, example=others[0].issue.number))
     if choices:
         parts += [
             "## Labels",

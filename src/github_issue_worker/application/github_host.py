@@ -638,6 +638,9 @@ class GitHubHost:
     def retarget(self, number: int, base: str) -> None:
         self._write("PATCH", self._path(f"pulls/{number}"), body={"base": base})
 
+    def set_body(self, number: int, body: str) -> None:
+        self._write("PATCH", self._path(f"pulls/{number}"), body={"body": body})
+
     def create_sub_issue(self, parent: int, title: str, body: str, labels: list[str]) -> int:
         data = self._write(
             "POST", self._path("issues"), body={"title": title, "body": body, "labels": labels}

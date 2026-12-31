@@ -232,6 +232,9 @@ class FakeHost:
         self.retargeted.append((number, base))
         self.pulls[number] = replace(self.pulls[number], base_ref=base)
 
+    def set_body(self, number: int, body: str) -> None:
+        self.pulls[number] = replace(self.pulls[number], body=body)
+
     def close_issue(self, issue: int) -> None:
         self.closed.append(issue)
 
