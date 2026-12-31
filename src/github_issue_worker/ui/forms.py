@@ -31,6 +31,9 @@ SECRETS = frozenset({"ui.token"})
 MULTILINE = frozenset({"instructions"})
 ACRONYMS = {"Ci": "CI", "ci": "CI", "usd": "USD", "gb": "GB"}
 
+LABELS = {"bundle.max": "Issues per run", "defaults.bundle.max": "Issues per run"}
+"""Fields whose key says too little without its section."""
+
 HELP: dict[str, str] = {
     "manager.name": "Shown in logs, in the fleet view and in claims. Default: the host name.",
     "manager.tags": "Capabilities of this machine, matched against needs:<tag> issue labels.",
@@ -105,6 +108,7 @@ HELP: dict[str, str] = {
     "areas.worker": "Takes the area's issues when it is free; otherwise another worker does.",
     "areas.instructions": "Added to the brief of every run in the area.",
     "areas.maxActiveIssues": "Issues of the area at once, across all machines. Empty: no limit.",
+    "defaults.bundle.max": "Issues one run may work together when they fit. 1: each on its own.",
 }
 
 
@@ -175,7 +179,7 @@ def fields_of(
             kind, choices = "env", ()
         else:
             kind, choices = "text", ()
-        found.append(FormField(path, _label(alias), kind, choices, optional))
+        found.append(FormField(path, LABELS.get(path) or _label(alias), kind, choices, optional))
     return found
 
 

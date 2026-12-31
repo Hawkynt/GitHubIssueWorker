@@ -13,6 +13,7 @@ from github_issue_worker.application.coordinator import Coordinator
 from github_issue_worker.application.manager import RepositoryWatch
 from github_issue_worker.configuration import parse
 from github_issue_worker.domain.area import Area
+from github_issue_worker.domain.bundle import Bundle
 from github_issue_worker.domain.claim import ClaimState, Holder
 from github_issue_worker.domain.issue import Issue
 from github_issue_worker.domain.outcome import Outcome, SubIssue
@@ -21,6 +22,7 @@ from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.github import GitHubError
 from github_issue_worker.wiring import RepositoryRun, Runtime
 from tests.application.run_fakes import FakeHost, FakeWorkspace
+from tests.application.test_bundle import BundleFixture
 from tests.application.test_issue_run import Harness, done, ok, step
 from tests.application.test_manager import ME, POLICY, T0, Fixture, issue, slot
 from tests.fakes import InMemoryClaimStore
@@ -217,6 +219,70 @@ def test_given_a_long_queue_in_a_full_area_then_the_claims_are_read_once_a_pass(
     f.new_issues(*(issue(number, UI, number) for number in range(1, 9)))
     f.manager.tick()
     assert f.runs == [] and len(listed) == 1
+
+
+# --- several issues in one run (F4.8) ------------------------------------------------------------
+
+
+def gathered(f: Fixture) -> tuple[int, ...]:
+    """What was claimed along with issue 1, while its run goes on."""
+    f.watch.max_bundle = 3
+    f.manager.spawn = lambda job: None
+    f.manager.tick()
+    claim = f.store.current(1)
+    assert claim is not None
+    return claim.companions
+
+
+def test_given_a_full_area_then_its_issue_is_not_taken_along_by_a_run_outside_it() -> None:
+    f = Fixture([slot("free")])
+    f.watch.areas = (Area("area:ui", max_active_issues=1),)
+    held(f, 10, UI)
+    f.new_issues(issue(1), issue(2, UI, 1), issue(3, CORE, 2))
+    assert gathered(f) == (3,)
+
+
+def test_given_an_area_with_one_place_then_a_run_takes_several_of_its_issues_along() -> None:
+    f = Fixture([slot("free")])
+    f.watch.areas = (Area("area:ui", max_active_issues=1),)
+    f.new_issues(issue(1), issue(2, UI, 1), issue(3, UI, 2))
+    assert gathered(f) == (2, 3)
+
+
+@pytest.mark.parametrize(("limit", "starts"), [(1, False), (2, True)])
+def test_given_a_bundle_in_an_area_then_it_counts_as_one(limit: int, starts: bool) -> None:
+    f = Fixture([slot("free")])
+    f.watch.areas = (Area("area:ui", max_active_issues=limit),)
+    for number, bundle in ((10, Bundle(10, (11, 12))), (11, Bundle(10)), (12, Bundle(10))):
+        f.host.issues[number] = issue(number, CORE if number == 10 else UI)
+        claim = POLICY.new_claim(number, Holder("other", "w"), T0, f"issue/{number}")
+        f.store.force_create(claim.replace(state=ClaimState.WORKING, bundle=bundle))
+    f.new_issues(issue(1, UI))
+    f.manager.tick()
+    assert (f.store.current(1) is not None) == starts
+
+
+@pytest.mark.parametrize(("busy", "along"), [(False, ()), (True, (2,))])
+def test_given_an_issue_with_a_preferred_worker_then_only_a_busy_one_lets_it_be_taken_along(
+    busy: bool, along: tuple[int, ...]
+) -> None:
+    f = Fixture([slot("first", priority=1), slot("painter", priority=9, busy=busy)])
+    f.watch.areas = (Area("area:ui", worker="painter"),)
+    f.new_issues(issue(1), issue(2, UI, 1))
+    assert gathered(f) == along
+
+
+def test_given_a_run_on_issues_of_two_areas_then_the_brief_has_the_instructions_of_both(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    f.watch.areas = AREAS
+    f.new_issues(issue(1, UI), issue(2, CORE, 1))
+    f.manager.tick()
+    phases = [phase for _, phase, _ in f.prompts]
+    assert phases == ["understand", "implement"]
+    for _, _, brief in f.prompts:
+        assert "Render every page." in brief and "No I/O here." in brief
 
 
 # --- the brief ----------------------------------------------------------------------------------

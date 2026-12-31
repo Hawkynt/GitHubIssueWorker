@@ -1,0 +1,563 @@
+"""F4.8: several issues that fit together are worked in one run."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from github_issue_worker.application.coordinator import ClaimHandle
+from github_issue_worker.application.issue_run import IssueRun, RunSettings, Verdict
+from github_issue_worker.application.manager import Manager, RepositoryWatch, WorkerSlot
+from github_issue_worker.application.repository_removal import release_repository
+from github_issue_worker.domain.backlog import BacklogFilter
+from github_issue_worker.domain.bundle import Bundle
+from github_issue_worker.domain.claim import Claim, ClaimState, Holder
+from github_issue_worker.domain.issue import Comment, Issue
+from github_issue_worker.domain.outcome import BundleAnswer, Outcome, Question
+from github_issue_worker.domain.work import RunKind
+from github_issue_worker.ports.agents import AgentRun, RunReport, UsageLimit
+from github_issue_worker.ports.github import GitHubError
+from tests.application.run_fakes import FakeWorkspace
+from tests.application.test_backlog import backlog, changed, old
+from tests.application.test_manager import ME, OWNER, Fixture, issue, slot
+
+OTHER = "laptop-01ab"
+QUESTION = Question("Which one?", ("a", "b"), "a")
+
+
+class BundleFixture(Fixture):
+    """The manager with real issue runs, on a faked host, workspace and agent."""
+
+    def __init__(self, tmp_path: Path, method: str = "squash", most: int = 3) -> None:
+        super().__init__([slot("claude")])
+        self.method = method
+        self.workspace = FakeWorkspace(tmp_path)
+        self.workspace.head_listener = self.host.head_of.__setitem__
+        self.host.link_listener = self.workspace.remote.__setitem__
+        self.watch.max_bundle = most
+        self.watch.merge_train = method == "train"
+        self.manager.run_issue = self.work
+        self.unfit: set[int] = set()
+        self.understand: Callable[[RunReport], RunReport] = lambda report: report
+        self.implement: Callable[[int], RunReport | None] = lambda number: None
+        self.prompts: list[tuple[int, str, str]] = []
+        self.verified = 0
+
+    def commits(self, number: int, *issues: int) -> None:
+        for item in issues:
+            self.workspace.add_commit(number, f"+ part (#{item})\n\n+ change of {item}")
+
+    def agent(self, number: int, run: AgentRun) -> RunReport:
+        claim = self.claim(number)
+        first = "understand the issue, change nothing" in run.prompt
+        self.prompts.append((number, "understand" if first else "implement", run.prompt))
+        if first:
+            answers = tuple(
+                BundleAnswer(n, n not in self.unfit, f"reason {n}", f"Restated {n}.")
+                for n in claim.companions
+            )
+            return self.understand(
+                RunReport("s", Outcome("done", "ok", restatement="Restated.", bundle=answers))
+            )
+        special = self.implement(number)
+        if special is not None:
+            return special
+        if not self.workspace.trees[number]:
+            self.commits(number, number, *claim.companions)
+        return RunReport("s", Outcome("done", "ok"))
+
+    def work(
+        self,
+        watch: RepositoryWatch,
+        worker: WorkerSlot,
+        handle: ClaimHandle,
+        item: Issue,
+        comments: tuple[Comment, ...],
+        kind: RunKind,
+    ) -> Verdict:
+        worker.worked = True
+
+        def verify(tree: Path) -> tuple[bool, str]:
+            self.verified += 1
+            return True, "green"
+
+        return IssueRun(
+            host=self.host,
+            workspace=self.workspace,
+            coordinator=self.coordinator,
+            agent=lambda run: self.agent(item.number, run),
+            verify=verify,
+            sessions={},
+            clock=self.clock,
+            sleep=lambda seconds: self.clock.advance(timedelta(seconds=seconds)),
+            settings=RunSettings(worker=worker.name, merge_method=self.method, areas=watch.areas),
+            trusted=lambda login: True,
+        ).run(handle, item, comments, kind)
+
+    def claim(self, number: int) -> Claim:
+        claim = self.store.current(number)
+        assert claim is not None
+        return claim
+
+    def later(self, by: timedelta = timedelta(minutes=6)) -> None:
+        self.clock.advance(by)
+        self.manager.tick()
+
+    def say(self, on: int, comment: int, body: str) -> None:
+        said = Comment(comment, on, OWNER, body, self.clock.now(), self.clock.now())
+        self.host.issue_comments.append(said)
+
+    def told(self, number: int) -> str:
+        return "\n".join(body for on, body in self.host.posted if on == number)
+
+    def runs_of(self, phase: str) -> list[int]:
+        return [number for number, what, _ in self.prompts if what == phase]
+
+    def three(self) -> None:
+        self.new_issues(*(issue(n, minutes=n) for n in (1, 2, 3)))
+        self.manager.tick()
+
+
+def label(f: BundleFixture, number: int, *labels: str) -> None:
+    f.host.issues[number] = replace(f.host.issues[number], labels=frozenset(labels))
+
+
+def another_manager(f: BundleFixture) -> Manager:
+    return Manager(
+        manager_id=OTHER,
+        manager_tags=frozenset(),
+        repositories=[replace(f.watch)],
+        workers=[slot("codex", "codex", "b")],
+        poll=f.poll,
+        poll_states={},
+        limits=f.limits,
+        clock=f.clock,
+        trusted_users=(),
+        run_issue=f.work,
+        spawn=lambda job: job(),
+    )
+
+
+def test_three_small_issues_end_in_one_test_run_and_are_all_closed(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.new_issues(*(issue(n, minutes=n) for n in (1, 2, 3)))
+    f.say(3, 5, "Mind the tabs.")
+    f.manager.tick()
+
+    assert f.runs_of("understand") == f.runs_of("implement") == [1]
+    assert f.verified == 1 and len(f.workspace.pushes) == 1
+    assert sorted(f.host.closed) == [1, 2, 3] and f.host.merged == [(100, "squash", "c3")]
+    pull = f.host.pulls[100]
+    assert pull.title == "+ Issue 1 (with #2, #3)"
+    assert pull.body.endswith("\n\nCloses #1\nCloses #2\nCloses #3")
+    for number in (1, 2, 3):
+        claim = f.claim(number)
+        assert claim.state is ClaimState.DONE and claim.bundle is None
+        assert f.host.worker_label[number] is None
+        assert "Merged in https://x/pull/100" in f.told(number)
+    assert "Restated 2." in f.told(2) and "- #3 fits: reason 3" in f.told(1)
+    brief = f.prompts[-1][2]
+    assert "### Issue #2: Issue 2" in brief and "Restated 3." in brief
+    assert "wrote on #3:\n\nMind the tabs." in brief and "one commit per issue" in brief
+
+
+def test_by_default_every_issue_has_its_own_run(tmp_path: Path) -> None:
+    assert RepositoryWatch.__dataclass_fields__["max_bundle"].default == 1
+    f = BundleFixture(tmp_path, most=1)
+    f.three()
+    f.later()
+    f.later()
+    assert f.runs_of("implement") == [1, 2, 3] and f.verified == 3
+
+
+def test_no_more_issues_than_the_limit_are_claimed(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, most=2)
+    f.three()
+    assert "Closes #2" in f.host.pulls[100].body and "Closes #3" not in f.host.pulls[100].body
+    assert f.runs_of("implement") == [1, 3]  # the worker was free again
+
+
+def test_what_does_not_fit_is_released_at_once_and_worked_on_its_own(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.unfit = {2}
+    seen: list[tuple[ClaimState, str | None]] = []
+
+    def look(number: int) -> None:
+        if number == 1:
+            seen.append((f.claim(2).state, f.host.worker_label[2]))
+
+    f.implement = look
+    f.three()
+    assert seen == [(ClaimState.RELEASED, "worker:queued")]
+    assert f.host.pulls[100].body.endswith("Closes #1\nCloses #3")
+    assert "Restated 2." not in f.told(2) and "- #2 is worked on its own: reason 2" in f.told(1)
+    f.later()
+    assert f.runs_of("understand") == f.runs_of("implement") == [1, 2]
+    assert sorted(f.host.closed) == [1, 2, 3]
+
+
+def test_urgent_started_and_unserved_issues_are_not_taken_along(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, most=9)
+    f.coordinator.claim(4, Holder(OTHER, "codex"), "issue/4")
+    f.new_issues(
+        issue(1),
+        issue(2, frozenset({"agent:codex"}), 1),
+        issue(4, minutes=2),
+        issue(5, minutes=3),
+    )
+    f.manager.tick()
+    assert sorted(f.host.closed) == [1, 5]
+    f.new_issues(issue(6, frozenset({"priority:high"})), issue(7, minutes=1))
+    f.manager.tick()
+    assert f.runs_of("implement") == [1, 6, 7]
+
+
+def test_a_question_before_the_work_frees_the_others(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    asks = RunReport("s", Outcome("needs-input", "Unclear.", questions=(QUESTION,)))
+    f.understand = lambda report: asks if f.runs_of("understand") == [1] else report
+    f.three()
+    f.later()
+    assert f.claim(1).bundle is None and f.runs_of("implement") == [2, 3]
+    assert sorted(f.host.closed) == [2, 3] and f.claim(1).step == "needs-input"
+
+
+def test_a_question_during_the_work_holds_the_bundle_until_one_of_them_is_answered(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    asks = RunReport("s", Outcome("needs-input", "Unclear.", questions=(QUESTION,)))
+    f.implement = lambda number: asks
+    f.three()
+    for number in (1, 2, 3):
+        assert f.host.worker_label[number] == "worker:needs-input"
+        assert f.claim(number).state is ClaimState.RELEASED
+    assert "Worked together with #1" in f.told(3)
+    f.later()
+    assert f.runs_of("implement") == [1]
+
+    f.implement = lambda number: None
+    f.say(3, 50, "Take a.")
+    f.new_issues(f.host.issues[3])
+    f.manager.tick()
+    f.later()
+    assert f.runs_of("implement") == [1, 1] and "Take a." in f.prompts[-1][2]
+    assert sorted(f.host.closed) == [1, 2, 3]
+
+
+def test_two_managers_racing_never_work_one_issue_twice(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.new_issues(*(issue(n, minutes=n) for n in (1, 2, 3)))
+    join = f.coordinator.join
+
+    def beaten(number: int, *args: object, **kwargs: object) -> ClaimHandle | None:
+        if number == 2:
+            f.store.interleave_before_write = lambda: f.store.force_create(
+                replace(f.claim(1), issue=2, holder=Holder(OTHER, "codex"), bundle=None)
+            )
+        return join(number, *args, **kwargs)  # type: ignore[arg-type]
+
+    f.watch.coordinator = _Racing(f, beaten)  # type: ignore[assignment]
+    f.manager.tick()
+    assert sorted(f.host.closed) == [1, 3]
+    assert f.claim(2).holder == Holder(OTHER, "codex") and f.claim(2).state.holds
+
+
+class _Racing:
+    """The fixture's coordinator with another ``join``."""
+
+    def __init__(self, f: BundleFixture, join: Callable[..., ClaimHandle | None]) -> None:
+        self._coordinator, self.join = f.coordinator, join
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._coordinator, name)
+
+
+def test_another_manager_leaves_the_bundle_alone_and_takes_all_of_it_over(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+
+    def crash(number: int) -> RunReport:
+        raise RuntimeError("power cut")
+
+    f.implement = crash
+    f.three()
+    assert f.claim(1).bundle == Bundle(1, (2, 3), agreed=True)
+
+    f.implement = lambda number: None
+    f.manager = another_manager(f)
+    f.new_issues(*(f.host.issues[n] for n in (1, 2, 3)))
+    f.manager.tick()
+    assert f.runs_of("implement") == [1]
+
+    f.new_issues(*(f.host.issues[n] for n in (2, 3, 1)))
+    f.later(timedelta(days=9))
+    assert f.runs_of("implement") == [1, 1] and sorted(f.host.closed) == [1, 2, 3]
+    assert {f.claim(n).holder for n in (1, 2, 3)} == {Holder(OTHER, "codex")}
+
+
+def test_a_restart_continues_the_bundle_and_the_worker_is_free_afterwards(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.implement = lambda number: RunReport("s", None, limit=UsageLimit("limit", None))
+    f.three()
+    assert {f.claim(n).state for n in (1, 2, 3)} == {ClaimState.PAUSED}
+    assert {f.host.worker_label[n] for n in (1, 2, 3)} == {"worker:paused"}
+
+    f.implement = lambda number: None
+    f.manager = replace(another_manager(f), manager_id=ME, workers=[slot("claude")])
+    f.later()
+    assert sorted(f.host.closed) == [1, 2, 3]
+    f.new_issues(issue(9))
+    f.manager.tick()
+    assert 9 in f.host.closed
+
+
+def test_candidates_a_crash_left_unnamed_are_freed(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.host.issues.update({1: issue(1), 2: issue(2)})
+    assert f.coordinator.claim(1, Holder(ME, "claude"), "issue/1") is not None
+    assert f.coordinator.join(2, 1, Holder(ME, "claude"), "issue/2") is not None
+    for _ in range(3):
+        f.later()
+    assert sorted(f.host.closed) == [1, 2] and f.runs_of("understand") == [2]
+
+
+def test_commits_that_do_not_name_their_issue_are_sent_back(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+
+    def sloppy(number: int) -> None:
+        if not f.workspace.trees[number]:
+            f.commits(number, 1, 2)
+        else:
+            f.commits(number, 3)
+
+    f.implement = sloppy
+    f.three()
+    assert f.runs_of("implement") == [1, 1]
+    assert "No commit names #3" in f.prompts[-1][2] and sorted(f.host.closed) == [1, 2, 3]
+
+
+def test_the_merge_train_takes_the_bundle_as_one_pull_request(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.three()
+    assert {f.host.worker_label[n] for n in (1, 2, 3)} == {"worker:train"}
+    assert {f.claim(n).step for n in (1, 2, 3)} == {"train"}
+    f.later()
+    assert f.runs_of("implement") == [1]
+
+    f.host.pulls[100] = replace(f.host.pulls[100], merged=True, state="closed", merge_sha="5afe")
+    f.later()
+    assert sorted(f.host.closed) == [1, 2, 3]
+    for number in (1, 2, 3):
+        assert f.claim(number).state is ClaimState.DONE and f.host.worker_label[number] is None
+        assert "(5afe)" in f.told(number)
+
+
+def test_a_comment_on_any_issue_of_a_bundle_wakes_it_at_the_train(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.three()
+    f.say(2, 60, "Also on Windows.")
+    f.later()
+    assert f.runs_of("implement") == [1, 1] and "wrote on #2:" in f.prompts[-1][2]
+    f.later()
+    assert f.runs_of("implement") == [1, 1]
+
+
+def test_a_skipped_issue_is_taken_out_with_its_commits_and_its_closing_line(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.three()
+    f.implement = lambda number: label(f, 2, "worker:skip")
+    f.say(1, 60, "One more thing.")
+    f.later()
+    assert f.claim(2).step == "skipped" and f.host.worker_label[2] is None
+    assert f.claim(1).bundle == Bundle(1, (3,), agreed=True, left=(2,))
+    assert f.host.worker_label[3] == "worker:queued"
+
+    def take_out(number: int) -> None:
+        tree = f.workspace.trees[number]
+        tree[:] = [commit for commit in tree if "#2" not in commit.message]
+
+    f.implement = take_out
+    f.new_issues(f.host.issues[1])
+    f.manager.tick()
+    f.later()
+    assert "- + part (#2)" in f.prompts[-1][2]
+    assert f.host.pulls[100].body.endswith("Closes #1\nCloses #3")
+    assert f.claim(1).step == f.claim(3).step == "train" and f.claim(2).step == "skipped"
+
+
+@pytest.mark.parametrize("how", ["closed", "skipped"])
+def test_the_others_go_on_when_their_leader_is_closed_or_skipped(tmp_path: Path, how: str) -> None:
+    f = BundleFixture(tmp_path)
+    asks = RunReport("s", Outcome("needs-input", "Unclear.", questions=(QUESTION,)))
+    f.implement = lambda number: asks
+    f.three()
+    f.implement = lambda number: None
+    if how == "closed":
+        f.host.issues[1] = replace(f.host.issues[1], state="closed")
+    else:
+        label(f, 1, "worker:skip")
+    f.new_issues(f.host.issues[1])
+    for _ in range(4):
+        f.later()
+    assert sorted(f.host.closed) == [2, 3]
+    left = f.claim(1).bundle
+    assert left is not None and left.issues == () and left.left == (2, 3)
+
+
+def test_a_bundle_counts_as_one_active_issue(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.manager.workers.append(slot("second", account="b"))
+    f.watch.max_active_issues_per_repository = 2
+    f.implement = lambda number: (
+        RunReport("s", None, limit=UsageLimit("limit", None)) if number == 1 else None
+    )
+    f.new_issues(*(issue(n, minutes=n) for n in (1, 2, 3, 4)))
+    f.manager.tick()
+    assert f.claim(1).state is ClaimState.PAUSED and f.host.closed == [4]
+
+
+def test_two_managers_polling_the_same_issues_share_them_without_overlap(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, most=2)
+    second = another_manager(f)
+    items = [issue(n, minutes=n) for n in (1, 2, 3, 4)]
+
+    def meanwhile(report: RunReport) -> RunReport:
+        if f.runs_of("understand") == [1]:
+            f.new_issues(*items)  # the other manager polls while the first one is at work
+            second.tick()
+        return report
+
+    f.understand = meanwhile
+    f.new_issues(*items)
+    f.manager.tick()
+    f.later()
+    assert f.runs_of("implement") == [3, 1]
+    assert sorted(f.host.closed) == [1, 2, 3, 4]
+    assert {n: f.claim(n).holder.manager for n in (1, 2, 3, 4)} == {
+        1: ME,
+        2: ME,
+        3: OTHER,
+        4: OTHER,
+    }
+
+
+def test_removing_the_repository_checkpoints_the_one_worktree_of_a_bundle(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.implement = lambda number: RunReport("s", None, limit=UsageLimit("limit", None))
+    f.three()
+    saved: list[int] = []
+
+    def checkpoint(repository: str, number: int, branch: str, base: str) -> str:
+        saved.append(number)
+        return "snapshot"
+
+    f.workspace.checkpoint = checkpoint  # type: ignore[method-assign]
+    release_repository(f.watch, ME, f.workspace, "main")
+    assert saved == [1] and {f.claim(n).state for n in (1, 2, 3)} == {ClaimState.RELEASED}
+
+
+def test_a_crash_while_the_merged_issues_are_closed_is_finished_by_the_next_run(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.three()
+    f.host.pulls[100] = replace(f.host.pulls[100], merged=True, state="closed", merge_sha="5afe")
+    close, failed = f.host.close_issue, []
+
+    def once(number: int) -> None:
+        if number == 3 and not failed:
+            failed.append(number)
+            raise GitHubError(502, "bad gateway")
+        close(number)
+
+    f.host.close_issue = once  # type: ignore[method-assign]
+    f.later()
+    assert (
+        failed and f.claim(2).state is ClaimState.DONE and f.claim(3).state is not ClaimState.DONE
+    )
+    f.later()
+    f.later()
+    assert sorted(f.host.closed) == [1, 2, 3] and f.runs_of("implement") == [1]
+    assert {f.claim(n).state for n in (1, 2, 3)} == {ClaimState.DONE}
+    assert f.told(2).count("Merged in") == 1
+
+
+def test_candidates_nobody_judged_before_a_crash_are_let_go(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+
+    def crash(report: RunReport) -> RunReport:
+        raise RuntimeError("power cut")
+
+    f.understand = crash
+    f.three()
+    assert f.claim(2).leader == 1 and f.claim(1).bundle == Bundle(1, (2, 3))
+    f.understand = lambda report: report
+    for _ in range(3):
+        f.later()
+    assert f.host.pulls[100].body.endswith("\n\nCloses #1")
+    assert sorted(f.host.closed) == [1, 2, 3]
+
+
+def test_given_fewest_issues_first_when_bundled_then_the_others_no_longer_wait(
+    tmp_path: Path,
+) -> None:
+    # F3.10, F3.11: they were offered in the same pass as the issue that took them along.
+    f = BundleFixture(tmp_path, most=2)
+    f.manager.order = "fewest-issues"
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    f.three()
+    assert len(jobs) == 1
+    assert f.claim(1).companions == (2,)
+    assert [(place.number, place.position) for place in f.manager.places] == [(3, 1)]
+    assert f.host.worker_label.get(2) != "worker:queued"
+    assert f.host.worker_label[3] == "worker:queued"
+
+
+def test_given_a_backlog_filter_when_bundled_then_an_issue_left_out_is_not_taken_along(
+    tmp_path: Path,
+) -> None:
+    # F2.9: it was edited, so the poll reports it, but its label keeps it out of the backlog.
+    f = BundleFixture(tmp_path)
+    f.watch.backlog = BacklogFilter.of([], ["roadmap"])
+    backlog(f, old(1), old(2, "roadmap"))
+    changed(f, old(2, "roadmap"))
+    f.manager.tick()
+    assert f.runs_of("implement") == [1]
+    assert f.store.current(2) is None and f.host.closed == [1]
+
+
+def test_given_a_new_issue_leads_when_bundled_then_the_backlog_is_taken_along(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    backlog(f, old(1, "priority:low"))
+    f.new_issues(issue(9))
+    f.manager.tick()
+    assert len(jobs) == 1
+    assert f.claim(9).companions == (1,)
+
+
+def test_given_a_backlog_limit_when_bundled_then_every_issue_of_the_bundle_counts(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    f.watch.backlog = BacklogFilter(limit=2)
+    backlog(f, *(old(n) for n in range(1, 5)))
+    for _ in range(4):
+        f.manager.tick()
+    assert f.claim(1).companions == (2,)
+    assert not {3, 4} & set(f.host.worker_label)
+    jobs.pop()()
+    f.manager.tick()
+    assert f.claim(3).state.holds

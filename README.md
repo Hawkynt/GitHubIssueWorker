@@ -477,6 +477,26 @@ sub-issue closed as not planned leaves the parent open for you. Sub-issues are n
 and a manager that crashed half-way reuses the sub-issues that already exist instead of creating
 them twice. `splitIssues: false` turns splitting off.
 
+**Several issues in one run.** Every run costs an understanding run, a build, a test run and a pull
+request. With `bundle.max` above 1, a worker that starts a new issue claims up to `max - 1` further
+queued issues of the repository along with it, those that share a label with it first. The
+understanding run is shown them as candidates and says of each whether it fits and why: the same
+area or files, or small ones that do not get in each other's way. The restatement comment names the
+answer; what does not fit goes back to the queue at once and is not offered to a bundle again. The
+issues that fit get their own restatement and are worked together: one worktree and branch, one
+commit per issue that names it (`+ retries are counted (#43)`), one build and test run, and one pull
+request that closes them all.
+
+- Only issues nobody has started on are taken along. Pull requests, sub-issues, `priority:high`
+  issues and issues that wait for an answer never are, and large ones do not fit.
+- When the first issue turns into a question, a split or a wait before any work began, the others go
+  back to the queue at once. So they do when the first issue is closed or labelled `worker:skip`.
+- Once the work has begun the bundle stays together: a question, a pause or the merge train holds
+  all of its issues, each with the label and a comment that says where to answer. A trusted comment
+  on any of them continues the work.
+- `worker:skip` on one of the others takes only that one out: the run stops, and the next one removes
+  its commits and its `Closes` line before anything else is pushed.
+
 The manager then hands the issue to its worker's agent with a fixed working contract, and checks
 the result itself instead of trusting the report. The contract, in order:
 
@@ -811,6 +831,12 @@ The claim's `claim.json` records:
 
 Two more fields appear when they apply: `conflictRepair` (`head`, `base`, `attempts`), the last
 attempt to repair a [conflict](#conflicts), and `waitFor`, the pull request a new issue waits for.
+A third, `bundle`, marks issues that are [worked in one run](#-how-an-issue-is-worked): `id` is the
+number of the first issue, which leads the bundle, and on the leader's claim `issues` lists the
+others, `agreed` says that the understanding run chose them, and `left` lists those taken out since.
+Each of the others has a claim of its own with the same `id`. It follows the leader's: no manager
+claims it by itself, and whoever claims or takes over the leader takes the whole bundle. Managers
+older than this field do not know that, so update all of them before setting `bundle.max`.
 
 `model` is the model the holder runs, so other managers can show it. `runs` lists every finished
 run on the issue, by any manager, appended with a compare-and-swap like every claim write. The
@@ -818,7 +844,8 @@ cockpit's statistics come from the `runs` of all claims in the watched repositor
 on different machines that watch the same repositories compute the same numbers; time to merge runs
 from the issue's first run since its last merge, wherever that ran.
 
-**One claim per worker, held up to seven days.** A worker holds at most one claim. The claim is valid
+**One claim per worker, held up to seven days.** A worker holds at most one claim, or those of one
+bundle. The claim is valid
 until `expiresAt`, seven days after its last renewal. The manager renews it at every step, every
 checkpoint, and at least once a day while it is running. Another worker may take a claim over only
 once it has not been renewed for **eight days**: the seven days of validity plus one day of grace, so
@@ -853,7 +880,9 @@ claim cannot overwrite or merge somebody else's work.
 
 **No reservations.** A worker claims an issue only when, at that moment, it holds no other claim, it
 is eligible for the issue (routing labels), its installation is available, and its account is not
-limited and is below its claim-stop threshold. It never queues claims ahead of time.
+limited and is below its claim-stop threshold. It never queues claims ahead of time: the candidates
+of a bundle are claimed with the issue it starts and, unless they are worked with it, released by the
+understanding run.
 
 **No double work.** Pollers on every manager only find *candidates*. Whether an event still needs
 work is decided by the claim's `consumedThrough`: a comment counts as handled only once the holder has
@@ -920,7 +949,8 @@ count, the step the last holder reached, the last holder and its last renewal, a
 4): a worker does not claim when it already sees that many live claims in the repository. Two
 managers racing can exceed it briefly. Working and paused claims count across all managers, even
 when their manager is offline or their issue is absent from the current poll. They count through
-claim validity and grace; released, done and abandoned claims do not count. Full repositories keep
+claim validity and grace; released, done and abandoned claims do not count, and a bundle counts as
+one. Full repositories keep
 new candidates pending for later polls, while existing holders may continue or resume. Each manager
 uses its own effective default or repository override, including live configuration changes.
 
@@ -943,12 +973,15 @@ worker. This is `fleet.order: "weight"`, the default.
   still decide who may take it at all.
 - `maxActiveIssues` is a soft limit like the one of the repository, which holds as well: working and
   paused claims of all managers count. Issues of a full area stay queued, and the issues behind them
-  go first. Work that already holds a claim goes on.
+  go first. Work that already holds a claim goes on. A [bundle](#-how-an-issue-is-worked) counts as one in every
+  area its issues belong to.
 
 An item with the labels of several areas belongs to each of them: it gets all their instructions,
 starts only when none is full, and prefers any of their workers. An issue that gets its area label
 from triage has the instructions from its next run on and counts from then on; the sub-issues of a
-split issue inherit its area labels. The labels are yours to create. Areas are read by the manager
+split issue inherit its area labels. A run on several issues has the instructions of all their areas;
+an issue whose area is full, or whose preferred worker is free, is not taken along by another
+worker's run. The labels are yours to create. Areas are read by the manager
 that has them in its configuration, so give all managers of a repository the same.
 
 **Few open issues first** is the other order, `fleet.order: "fewest-issues"`; `priority` then has no
@@ -1254,6 +1287,7 @@ first, and a moved UI listener reopens on its new address.
 | `checksTimeout` | 2 h | How long a mergeable-looking pull request may wait for required checks or a review before it is labelled `worker:awaiting-review` and released. |
 | `build` / `test` | detected | Verification commands. Detected from `AGENTS.md`/`CONTRIBUTING.md`, then from the stack (`*.sln[x]`, `package.json`, `pyproject.toml`, `Cargo.toml`, …). |
 | `splitIssues` | `true` | Let the understanding run split a large issue with independent parts into sub-issues that are worked in parallel. |
+| `bundle.max` | 1 | How many issues one run may work together when they fit, see [How an issue is worked](#-how-an-issue-is-worked). 1: every issue has its own run. |
 | `maxProseLines` | 2 | Commit body lines allowed besides change lines (`+ - * # !` and a space, or their indented continuation). More, and the commit is sent back to be rewritten as change lines. |
 | `forbiddenWords` | agent and vendor names | Case-insensitive whole-word regular-expression fragments the commit gate refuses (`claude`, `anthropic`, `codex`, `openai`, `gemini`, `antigravity`, `opencode`, `copilot`, `llm`, `agents?`). `AI` as a word, `generated with` and 🤖 stay forbidden whatever this list says. |
 
@@ -1448,8 +1482,9 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟧 **F3.12** Areas of a repository: `areas` ties a label to path globs, a preferred worker,
   instructions and `maxActiveIssues`. The brief of a run carries the paths and instructions of the
   issue's areas; the preferred worker gets the issue when it is free, else another; an issue whose
-  area is full stays queued and holds back no other issue or repository. Editable in the UI and
-  applied live.
+  area is full stays queued and holds back no other issue or repository. A bundle (F4.8) counts once
+  in each of its areas, its brief carries them all, and it takes along no issue of a full area or
+  one whose preferred worker is free. Editable in the UI and applied live.
 
 ### F4 — Triage
 
@@ -1476,6 +1511,21 @@ operational items, demonstrated on a real repository. Commits that implement an 
   trusted authors only). A new issue's understanding run may name one of them in `waitFor`: one
   comment, claim released, `worker:queued`, and a first run once that pull request is closed or a
   trusted comment came. A number that is not on the list is sent back.
+- [x] 🟧 **F4.8** With `bundle.max` above 1, a first run claims further queued issues along, each with
+  a compare-and-swap of its own, and leaves out what another manager won. The understanding run says
+  which fit (outcome `bundle`); the rest is released at once. The others share worktree, test run and
+  pull request, with at least one commit per issue that names it and a `Closes` line for each, and
+  are closed with it, also by the merge train. A takeover takes the whole bundle. An issue taken
+  along no longer counts as waiting (F3.10, F3.11). Never bundled: pull requests, sub-issues,
+  `priority:high`, issues that were started before, backlog issues left out or not yet their turn
+  (F2.9). Every backlog issue of a bundle counts towards `backlogLimit`.
+- [ ] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
+  and the others go on. One nobody has started on is released at once with its question posted, and
+  whoever takes it after the answer gets both in the brief.
+- [ ] 🟧 **F4.10** Bundled issues that touch different files get a pull request each, all pushed after
+  one common build and test run, so that the merge train can take them in one batch.
+- [ ] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
+  them. Until then a bundle's runs are counted for its first issue.
 
 ### F5 — Workspace
 

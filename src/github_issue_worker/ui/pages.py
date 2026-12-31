@@ -1815,7 +1815,7 @@ def _override_form(
     inputs = "".join(
         _input(
             field,
-            display(getattr(repository, _attr(RepositorySettings, field.path))),
+            display(value_at(repository, field.path)),
             placeholder=display(value_at(defaults, field.path)),
             source="",
         )

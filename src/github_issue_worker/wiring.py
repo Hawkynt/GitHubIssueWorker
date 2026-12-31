@@ -119,6 +119,7 @@ class RepositoryRun:
     split_issues: bool = True
     create_missing_labels: bool = False
     areas: tuple[Area, ...] = ()
+    max_bundle: int = 1
 
     @property
     def merge_train(self) -> bool:
@@ -160,6 +161,7 @@ def repository_run(config: Configuration, repository: RepositorySettings) -> Rep
             )
             for area in repository.areas
         ),
+        max_bundle=repository.bundle.max or defaults.bundle.max,
     )
 
 
@@ -402,6 +404,7 @@ class Runtime:
                 backlog=backlog_filter(self.config, settings),
                 settings=run,
                 merge_train=run.merge_train,
+                max_bundle=run.max_bundle,
                 base_branch=run.base_branch,
                 areas=run.areas,
                 max_active_issues_per_repository=(
@@ -721,6 +724,7 @@ class Runtime:
                 watch.settings = run
                 watch.merge_train, watch.base_branch = run.merge_train, run.base_branch
                 watch.areas = run.areas
+                watch.max_bundle = run.max_bundle
                 watch.mode = settings.mode or config.defaults.mode
                 watch.issues = _switch(settings.issues, config.defaults.issues)
                 watch.process_backlog = _switch(

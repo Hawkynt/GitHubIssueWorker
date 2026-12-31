@@ -7,17 +7,23 @@ fenced, the work verified and every commit passed the commit gate.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, MutableMapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, MutableMapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
 from github_issue_worker.application.coordinator import ClaimHandle, ClaimLost, Coordinator
-from github_issue_worker.application.merge_train import Diagnosis, diagnose
-from github_issue_worker.application.prompt import build_prompt
+from github_issue_worker.application.merge_train import Diagnosis, diagnose, finish_companion
+from github_issue_worker.application.prompt import Companion, build_prompt
 from github_issue_worker.domain.area import Area, areas_of
+from github_issue_worker.domain.bundle import (
+    commit_problem,
+    foreign_commits,
+    own_labels,
+    without_closing,
+)
 from github_issue_worker.domain.claim import RunEntry
 from github_issue_worker.domain.commit_message import CommitGate, change_lines
 from github_issue_worker.domain.conflict import MAX_CONFLICT_ATTEMPTS, OpenPull
@@ -98,7 +104,8 @@ def checkpoint_and_release(
     """The shipping path for removal: checkpoint before freeing a stopped run (F1.4)."""
     handle = coordinator.fence(handle)
     claim = handle.claim
-    workspace.checkpoint(repository, claim.issue, claim.branch, base)
+    if claim.leader is None:  # the others of a bundle are worked in the leader's worktree
+        workspace.checkpoint(repository, claim.issue, claim.branch, base)
     handle = coordinator.fence(handle)
     host.set_worker_label(claim.issue, "worker:queued")
     coordinator.release(handle, step="released")
@@ -121,6 +128,10 @@ _UNDERSTANDING_FOOTER = (
     "This is what the work will be measured against. If it is not what you meant, say so in a "
     "comment and the work adapts."
 )
+
+
+def _understanding_comment(text: str) -> str:
+    return f"{_UNDERSTANDING_HEADER}\n\n{text}\n\n{_UNDERSTANDING_FOOTER}\n\n{UNDERSTANDING_MARKER}"
 
 
 LINK_MARKER = f"{MARKER_PREFIX}link -->"
@@ -285,6 +296,11 @@ class IssueRun:
         self._train = self.settings.merge_method == "train"
         self._pushed = False
         """This run pushed: whatever failed before, failed on an older head."""
+        self._companions: dict[int, ClaimHandle] = {}
+        """The issues worked together with this one, by their claims (F4.8)."""
+        self._others: dict[int, Companion] = {}
+        self._gone: set[int] = set()
+        """Candidates this run let go: what was said on them is no longer its business."""
         try:
             return self._run(issue, comments, kind)
         except RepositorySuspended as suspended:
@@ -296,8 +312,7 @@ class IssueRun:
         except RunStopped as stopped:
             if self.cancelled():
                 return Verdict("stopped", detail="repository removed")
-            self.host.set_worker_label(issue.number, "worker:queued")
-            self.coordinator.release(self._handle, step="stopped")
+            self._release("worker:queued", "stopped", consumed=False)
             return Verdict("stopped", detail=str(stopped))
         except _Stop as stop:
             return stop.verdict
@@ -316,7 +331,8 @@ class IssueRun:
     def _run(self, issue: Issue, comments: tuple[Comment, ...], kind: RunKind) -> Verdict:
         repo = self.host.repository
         branch = self._handle.claim.branch
-        self._fenced(lambda: self.host.set_worker_label(issue.number, "worker:working"))
+        self._take_companions()
+        self._fenced(lambda: self._label("worker:working"))
         pr_mode = kind is RunKind.PULL_REQUEST
         opened = self.host.pull_request(issue.number) if pr_mode else None
         base = (
@@ -354,6 +370,9 @@ class IssueRun:
             if verdict is not None:
                 return verdict
             label_choices = None
+        bundle = self._handle.claim.bundle
+        if bundle is not None and not bundle.agreed:
+            self._let_go(self._companions)  # nobody said yet that they fit
 
         if self._train and not fork:
             self.workspace.take_up(tree, branch)
@@ -389,6 +408,9 @@ class IssueRun:
         feedback = (
             self._pull_brief(opened, comments, tree, base, failure) if opened else failure or None
         )
+        foreign = self._foreign(tree, base)
+        if foreign:
+            feedback = "\n\n".join(part for part in (foreign, feedback) if part)
 
         while True:
             if pull is None or feedback is not None:
@@ -470,6 +492,7 @@ class IssueRun:
                     pull = self.host.find_pull_request(branch) or self._open(
                         issue, tree, base, branch, outcome
                     )
+                self._keep_open(pull)
                 feedback = None
 
             self._checkpoint("checks")
@@ -587,11 +610,136 @@ class IssueRun:
             held = self._merge_held(self.host.pull_request(pull.number))
             if held:
                 return self._awaiting(issue, pull, note=held)
-        self._fenced(partial(self.host.set_worker_label, issue.number, TRAIN_LABEL))
-        self.coordinator.release(
-            self._handle, step=TRAIN_STEP, consumed=self._consumed, **self._seen
-        )
+        self._checkpoint()
+        self._handle = self.coordinator.fence(self._handle)
+        self._release(TRAIN_LABEL, TRAIN_STEP)
         return Verdict(HANDED_OVER, detail=pull.url)
+
+    # --- several issues in one run ---------------------------------------------------------------
+
+    def _take_companions(self) -> None:
+        """Whoever holds the leader's claim takes the whole bundle, also from a lost holder."""
+        lead = self._handle.claim
+        if not lead.companions:
+            return
+        found = self.coordinator.companions(lead)
+        lost = [number for number in lead.companions if number not in found]
+        if lost and lead.bundle:
+            # Merged or let go right before a crash, which kept the leader's claim from saying so.
+            bundle = lead.bundle.without(lost)
+            merged = {number for number in lost if self.coordinator.is_done(number)}
+            if bundle is not None:
+                bundle = replace(bundle, left=tuple(n for n in bundle.left if n not in merged))
+            self._handle = self.coordinator.set_bundle(self._handle, bundle)
+        for number, handle in found.items():
+            self._companions[number] = self.coordinator.follow(handle, self._handle.claim)
+            self._others[number] = Companion(
+                self.host.issue(number), understanding_in(self.host.comments(number))
+            )
+
+    def _label(self, label: str | None) -> None:
+        """One label for all issues of the run."""
+        for number in (*self._companions, self._issue.number):
+            self.host.set_worker_label(number, label)
+
+    def _release(self, label: str | None, step: str, consumed: bool = True) -> None:
+        """End the run at ``step`` for all its issues; the leader's claim goes last, so a crash in
+        between leaves the bundle with this worker."""
+        self._label(label)
+        for number, handle in self._companions.items():
+            self._companions[number] = self.coordinator.release(handle, step=step)
+        if consumed:
+            self._handle = self.coordinator.release(
+                self._handle, step=step, consumed=self._consumed, **self._seen
+            )
+        else:
+            self._handle = self.coordinator.release(self._handle, step=step)
+
+    def _hold(self, until: datetime | None, reason: str) -> None:
+        """Pause all issues of the run; they stay with this worker."""
+        for number, handle in self._companions.items():
+            self._companions[number] = self.coordinator.pause(handle, until=until, reason=reason)
+        self._handle = self.coordinator.pause(self._handle, until=until, reason=reason)
+        self._label("worker:paused")
+
+    def _let_go(self, numbers: Iterable[int], step: str = WAIT_STEP) -> None:
+        """Take issues out of the bundle and give them back at once: to the queue, where they are
+        started like new ones, or at another ``step`` without a label."""
+        numbers = tuple(numbers)
+        if not numbers:
+            return
+        self._handle = self.coordinator.fence(self._handle)
+        for number in numbers:
+            self.coordinator.leave(self._companions.pop(number), step)
+            self.host.set_worker_label(number, "worker:queued" if step == WAIT_STEP else None)
+            self._others.pop(number, None)
+            self._gone.add(number)
+            log.info("%s#%d: no longer worked with #%d", *self._where(number))
+        bundle = self._handle.claim.bundle
+        if bundle is not None:
+            self._handle = self.coordinator.set_bundle(self._handle, bundle.without(numbers))
+
+    def _where(self, number: int) -> tuple[str, int, int]:
+        return self.host.repository, number, self._issue.number
+
+    def _tell_companions(self, what: str) -> None:
+        for number in tuple(self._companions):
+            text = f"Worked together with #{self._issue.number}, which {what}"
+            self._fenced(partial(self.host.comment, number, text))
+
+    def _agree(self, outcome: Outcome) -> str:
+        """Keep the candidates that fit, restated on their own issues, and let the others go;
+        returns what the leader's restatement says about it."""
+        if not self._companions:
+            return ""
+        answers = {answer.issue: answer for answer in outcome.bundle}
+        fitting, lines = [], []
+        for number in self._companions:
+            answer = answers.get(number)
+            fits = answer is not None and answer.fits and bool(answer.restatement)
+            if fits:
+                fitting.append(number)
+            reason = answer.reason if answer and answer.reason else "no reason given"
+            lines.append(f"- #{number} {'fits' if fits else 'is worked on its own'}: {reason}")
+        self._let_go([number for number in self._companions if number not in fitting])
+        choices = {name for name in self.host.label_names() if not name.startswith("worker")}
+        for number in fitting:
+            other, answer = self._others[number], answers[number]
+            if answer.labels and not own_labels(other.issue):
+                self._apply_labels(other.issue, answer.labels, choices)
+            if number not in self._companions:
+                continue  # labelled worker:skip just now
+            self._others[number] = Companion(other.issue, answer.restatement)
+            if other.understanding is None:
+                text = f"Worked together with #{self._issue.number}.\n\n{answer.restatement}"
+                self._fenced(partial(self.host.comment, number, _understanding_comment(text)))
+        return "\n\nWorked in the same run:\n\n" + "\n".join(lines)
+
+    def _foreign(self, tree: Path, base: str) -> str | None:
+        """What to do about commits of issues that left the bundle, or None."""
+        bundle = self._handle.claim.bundle
+        if bundle is None or not bundle.left:
+            return None
+        found = foreign_commits(
+            [commit.message.partition("\n")[0] for commit in self.workspace.commits(tree, base)],
+            bundle.left,
+        )
+        if not found:
+            return None
+        return (
+            "These commits belong to issues that are no longer part of this run. Take them out of "
+            "the branch (an interactive-free `git rebase --onto`), keep the others and make the "
+            "build and the tests pass without them:\n\n" + "\n".join(f"- {s}" for s in found)
+        )
+
+    def _keep_open(self, pull: PullRequest) -> None:
+        """The pull request must not close an issue that left the bundle."""
+        bundle = self._handle.claim.bundle
+        if bundle is None or not bundle.left:
+            return
+        body = without_closing(pull.body, bundle.left)
+        if body != "\n".join(pull.body.splitlines()):
+            self._fenced(partial(self.host.set_body, pull.number, body))
 
     # --- steps -----------------------------------------------------------------------------------
 
@@ -659,15 +807,22 @@ class IssueRun:
                 may_split=may_split,
                 may_wait=may_wait,
             )
+            outcome = report.outcome
+            if (
+                report.limit is not None
+                or report.cut_off is not None
+                or (outcome is not None and outcome.kind != "done")
+            ):
+                self._let_go(self._companions)  # nobody has started on them
             if report.limit is not None:
                 return self._pause(issue, report)
             if report.cut_off is not None:
                 return self._park(issue, tree, base, report)
-            outcome = report.outcome
             if outcome is not None and outcome.kind != "done":
                 return self._ask(issue, outcome)
             if outcome is not None and outcome.wait_for and may_wait:
                 if outcome.wait_for in {pull.number for pull in self._open_pulls}:
+                    self._let_go(self._companions)
                     return self._wait_for(issue, branch, outcome.wait_for, outcome.summary)
                 feedback = (
                     f"#{outcome.wait_for} is none of the open pull requests listed above. Name one "
@@ -683,21 +838,26 @@ class IssueRun:
                 continue
             if outcome is not None and outcome.restatement:
                 if parts:
+                    self._let_go(self._companions)
                     self._create_sub_issues(issue, outcome)
                 if label_choices and outcome.labels:
                     self._apply_labels(issue, outcome.labels, label_choices)
-                body = (
-                    f"{_UNDERSTANDING_HEADER}\n\n{outcome.restatement}\n\n"
-                    f"{_UNDERSTANDING_FOOTER}\n\n{UNDERSTANDING_MARKER}"
-                )
+                together = self._agree(outcome)
+                body = _understanding_comment(outcome.restatement + together)
                 self._fenced(partial(self.host.comment, issue.number, body))
                 self._understanding = outcome.restatement
+                bundle = self._handle.claim.bundle
+                if bundle is not None:
+                    self._handle = self.coordinator.set_bundle(
+                        self._handle, replace(bundle, agreed=True)
+                    )
                 return self._split(issue, branch) if parts else None
             reason = report.error if outcome is None else "the outcome has no restatement"
             feedback = (
                 f"The understanding run is not usable: {reason}. Write `.ghiw/outcome.json` with "
                 "a `restatement` of the issue as described below."
             )
+        self._let_go(self._companions)
         return self._fail(issue, f"the issue could not be restated: {feedback}")
 
     def _agent(
@@ -715,11 +875,13 @@ class IssueRun:
     ) -> RunReport:
         self._check_cancelled()
         key = (issue.number, self.settings.worker)
+        others = tuple(self._others.values())
+        bare = phase == "understand" and any(not own_labels(other.issue) for other in others)
         prompt = build_prompt(
             self.host.repository,
             branch,
             issue,
-            comments,
+            [comment for comment in comments if comment.issue not in self._gone],
             kind,
             label_choices,
             feedback,
@@ -728,7 +890,15 @@ class IssueRun:
             may_split=may_split,
             open_pulls=self._open_pulls,
             may_wait=may_wait,
-            areas=areas_of(self.settings.areas, self._labels),
+            areas=areas_of(
+                self.settings.areas, self._labels.union(*(other.issue.labels for other in others))
+            ),
+            companions=others,
+            bundle_labels=(
+                {name for name in self.host.label_names() if not name.startswith("worker")}
+                if bare
+                else ()
+            ),
         )
         report = self.agent(
             AgentRun(
@@ -746,10 +916,7 @@ class IssueRun:
         )
         self._checkpoint()
         if report.authentication:
-            self._handle = self.coordinator.pause(
-                self._handle, until=None, reason=report.authentication
-            )
-            self.host.set_worker_label(issue.number, "worker:paused")
+            self._hold(None, report.authentication)
             raise _Stop(Verdict("auth-blocked", detail=report.authentication))
         return report
 
@@ -783,7 +950,11 @@ class IssueRun:
                 "interactive-free `git rebase` and `git commit --amend`) and keep the work:\n\n"
                 + "\n".join(problems)
             )
-        return None
+        foreign = self._foreign(tree, base)
+        if foreign or not self._companions:
+            return foreign
+        subjects = [commit.message.partition("\n")[0] for commit in commits]
+        return commit_problem(subjects, (self._issue.number, *self._companions))
 
     def _link(
         self, issue: Issue, tree: Path, branch: str, base: str, pushed: str | None
@@ -983,7 +1154,9 @@ class IssueRun:
         body = "\n".join(self._changes(tree, base))
         if scenarios:
             body += f"\n\nScenarios:\n{scenarios}"
-        body += f"\n\nCloses #{issue.number}"
+        body += "\n"
+        for number in (issue.number, *self._companions):
+            body += f"\nCloses #{number}"
         self._title = self._subject(issue, tree, base)
         self._checkpoint()
         self._handle = self.coordinator.fence(self._handle)
@@ -993,7 +1166,8 @@ class IssueRun:
         """The issue's title behind the prefix of the branch's first commit."""
         commits = self.workspace.commits(tree, base)
         prefix = commits[0].message[:1] if commits else "*"
-        return f"{prefix} {issue.title}"
+        others = ", ".join(f"#{number}" for number in self._companions)
+        return f"{prefix} {issue.title}" + (f" (with {others})" if others else "")
 
     def _changes(self, tree: Path, base: str) -> list[str]:
         """The branch's change lines, oldest commit first: what the PR, the squash commit and the
@@ -1097,11 +1271,14 @@ class IssueRun:
             )
         )
         self.host.delete_branch(branch)
+        said = f"Merged in {current.url}"
+        text = f"{said} ({merge_sha or 'already merged'}).\n\n{changes}"
+        for number, handle in self._companions.items():
+            finish_companion(self.host, self.coordinator, handle, said, text, self._consumed)
+            log.info("%s#%d: merged with #%d", *self._where(number))
         if self.host.issue(issue.number).state != "closed":
             self.host.close_issue(issue.number)
-        self.host.comment(
-            issue.number, f"Merged in {current.url} ({merge_sha or 'already merged'}).\n\n{changes}"
-        )
+        self.host.comment(issue.number, text)
         self.host.set_worker_label(issue.number, None)
         self.coordinator.complete(self._handle, consumed=self._consumed, **self._seen)
         self.workspace.remove(self.host.repository, issue.number, branch)
@@ -1117,10 +1294,8 @@ class IssueRun:
             lines.append("")
         lines.append("Answer in a comment and the work continues.")
         self._fenced(lambda: self.host.comment(issue.number, "\n".join(lines)))
-        self.host.set_worker_label(issue.number, "worker:needs-input")
-        self.coordinator.release(
-            self._handle, step="needs-input", consumed=self._consumed, **self._seen
-        )
+        self._tell_companions("waits for an answer there. A comment here continues the work too.")
+        self._release("worker:needs-input", "needs-input")
         return Verdict(
             outcome.kind if outcome.kind == "needs-input" else "needs-input", detail=outcome.summary
         )
@@ -1140,10 +1315,8 @@ class IssueRun:
             cost_usd=report.usage.cost_usd if report.usage else None,
         )
         self._fenced(lambda: self.host.comment(issue.number, body))
-        self.host.set_worker_label(issue.number, "worker:needs-input")
-        self.coordinator.release(
-            self._handle, step="needs-input", consumed=self._consumed, **self._seen
-        )
+        self._tell_companions("waits for an answer there. A comment here continues the work too.")
+        self._release("worker:needs-input", "needs-input")
         return Verdict("needs-input", detail=body.splitlines()[0])
 
     def _create_sub_issues(self, issue: Issue, outcome: Outcome) -> None:
@@ -1183,10 +1356,7 @@ class IssueRun:
     def _pause(self, issue: Issue, report: RunReport) -> Verdict:
         assert report.limit is not None
         until = report.limit.reset_at or self.clock.now() + self.settings.limit_probe
-        self._handle = self.coordinator.pause(
-            self._handle, until=until, reason=report.limit.message
-        )
-        self.host.set_worker_label(issue.number, "worker:paused")
+        self._hold(until, report.limit.message)
         return Verdict("paused", until=until, detail=report.limit.message)
 
     def _blocked(self, issue: Issue, outcome: Outcome) -> Verdict:
@@ -1199,8 +1369,7 @@ class IssueRun:
             self.settings.environment_retry_max,
         )
         reason = f"blocked on this machine: {outcome.summary}"
-        self._handle = self.coordinator.pause(self._handle, until=until, reason=reason)
-        self.host.set_worker_label(issue.number, "worker:paused")
+        self._hold(until, reason)
         return Verdict("blocked", until=until, detail=reason)
 
     def _awaiting(
@@ -1220,16 +1389,14 @@ class IssueRun:
                 "gets a new comment or approval."
             )
         self._fenced(lambda: self.host.comment(issue.number, text))
-        self.host.set_worker_label(issue.number, "worker:awaiting-review")
-        self.coordinator.release(
-            self._handle, step="awaiting-review", consumed=self._consumed, **self._seen
-        )
+        self._tell_companions(f"waits at {pull.url}. A comment here continues the work too.")
+        self._release("worker:awaiting-review", "awaiting-review")
         return Verdict("awaiting-review", detail=pull.url)
 
     def _fail(self, issue: Issue, reason: str) -> Verdict:
         self._fenced(lambda: self.host.comment(issue.number, f"I gave up on this issue: {reason}"))
-        self.host.set_worker_label(issue.number, "worker:failed")
-        self.coordinator.release(self._handle, step="failed", consumed=self._consumed, **self._seen)
+        self._tell_companions("failed; see there. A comment here starts the work again.")
+        self._release("worker:failed", "failed")
         return Verdict("failed", detail=reason)
 
     def _checkpoint(self, step: str | None = None) -> None:
@@ -1237,10 +1404,19 @@ class IssueRun:
         self._check_cancelled()
         issue = self._issue.number
         if SKIP_LABEL in self._issue.labels or SKIP_LABEL in self.host.issue(issue).labels:
-            self._handle = self.coordinator.fence(self._handle)
+            self._let_go(self._companions)
             self.host.set_worker_label(issue, None)
             self._handle = self.coordinator.release(self._handle, step="skipped")
             raise _Stop(Verdict("skipped", detail="labelled worker:skip"))
+        skipped = [n for n in self._companions if SKIP_LABEL in self.host.issue(n).labels]
+        if skipped:
+            self._let_go(skipped, step="skipped")
+            bundle = self._handle.claim.bundle
+            if bundle is not None and bundle.agreed:
+                # The next run starts by taking its commits out.
+                self._release("worker:queued", "stopped", consumed=False)
+                listed = ", ".join(f"#{number}" for number in skipped)
+                raise _Stop(Verdict("stopped", detail=f"{listed} labelled worker:skip"))
         if step is not None:
             self._progress(step)
 
