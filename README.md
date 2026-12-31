@@ -1155,6 +1155,9 @@ first, and a moved UI listener reopens on its new address.
     "mergeMethod": "squash",
     "ciRepairAttempts": 3,
     "processBacklog": false,
+    "backlogLimit": null,
+    "backlogLabels": [],
+    "backlogExcludeLabels": [],
     "createMissingLabels": false,
     "maxActiveIssuesPerRepository": 4,
     "priority": 1,
@@ -1211,6 +1214,9 @@ first, and a moved UI listener reopens on its new address.
 | `mergeMethod` | `squash` | `squash`, `merge` or `rebase`: used when the repository allows it, else the first allowed method. `train`: hand the pull request to the repository's [merge train](#merge-trains) and take the next issue. `auto`: `train` when the default branch has `.github/workflows/train.yml`, else `squash`. |
 | `ciRepairAttempts` | 3 | Red-CI repair rounds before asking. |
 | `processBacklog` | `false` | Also queue issues that were already open before the repository was watched, including when switched on later: they are listed once per start and whenever it is switched on. Off, so adding a repository never starts a flood. |
+| `backlogLimit` | none | How many backlog issues one manager keeps queued or in work at once; the next follows when one is finished or waits for a person. Without it every backlog issue is queued at once, and each queued issue costs a request per poll. |
+| `backlogLabels` | `[]` | Only backlog issues carrying all of these labels are taken up. Case is ignored. |
+| `backlogExcludeLabels` | `[]` | Backlog issues carrying any of these labels are left alone, such as `status:blocked`, `type:epic` or `roadmap`. |
 | `createMissingLabels` | `false` | Let triage create a label that does not exist yet. The `worker:*` labels are always created. |
 | `priority` | 1 | With `fleet.order: "weight"`, the repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
 | `maxActiveIssuesPerRepository` | 4 | Fleet-wide soft limit of live working and paused claims in one repository, including takeover grace. Defaults to 4; a repository override takes precedence. |
@@ -1369,6 +1375,14 @@ operational items, demonstrated on a real repository. Commits that implement an 
   every mode and stops a run in progress at its next checkpoint.
 - [ ] 🟦 **F2.8** Optional webhook receiver as an alternative to polling, for hosts that are
   reachable.
+- [x] 🟧 **F2.9** The backlog, the issues opened before the watch began, is taken up in portions and by
+  label. `backlogLabels` must all be there, none of `backlogExcludeLabels` may be; an issue whose
+  labels change joins or leaves. At most `backlogLimit` of them are queued or in work at once on one
+  manager, `priority:*` first, then the oldest pending event; the next follows when one is finished
+  or waits for a person. An issue that is left out or not yet its turn gets no label, claim or
+  request of its own, and a trusted comment on it is still answered. Issues opened after the watch
+  began are never limited or filtered. A changed limit or filter applies live. The first watch reads
+  the open issues only, never the closed ones.
 
 ### F3 — Queue and state
 
@@ -1434,7 +1448,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
   pull request, with at least one commit per issue that names it and a `Closes` line for each, and
   are closed with it, also by the merge train. A takeover takes the whole bundle. An issue taken
   along no longer counts as waiting (F3.10, F3.11). Never bundled: pull requests, sub-issues,
-  `priority:high`, issues that were started before.
+  `priority:high`, issues that were started before, backlog issues left out or not yet their turn
+  (F2.9). Every backlog issue of a bundle counts towards `backlogLimit`.
 - [ ] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
   and the others go on. One nobody has started on is released at once with its question posted, and
   whoever takes it after the answer gets both in the brief.
