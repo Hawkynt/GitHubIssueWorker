@@ -1,0 +1,19 @@
+[Unit]
+Description=GitHubIssueWorker (/home/me/.config/GitHubIssueWorker/config.json)
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart="/home/me/my venv/bin/python" "-P" "-m" "github_issue_worker" "--config" "/home/me/100%% $$x/config.json" "watch"
+WorkingDirectory=/home/me
+Environment="PATH=/home/me/.local/bin:/usr/bin"
+Environment="PYTHONUNBUFFERED=1"
+Restart=on-failure
+RestartSec=30
+KillMode=mixed
+TimeoutStopSec=120
+MemoryHigh=70%
+MemoryMax=80%
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target
