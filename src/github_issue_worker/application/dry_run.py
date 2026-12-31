@@ -10,7 +10,9 @@ import itertools
 import logging
 
 from github_issue_worker.domain.claim import Claim
+from github_issue_worker.domain.presence import Presence
 from github_issue_worker.ports.claims import ClaimConflict, ClaimStore, StoredClaim
+from github_issue_worker.ports.presence import PresenceStore
 
 log = logging.getLogger(__name__)
 
@@ -84,3 +86,19 @@ class DryRunClaims:
         self._written[claim.issue] = StoredClaim(version, claim)
         self._history.setdefault(claim.issue, []).append(claim)
         return version
+
+
+class DryRunPresence:
+    """A `PresenceStore` that shows the others and keeps this manager's presence in memory."""
+
+    def __init__(self, store: PresenceStore) -> None:
+        self._store = store
+        self._written: dict[str, Presence] = {}
+
+    def read(self) -> list[Presence]:
+        stored = [p for p in self._store.read() if p.manager not in self._written]
+        return [*stored, *self._written.values()]
+
+    def write(self, presence: Presence) -> None:
+        would(f"update refs/ghiw/managers/{presence.manager}")
+        self._written[presence.manager] = presence

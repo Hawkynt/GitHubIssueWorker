@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import itertools
+import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from github_issue_worker.domain.claim import Claim
-from github_issue_worker.ports.claims import ClaimConflict, StoredClaim
+from github_issue_worker.domain.presence import Presence
+from github_issue_worker.ports.claims import ClaimConflict, ClaimStoreError, StoredClaim
 
 
 class FakeClock:
@@ -78,3 +80,28 @@ class InMemoryClaimStore:
         self._claims[claim.issue] = StoredClaim(version, claim)
         self._history.setdefault(claim.issue, []).append(claim)
         return version
+
+
+class InMemoryPresence:
+    """One repository's presence refs, shared by the managers of a test."""
+
+    def __init__(self) -> None:
+        self.refs: dict[str, Presence] = {}
+        self.writes = 0
+        self.unreachable = False
+        self.after_write: Callable[[], None] | None = None
+
+    def read(self) -> list[Presence]:
+        if self.unreachable:
+            raise ClaimStoreError("no route to host")
+        return list(self.refs.values())
+
+    def write(self, presence: Presence) -> None:
+        if self.unreachable:
+            raise ClaimStoreError("no route to host")
+        # Through JSON, like the real one, so a field that does not survive it fails here.
+        self.refs[presence.manager] = Presence.from_json(json.loads(json.dumps(presence.to_json())))
+        self.writes += 1
+        hook, self.after_write = self.after_write, None
+        if hook:
+            hook()
