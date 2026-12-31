@@ -473,7 +473,11 @@ class IssueRun:
                     label_choices = None
                 if outcome.kind == "blocked":
                     return self._blocked(issue, outcome)
-                foreign = self._part_with(outcome, tree, base)
+                leaving = self._leaving(outcome)
+                for answer in leaving:
+                    if not answer.questions and (held := self._no_room(issue, answer.reason)):
+                        return held
+                foreign = self._part_with(leaving, tree, base)
                 if outcome.kind != "done":
                     if self._companions and self.host.find_pull_request(branch) is None:
                         self._hand_on()
@@ -746,13 +750,16 @@ class IssueRun:
             seen = max(read if before is None else [*read, before], default=None)
             self._let_go([number], step, seen)
 
-    def _part_with(self, outcome: Outcome, tree: Path, base: str) -> str | None:
-        """Let the issues go that the agent could not finish; what to do about their commits."""
-        leaving = [
+    def _leaving(self, outcome: Outcome) -> list[BundleAnswer]:
+        """The issues of the bundle that the agent could not finish."""
+        return [
             answer
             for answer in {answer.issue: answer for answer in outcome.bundle}.values()
             if not answer.fits and answer.issue in self._companions
         ]
+
+    def _part_with(self, leaving: list[BundleAnswer], tree: Path, base: str) -> str | None:
+        """Let the issues go that could not be finished; what to do about their commits."""
         for answer in leaving:
             if answer.issue in self._companions:
                 self._dismiss(answer)
@@ -1506,11 +1513,18 @@ class IssueRun:
         self._release("worker:awaiting-review", "awaiting-review")
         return Verdict("awaiting-review", detail=pull.url)
 
+    def _no_room(self, issue: Issue, reason: str) -> Verdict | None:
+        """Pause instead of failing while the disk has too little space: a full disk fails any
+        build, so it says nothing about the issue (F10.13)."""
+        shortage = self.disk_shortage()
+        if not shortage:
+            return None
+        log.info("%s#%d: %s", self.host.repository, issue.number, reason)
+        return self._blocked(issue, Outcome("blocked", f"low disk space, {shortage}"))
+
     def _fail(self, issue: Issue, reason: str) -> Verdict:
-        if shortage := self.disk_shortage():
-            # A full disk fails any build, so it says nothing about the issue (F10.13).
-            log.info("%s#%d: %s", self.host.repository, issue.number, reason)
-            return self._blocked(issue, Outcome("blocked", f"low disk space, {shortage}"))
+        if held := self._no_room(issue, reason):
+            return held
         self._fenced(lambda: self.host.comment(issue.number, f"I gave up on this issue: {reason}"))
         self._tell_companions("failed; see there. A comment here starts the work again.")
         self._release("worker:failed", "failed")

@@ -649,7 +649,9 @@ class Manager:
 
         busy = pending | own
         if watch.backlog.limit is not None:
-            for number in own:  # a bundle's other issues are in work as well (F4.8)
+            # A bundle's other issues are in work as well (F4.8), also while the next of them waits
+            # for a worker to lead the rest (F4.9).
+            for number in own | (taken & pending):
                 stored = watch.store.read(number)
                 busy.update(stored.claim.companions if stored else ())
         taken |= waiting & busy

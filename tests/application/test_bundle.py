@@ -59,6 +59,7 @@ class BundleFixture(Fixture):
         """Candidates the understanding run has a question about."""
         self.prompts: list[tuple[int, str, str]] = []
         self.verified = 0
+        self.shortage = ""
 
     def commits(self, number: int, *issues: int) -> None:
         for item in issues:
@@ -111,6 +112,7 @@ class BundleFixture(Fixture):
             sleep=lambda seconds: self.clock.advance(timedelta(seconds=seconds)),
             settings=RunSettings(worker=worker.name, merge_method=self.method),
             trusted=lambda login: True,
+            disk_shortage=lambda: self.shortage,
         ).run(handle, item, comments, kind)
 
     def claim(self, number: int) -> Claim:
@@ -807,3 +809,38 @@ def test_given_a_backlog_limit_when_bundled_then_every_issue_of_the_bundle_count
     jobs.pop()()
     f.manager.tick()
     assert f.claim(3).state.holds
+
+
+def test_given_a_backlog_limit_when_the_first_issue_leaves_then_the_others_still_count(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    f.watch.backlog = BacklogFilter(limit=3)
+    backlog(f, *(old(n) for n in range(1, 7)))
+
+    def ask(number: int) -> RunReport:
+        f.manager.workers[0].enabled = False  # the others wait for a worker
+        return ASKS
+
+    f.implement = ask
+    for _ in range(4):
+        f.later()
+    assert f.claim(2).companions == (3,) and f.claim(2).state is ClaimState.RELEASED
+    assert 4 in f.host.worker_label  # the place of the first one, which waits for an answer
+    assert not {5, 6} & set(f.host.worker_label)
+
+
+def test_given_low_space_when_an_issue_would_fail_then_the_bundle_is_paused_together(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    f.shortage = "1.0 GB free, 5 GB needed"
+    f.implement = lambda number: leaves(2)
+    f.three()
+    assert {f.claim(n).state for n in (1, 2, 3)} == {ClaimState.PAUSED}
+    assert f.host.worker_label[2] == "worker:paused" and "I gave up" not in f.told(2)
+
+    f.shortage, f.implement = "", lambda number: None
+    f.later(timedelta(hours=2))
+    f.later()
+    assert sorted(f.host.closed) == [1, 2, 3]

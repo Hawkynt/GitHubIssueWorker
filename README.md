@@ -1506,7 +1506,9 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
   and the others go on. One nobody has started on is released at once with its question posted, and
   whoever takes it after the answer gets both in the brief. When the first issue leaves before a pull
-  request is open, the next one leads the others; afterwards its question holds the bundle.
+  request is open, the next one leads the others, which still count towards `backlogLimit`;
+  afterwards its question holds the bundle. While disk space is short (F10.13) an issue that would
+  fail pauses the bundle instead of leaving it.
 - [ ] 🟧 **F4.10** Bundled issues that touch different files get a pull request each, all pushed after
   one common build and test run, so that the merge train can take them in one batch.
 - [ ] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
