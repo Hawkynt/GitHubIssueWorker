@@ -19,6 +19,10 @@ WAITING_STEPS = frozenset({"needs-input", "awaiting-review", "failed", "split", 
 WAIT_STEP = "waiting"
 """The step of a new issue that waits, unstarted, for an open pull request to be closed (F4.7)."""
 
+SHIPPED_STEP = "shipped"
+"""The step of a released claim whose verified pull request is open and only has to be merged
+(F4.10)."""
+
 
 class RunKind(StrEnum):
     FIRST = "first"
@@ -82,4 +86,6 @@ def pending_run(context: WorkContext) -> RunKind | None:
         return RunKind.REWORK if new_input(context) else None
     if claim.step == WAIT_STEP:
         return RunKind.FIRST
+    if claim.step == SHIPPED_STEP:
+        return RunKind.REWORK  # without a comment it goes on at the open pull request
     return RunKind.CONTINUATION

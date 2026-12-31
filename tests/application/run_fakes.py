@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -283,6 +283,10 @@ class FakeWorkspace:
     """Pull requests checked out from a fork's pull head."""
     shas: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
     head_listener: Callable[[str, str], None] | None = None
+    touched: dict[str, frozenset[str]] = field(default_factory=dict)
+    """The files each commit changes, by its sha; one without an entry changes ``shared.py``."""
+    inseparable: set[int] = field(default_factory=set)
+    """Issues whose commits do not apply without the others."""
     cloned: set[str] | None = None
     """Repositories with a local clone; ``None`` means every one."""
 
@@ -307,8 +311,35 @@ class FakeWorkspace:
     def checkpoint(self, repository: str, issue: int, branch: str, base: str) -> str:
         return f"checkpoint-{issue}"
 
-    def add_commit(self, issue: int, message: str) -> None:
-        self.trees[issue].append(CommitInfo(f"c{next(self.shas)}", message))
+    def add_commit(self, issue: int, message: str, *files: str) -> None:
+        sha = f"c{next(self.shas)}"
+        self.trees[issue].append(CommitInfo(sha, message))
+        if files:
+            self.touched[sha] = frozenset(files)
+
+    def files(self, worktree: Path, sha: str) -> frozenset[str]:
+        return self.touched.get(sha, frozenset({"shared.py"}))
+
+    def cut(
+        self,
+        repository: str,
+        source: Path,
+        issue: int,
+        branch: str,
+        base: str,
+        commits: Sequence[str],
+    ) -> Path | None:
+        if issue in self.inseparable:
+            return None
+        path = self.worktree(repository, issue, branch, base)
+        self.trees[issue] = [c for c in self.trees[int(source.name)] if c.sha in commits]
+        self.local[issue] = branch
+        return path
+
+    def retain(self, worktree: Path, base: str, commits: Sequence[str]) -> bool:
+        tree = self.trees[int(worktree.name)]
+        tree[:] = [commit for commit in tree if commit.sha in commits]
+        return True
 
     def commits(self, worktree: Path, base: str) -> list[CommitInfo]:
         return list(self.trees[int(worktree.name)])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -43,6 +44,28 @@ class WorkspacePort(Protocol):
 
     def commits_since(self, worktree: Path, revision: str) -> list[CommitInfo]:
         """The commits after ``revision`` up to HEAD, oldest first."""
+        ...
+
+    def files(self, worktree: Path, sha: str) -> frozenset[str]:
+        """The files a commit changes; a renamed one under both names."""
+        ...
+
+    def cut(
+        self,
+        repository: str,
+        source: Path,
+        issue: int,
+        branch: str,
+        base: str,
+        commits: Sequence[str],
+    ) -> Path | None:
+        """Put these commits of ``source`` alone onto ``branch`` in a worktree of ``issue``
+        (F4.10); None, and no worktree, when they do not apply without the others."""
+        ...
+
+    def retain(self, worktree: Path, base: str, commits: Sequence[str]) -> bool:
+        """Drop all commits but these from the branch; False, and unchanged, when they do not
+        apply without the others."""
         ...
 
     def push_fast_forward(self, repository: str, worktree: Path, branch: str) -> str:

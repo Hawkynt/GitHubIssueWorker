@@ -487,8 +487,10 @@ understanding run is shown them as candidates and says of each whether it fits a
 area or files, or small ones that do not get in each other's way. The restatement comment names the
 answer; what does not fit goes back to the queue at once and is not offered to a bundle again. The
 issues that fit get their own restatement and are worked together: one worktree and branch, one
-commit per issue that names it (`+ retries are counted (#43)`), one build and test run, and one pull
-request that closes them all.
+commit per issue that names it (`+ retries are counted (#43)`), and one build and test run. Issues
+whose commits touch a common file share one pull request that closes them all; the others get a
+branch and a pull request each, all pushed after that one test run, so a merge train can take them in
+one batch.
 
 - Only issues nobody has started on are taken along. Pull requests, sub-issues, `priority:high`
   issues and issues that wait for an answer never are, and large ones do not fit.
@@ -508,8 +510,14 @@ request that closes them all.
   trusted comment on any of them continues the work.
 - `worker:skip` on one of the others takes only that one out: the run stops, and the next one removes
   its commits and its `Closes` line before anything else is pushed.
-- The finished run is recorded for every issue that was still in the bundle at its end. Its time and
-  cost are shared among them equally, so the cockpit counts three merged issues but one run.
+- Issues with a pull request of their own leave the bundle when it is opened: from then on they are
+  checked, repaired and merged like any other issue, by whichever worker is free. At a merge train
+  they get `worker:train`, else `worker:queued` until a worker sees the pull request through.
+- A commit that names none of the issues, or commits that do not apply without the others, keep the
+  whole bundle in one pull request. So does a pull request that is open already.
+- The finished run is recorded for every issue that was still in the bundle at its end, and for those
+  it opened a pull request of their own for. Its time and cost are shared among them equally, so the
+  cockpit counts three merged issues but one run.
 
 The manager then hands the issue to its worker's agent with a fixed working contract, and checks
 the result itself instead of trusting the report. The contract, in order:
@@ -848,7 +856,8 @@ Two more fields appear when they apply: `conflictRepair` (`head`, `base`, `attem
 attempt to repair a [conflict](#conflicts), and `waitFor`, the pull request a new issue waits for.
 A third, `bundle`, marks issues that are [worked in one run](#-how-an-issue-is-worked): `id` is the
 number of the first issue, which leads the bundle, and on the leader's claim `issues` lists the
-others, `agreed` says that the understanding run chose them, and `left` lists those taken out since.
+others, `agreed` says that the understanding run chose them, and `left` lists those that are no longer
+worked with it: taken out, or shipped with a pull request of their own.
 Each of the others has a claim of its own with the same `id`. It follows the leader's: no manager
 claims it by itself, and whoever claims or takes over the leader takes the whole bundle. Managers
 older than this field do not know that, so update all of them before setting `bundle.max`.
@@ -1582,25 +1591,27 @@ operational items, demonstrated on a real repository. Commits that implement an 
   trusted comment came. A number that is not on the list is sent back.
 - [x] 🟧 **F4.8** With `bundle.max` above 1, a first run claims further queued issues along, each with
   a compare-and-swap of its own, and leaves out what another manager won. The understanding run says
-  which fit (outcome `bundle`); the rest is released at once. The others share worktree, test run and
-  pull request, with at least one commit per issue that names it and a `Closes` line for each, and
-  are closed with it, also by the merge train. A takeover takes the whole bundle. An issue taken
-  along no longer counts as waiting (F3.10, F3.11). Never bundled: pull requests, sub-issues,
-  `priority:high`, issues that were started before, backlog issues left out or not yet their turn
-  (F2.9). Every backlog issue of a bundle counts towards `backlogLimit`.
+  which fit (outcome `bundle`); the rest is released at once. The others share worktree, test run and,
+  unless F4.10 separates them, pull request, with at least one commit per issue that names it and a
+  `Closes` line for each, and are closed with it, also by the merge train. A takeover takes the whole
+  bundle. An issue taken along no longer counts as waiting (F3.10, F3.11). Never bundled: pull
+  requests, sub-issues, `priority:high`, issues that were started before, backlog issues left out or
+  not yet their turn (F2.9). Every backlog issue of a bundle counts towards `backlogLimit`.
 - [x] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
   and the others go on. One nobody has started on is released at once with its question posted, and
   whoever takes it after the answer gets both in the brief. When the first issue leaves before a pull
   request is open, the next one leads the others, which still count towards `backlogLimit`;
   afterwards its question holds the bundle. While disk space is short (F10.13) an issue that would
   fail pauses the bundle instead of leaving it.
-- [ ] 🟧 **F4.10** Bundled issues that touch different files get a pull request each, all pushed after
-  one common build and test run, so that the merge train can take them in one batch.
+- [x] 🟧 **F4.10** Bundled issues that touch different files get a branch and a pull request each, all
+  pushed after one common build and test run, so that the merge train can take them in one batch;
+  those with a file in common, also through a third issue, share one. Each separated issue has its
+  claim released with its pull request open, and goes on from there without another agent run.
 - [x] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
-  them: the run is recorded in the claim of each issue still in the bundle at its end and in the
-  local history, and a merge by the train is credited to each. Merges and time to merge count per
-  issue; runs, their hours and the flight log count the run once; its time and cost are shared
-  equally. Candidates nobody agreed on yet are not counted.
+  them: the run is recorded in the claim of each issue still in the bundle at its end, or separated
+  by it (F4.10), and in the local history, and a merge by the train is credited to each. Merges and
+  time to merge count per issue; runs, their hours and the flight log count the run once; its time
+  and cost are shared equally. Candidates nobody agreed on yet are not counted.
 
 ### F5 — Workspace
 

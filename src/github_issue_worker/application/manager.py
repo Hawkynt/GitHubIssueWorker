@@ -69,6 +69,7 @@ from github_issue_worker.domain.split import (
 from github_issue_worker.domain.trust import is_trusted
 from github_issue_worker.domain.work import (
     OPT_IN_LABEL,
+    SHIPPED_STEP,
     SKIP_LABEL,
     WAIT_STEP,
     WAITING_STEPS,
@@ -823,13 +824,14 @@ class Manager:
 
     def _adopt(self, watch: RepositoryWatch) -> None:
         """Claims this manager still holds from before a restart are continued (F3.4), and issues
-        that wait for a pull request are remembered (F4.7)."""
+        that wait for a pull request (F4.7), or whose own only has to be merged (F4.10), are
+        remembered."""
         for number in watch.store.issues():
             stored = watch.store.read(number)
             if (
                 stored
                 and stored.claim.state is ClaimState.RELEASED
-                and stored.claim.step == WAIT_STEP
+                and stored.claim.step in (WAIT_STEP, SHIPPED_STEP)
             ):
                 self._pending.setdefault(watch.name, set()).add(number)
             if stored and stored.claim.leader is not None:
@@ -1673,6 +1675,8 @@ class Manager:
                 # The claim stays held by this worker and is continued on the next tick.
                 log.exception("%s#%d: run crashed; the claim is kept", watch.name, issue.number)
                 crashed = True
+                companions, shipped = self._agreed(watch, handle.claim)
+                verdict = replace(verdict, companions=companions, shipped=shipped)
             finally:
                 try:
                     self._record(
@@ -1682,7 +1686,8 @@ class Manager:
                         kind,
                         "crashed" if crashed else verdict.kind,
                         started,
-                        self._agreed(watch, issue.number) if crashed else verdict.companions,
+                        verdict.companions,
+                        verdict.shipped,
                     )
                 finally:
                     # A worker stays occupied through its last outward write. Otherwise a
@@ -1731,15 +1736,29 @@ class Manager:
 
         self.spawn(job)
 
-    def _agreed(self, watch: RepositoryWatch, number: int) -> tuple[int, ...]:
-        """The other issues a crashed run worked: only the claim still knows them."""
+    def _agreed(
+        self, watch: RepositoryWatch, begun: Claim
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """The other issues a crashed run worked, and those it shipped apart (F4.10): only the
+        claims still know them. ``begun`` is the first issue's claim when the run started."""
         try:
-            stored = watch.store.read(number)
+            stored = watch.store.read(begun.issue)
+            bundle = stored.claim.bundle if stored else None
+            if bundle is None or not bundle.agreed:
+                return (), ()
+            shipped = []
+            for number in begun.companions:
+                other = watch.store.read(number)
+                if (
+                    other is not None
+                    and other.claim.leader != begun.issue
+                    and other.claim.step in (TRAIN_STEP, SHIPPED_STEP)
+                ):
+                    shipped.append(number)
         except Exception:
-            log.exception("%s#%d: its bundle could not be read", watch.name, number)
-            return ()
-        bundle = stored.claim.bundle if stored else None
-        return bundle.issues if bundle is not None and bundle.agreed else ()
+            log.exception("%s#%d: its bundle could not be read", watch.name, begun.issue)
+            return (), ()
+        return tuple(n for n in bundle.issues if n not in shipped), tuple(shipped)
 
     def _record(
         self,
@@ -1750,8 +1769,10 @@ class Manager:
         verdict: str,
         started: datetime,
         companions: tuple[int, ...] = (),
+        shipped: tuple[int, ...] = (),
     ) -> None:
-        """Keep a finished run, for every issue it worked (F4.11)."""
+        """Keep a finished run, for every issue it worked (F4.11). The ``shipped`` ones have a
+        pull request of their own, whatever became of the others."""
         if verdict not in ("merged", HANDED_OVER) and (
             slot.worked is False
             or (verdict in ("paused", "auth-blocked") and slot.worked is not True)
@@ -1768,14 +1789,16 @@ class Manager:
             self.clock.now(),
             active=True,
             models=tuple(dict.fromkeys(display_model(name) for name in slot.models)),
-            issues=(issue.number, *companions) if companions else (),
+            issues=(issue.number, *companions, *shipped) if companions or shipped else (),
             cost_usd=slot.cost_usd,
         )
-        for number in (issue.number, *companions):
+        handed_over = replace(run, verdict=HANDED_OVER)
+        for number in (issue.number, *companions, *shipped):
+            entry = handed_over if number in shipped else run
             try:
                 # In the claim, so every manager of the fleet counts the run the same way.
                 watch.require_access()
-                watch.coordinator.record_run(number, run)
+                watch.coordinator.record_run(number, entry)
             except RepositorySuspended:
                 pass  # The local history is published after access returns.
             except Exception:
@@ -1783,7 +1806,7 @@ class Manager:
                     "%s#%d: the run could not be recorded in its claim", watch.name, number
                 )
             try:
-                self._remember(watch, number, run)
+                self._remember(watch, number, entry)
             except Exception:
                 log.exception("%s#%d: the run could not be recorded", watch.name, number)
 

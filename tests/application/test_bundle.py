@@ -26,10 +26,12 @@ from github_issue_worker.domain.bundle import Bundle
 from github_issue_worker.domain.claim import Claim, ClaimState, Holder, RunEntry
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.outcome import BundleAnswer, Outcome, Question
+from github_issue_worker.domain.queue import FleetOrder
 from github_issue_worker.domain.run_limit import RunCutOff
 from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import AgentRun, RunReport, UsageLimit
 from github_issue_worker.ports.github import GitHubError
+from github_issue_worker.ports.repository import Check, PullRequest
 from github_issue_worker.product import MARKER_PREFIX
 from tests.application.run_fakes import FakeWorkspace
 from tests.application.test_backlog import backlog, changed, old
@@ -72,6 +74,19 @@ class BundleFixture(Fixture):
     def commits(self, number: int, *issues: int) -> None:
         for item in issues:
             self.workspace.add_commit(number, f"+ part (#{item})\n\n+ change of {item}")
+
+    def apart(self, **files: str) -> None:
+        """Let the run commit ``i<issue>`` with changes to the files of the given letters."""
+
+        def work(number: int) -> None:
+            if not self.workspace.trees[number]:
+                for name, touched in files.items():
+                    item = name.removeprefix("i")
+                    self.workspace.add_commit(
+                        number, f"+ part (#{item})\n\n+ change of {item}", *touched
+                    )
+
+        self.implement = work
 
     def agent(self, number: int, run: AgentRun) -> RunReport:
         claim = self.claim(number)
@@ -761,6 +776,163 @@ def test_candidates_nobody_judged_before_a_crash_are_let_go(tmp_path: Path) -> N
     assert sorted(f.host.closed) == [1, 2, 3]
 
 
+def closes(f: BundleFixture) -> list[list[str]]:
+    return [
+        [line for line in pull.body.splitlines() if line.startswith("Closes")]
+        for pull in f.host.pulls.values()
+    ]
+
+
+def test_three_issues_with_separate_files_end_in_one_test_run_and_three_pull_requests(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    f.three()
+    assert f.verified == 1 and f.runs_of("implement") == [1]
+    assert closes(f) == [["Closes #2"], ["Closes #3"], ["Closes #1"]]
+    assert [pull.title for pull in f.host.pulls.values()] == ["+ Issue 2", "+ Issue 3", "+ Issue 1"]
+    assert "+ change of 2" in f.host.pulls[100].body and "of 1" not in f.host.pulls[100].body
+    branches = {f.claim(n).branch for n in (1, 2, 3)}
+    assert {branch for branch, _ in f.workspace.pushes} == branches and len(branches) == 3
+    for number in (1, 2, 3):
+        claim = f.claim(number)
+        assert f.host.links[number] == [claim.branch]
+        assert (claim.state, claim.step) == (ClaimState.RELEASED, "train")
+        assert claim.companions == () and claim.leader is None
+        assert f.host.worker_label[number] == "worker:train"
+
+    f.host.pulls = {
+        n: replace(pull, merged=True, state="closed", merge_sha=f"5afe{n}")
+        for n, pull in f.host.pulls.items()
+    }
+    f.later()
+    assert sorted(f.host.closed) == [1, 2, 3] and f.runs_of("implement") == [1]
+    assert "(5afe100)" in f.told(2) and "(5afe101)" in f.told(3) and "(5afe102)" in f.told(1)
+    assert {f.claim(n).state for n in (1, 2, 3)} == {ClaimState.DONE}
+
+
+def test_two_issues_with_a_file_in_common_share_a_pull_request(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="bc", i3="c")
+    f.three()
+    assert f.verified == 1 and closes(f) == [["Closes #2", "Closes #3"], ["Closes #1"]]
+    assert f.host.pulls[100].title == "+ Issue 2 (with #3)"
+    assert f.claim(2).bundle == Bundle(2, (3,), agreed=True) and f.claim(3).leader == 2
+    assert f.claim(1).bundle == Bundle(1, (), agreed=True, left=(2, 3))
+
+    f.host.pulls[100] = replace(f.host.pulls[100], merged=True, state="closed", merge_sha="5afe")
+    f.later()
+    assert sorted(f.host.closed) == [2, 3] and f.claim(1).step == "train"
+
+
+@pytest.mark.parametrize("order", ["weight", "fewest-issues"])
+def test_without_a_train_separate_pull_requests_are_merged_without_another_agent_run(
+    tmp_path: Path, order: FleetOrder
+) -> None:
+    f = BundleFixture(tmp_path)
+    f.manager.order = order
+    f.apart(i1="a", i2="b", i3="c")
+    f.three()
+    for _ in range(3):
+        f.later()
+    assert f.runs_of("understand") == f.runs_of("implement") == [1] and f.verified == 1
+    assert sorted(f.host.closed) == [1, 2, 3] and len(f.host.merged) == 3
+    assert {f.claim(n).state for n in (1, 2, 3)} == {ClaimState.DONE}
+
+
+def test_a_restart_sees_shipped_pull_requests_through(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.apart(i1="a", i2="b", i3="c")
+    f.manager.stopping = lambda: f.runs_of("implement") == [1]
+    f.three()
+    assert f.host.closed == [1] and f.claim(2).step == f.claim(3).step == "shipped"
+    assert f.host.worker_label[2] == "worker:queued"
+
+    f.manager = replace(another_manager(f), manager_id=ME, workers=[slot("claude")])
+    for _ in range(3):
+        f.later()
+    assert sorted(f.host.closed) == [1, 2, 3] and f.runs_of("implement") == [1]
+
+
+def test_a_separated_pull_request_in_trouble_is_repaired_on_its_own(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    f.three()
+    head = f.host.head_of[f.claim(2).branch]
+    f.host.checks_of[head] = [Check("test", "completed", "failure", "boom")]
+    f.implement = lambda number: f.commits(number, 2)
+    f.later()
+    assert f.runs_of("implement") == [1, 2] and "boom" in f.prompts[-1][2]
+    assert "Also worked in this run" not in f.prompts[-1][2]
+    assert f.host.worker_label[2] == "worker:train" and len(f.host.pulls) == 3
+
+
+def test_commits_that_do_not_apply_alone_stay_in_one_pull_request(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    f.workspace.inseparable = {3}
+    f.three()
+    assert closes(f) == [["Closes #1", "Closes #2", "Closes #3"]] and f.workspace.removed == [2]
+    assert f.claim(1).companions == (2, 3)
+
+
+def test_what_was_said_before_the_work_is_not_new_to_a_separated_issue(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    f.new_issues(*(issue(n, minutes=n) for n in (1, 2, 3)))
+    f.say(2, 5, "Mind the tabs.")
+    f.manager.tick()
+    f.later()
+    assert f.runs_of("implement") == [1]
+    f.say(2, 70, "And the spaces.")
+    f.later()
+    assert f.runs_of("implement") == [1, 2] and "And the spaces." in f.prompts[-1][2]
+
+
+def test_a_crash_between_two_pull_requests_neither_repeats_nor_loses_one(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    create, failed = f.host.create_pull_request, []
+
+    def once(branch: str, base: str, title: str, body: str) -> PullRequest:
+        if "#3" in body and not failed:
+            failed.append(branch)
+            raise GitHubError(502, "bad gateway")
+        return create(branch, base, title, body)
+
+    f.host.create_pull_request = once  # type: ignore[method-assign]
+    f.three()
+    assert failed and f.claim(2).step == "train" and f.claim(1).companions == (3,)
+
+    def take_out(number: int) -> None:
+        tree = f.workspace.trees[number]
+        tree[:] = [commit for commit in tree if "#2" not in commit.message]
+
+    f.implement = take_out
+    f.later()
+    f.later()
+    assert sorted(closes(f)) == [["Closes #1"], ["Closes #2"], ["Closes #3"]]
+    assert {f.claim(n).step for n in (1, 2, 3)} == {"train"}
+
+
+def test_every_pull_request_has_the_scenarios_of_its_own_issues(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    commit = f.implement
+
+    def report(number: int) -> RunReport:
+        commit(number)
+        said = ("#1: given a", "#2: given b", "given all")
+        return RunReport("s", Outcome("done", "ok", scenarios=said))
+
+    f.implement = report
+    f.three()
+    body = f.host.pulls[100].body
+    assert "- #2: given b" in body and "- given all" in body and "given a\n" not in body
+    assert "- #1: given a\n" in f.host.pulls[102].body and "#2" not in f.host.pulls[102].body
+
+
 def statistics(f: BundleFixture, records: list[RunRecord]) -> tuple[LedgerRow, int]:
     """What the cockpit makes of the claims and of the local history, which must agree."""
     shared = fleet_records(f.watch.name, [f.claim(n) for n in sorted(f.store.issues())])
@@ -801,6 +973,103 @@ def test_a_run_of_three_issues_adds_three_merges_and_its_time_and_cost_once(
     row, total = statistics(f, merges)
     assert total == 3 and (row.runs, row.merged, row.merge_share) == (1, 3, 1.0)
     assert row.work_time == took and row.cost_usd == pytest.approx(1.5)
+
+
+def test_the_issues_left_after_one_left_the_bundle_are_shipped_apart(tmp_path: Path) -> None:
+    # F4.10 with F4.9: 2 cannot be done, its commit goes into no pull request.
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    commit = f.implement
+
+    def work(number: int) -> RunReport | None:
+        if not f.workspace.trees[number]:
+            commit(number)
+            return leaves(2)
+        take_out(f, number, 2)
+        return None
+
+    f.implement = work
+    f.three()
+    assert closes(f) == [["Closes #3"], ["Closes #1"]] and f.verified == 1
+    assert f.claim(2).step == "failed" and f.host.worker_label[2] == "worker:failed"
+    assert [(run.verdict, run.issues) for run in f.claim(3).runs] == [("handed-over", (1, 3))]
+
+
+def test_the_issues_that_go_on_without_the_first_are_shipped_apart(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i2="b", i3="c")
+    commit = f.implement
+    f.implement = lambda number: ASKS if number == 1 else commit(number)
+    f.three()
+    f.later()
+    assert f.runs_of("implement") == [1, 2] and closes(f) == [["Closes #3"], ["Closes #2"]]
+    assert f.claim(1).step == "needs-input"
+    assert {f.claim(n).step for n in (2, 3)} == {"train"}
+
+
+def test_issues_shipped_apart_count_as_merged_and_share_the_run(tmp_path: Path) -> None:
+    # F4.11 with F4.10: 2 leads a pull request with 3, both without a run of their own.
+    f = BundleFixture(tmp_path, method="train")
+    records: list[RunRecord] = []
+    f.manager.on_finished = records.append
+    f.apart(i1="a", i2="bc", i3="c")
+    commit = f.implement
+
+    def spend(number: int) -> None:
+        commit(number)
+        f.clock.advance(timedelta(minutes=30))
+        f.manager.workers[0].cost_usd = 1.5
+
+    f.implement = spend
+    f.three()
+    assert {(r.issue, r.verdict, r.issues) for r in records} == {
+        (n, "handed-over", (1, 2, 3)) for n in (1, 2, 3)
+    }
+    f.host.pulls = {
+        n: replace(pull, merged=True, state="closed", merge_sha="5a")
+        for n, pull in f.host.pulls.items()
+    }
+    f.later()
+    merges = [r for r in records if r.verdict == "merged"]
+    assert sorted(r.issue for r in merges) == [1, 2, 3]
+    row, total = statistics(f, merges)
+    assert total == 3 and (row.runs, row.merged) == (1, 3)
+    assert row.cost_usd == pytest.approx(1.5)
+
+
+def test_issues_shipped_apart_are_handed_over_whatever_becomes_of_the_first(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.apart(i1="a", i2="b", i3="c")
+    f.manager.stopping = lambda: f.runs_of("implement") == [1]
+    f.three()
+    runs = {n: [(run.verdict, run.issues) for run in f.claim(n).runs] for n in (1, 2, 3)}
+    assert runs == {
+        1: [("merged", (1, 2, 3))],
+        2: [("handed-over", (1, 2, 3))],
+        3: [("handed-over", (1, 2, 3))],
+    }
+
+
+def test_a_run_that_crashes_after_a_pull_request_counts_for_the_issue_shipped_with_it(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.apart(i1="a", i2="b", i3="c")
+    create = f.host.create_pull_request
+
+    def fails(branch: str, base: str, title: str, body: str) -> PullRequest:
+        if "#3" in body:
+            raise GitHubError(502, "bad gateway")
+        return create(branch, base, title, body)
+
+    f.host.create_pull_request = fails  # type: ignore[method-assign]
+    f.three()
+    runs = {n: [(run.verdict, run.issues) for run in f.claim(n).runs] for n in (1, 2, 3)}
+    assert runs == {
+        1: [("crashed", (1, 3, 2))],
+        2: [("handed-over", (1, 3, 2))],
+        3: [("crashed", (1, 3, 2))],
+    }
 
 
 def test_only_the_issues_still_in_the_bundle_share_its_run(tmp_path: Path) -> None:
@@ -904,6 +1173,27 @@ def test_given_a_backlog_limit_when_bundled_then_every_issue_of_the_bundle_count
     jobs.pop()()
     f.manager.tick()
     assert f.claim(3).state.holds
+
+
+def test_given_a_backlog_limit_when_issues_are_shipped_apart_then_each_counts_until_merged(
+    tmp_path: Path,
+) -> None:
+    # F2.9 with F4.10: 2 has its own pull request and waits for a worker to see it through.
+    f = BundleFixture(tmp_path)
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    f.watch.backlog = BacklogFilter(limit=2)
+    f.apart(i1="a", i2="b")
+    backlog(f, *(old(n) for n in range(1, 5)))
+    f.manager.tick()
+    jobs.pop()()
+    assert f.host.closed == [1] and f.claim(2).step == "shipped"
+    f.manager.tick()
+    assert 4 not in f.manager._pending[f.watch.name] and 4 not in f.host.worker_label
+    while jobs:
+        jobs.pop()()
+        f.later()
+    assert sorted(f.host.closed) == [1, 2, 3, 4]
 
 
 def test_given_a_backlog_limit_when_the_first_issue_leaves_then_the_others_still_count(

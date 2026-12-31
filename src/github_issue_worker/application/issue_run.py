@@ -7,7 +7,7 @@ fenced, the work verified and every commit passed the commit gate.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, MutableMapping
+from collections.abc import Callable, Collection, Iterable, MutableMapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -23,6 +23,7 @@ from github_issue_worker.domain.bundle import (
     commit_problem,
     foreign_commits,
     own_labels,
+    separate,
     without_closing,
 )
 from github_issue_worker.domain.claim import RunEntry
@@ -46,7 +47,7 @@ from github_issue_worker.domain.split import (
     parent_of,
     sub_issue_body,
 )
-from github_issue_worker.domain.work import SKIP_LABEL, WAIT_STEP, RunKind
+from github_issue_worker.domain.work import SHIPPED_STEP, SKIP_LABEL, WAIT_STEP, RunKind
 from github_issue_worker.ports.agents import AgentRun, RunReport
 from github_issue_worker.ports.clock import Clock
 from github_issue_worker.ports.github import GitHubError, RateLimited
@@ -207,6 +208,8 @@ class Verdict:
     detail: str = ""
     companions: tuple[int, ...] = ()
     """The other issues of the bundle the run worked, as far as they were still in it (F4.11)."""
+    shipped: tuple[int, ...] = ()
+    """The issues it opened a pull request of their own for, which then left it (F4.10)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,10 +349,16 @@ class IssueRun:
         """What was said before such a question on an issue nobody has started on."""
         self._gone: set[int] = set()
         """Candidates this run let go: what was said on them is no longer its business."""
+        self._shipped: list[int] = []
+        """Those it opened a pull request of their own for (F4.10)."""
         verdict = self._concluded(issue, comments, kind)
         bundle = self._handle.claim.bundle
         agreed = bundle is not None and bundle.agreed
-        return replace(verdict, companions=tuple(self._companions) if agreed else ())
+        return replace(
+            verdict,
+            companions=tuple(self._companions) if agreed else (),
+            shipped=tuple(self._shipped),
+        )
 
     def _concluded(self, issue: Issue, comments: tuple[Comment, ...], kind: RunKind) -> Verdict:
         try:
@@ -545,12 +554,17 @@ class IssueRun:
                             return self._fail(issue, feedback)
                         continue
                     pushed = self.workspace.remote_head(repo, branch)
+                if self._separate(tree, base, branch, outcome):
+                    feedback = self._foreign(tree, base)
+                    if feedback:
+                        continue
                 if pr_mode:
                     pushed = self._push_on_top(tree)
                     self._answer_threads(issue.number, outcome, opened)
                 else:
                     if not self._linked:
                         pushed = self._link(issue, tree, branch, base, pushed)
+                        self._linked = True
                     pushed = self._push(tree, branch, pushed)
                 if pull is None:
                     pull = self.host.find_pull_request(branch) or self._open(
@@ -758,10 +772,13 @@ class IssueRun:
         self._fenced(partial(self.host.comment, number, text))
         if number in self._companions:  # not labelled worker:skip just now
             # Until now the leader's claim counted what was read here; what came since is new.
-            before = self._handle.claim.consumed_through.comment
-            read = [comment.id for comment in self._given if comment.issue == number]
-            seen = max(read if before is None else [*read, before], default=None)
-            self._let_go([number], step, seen)
+            self._let_go([number], step, self._seen_on([number]))
+
+    def _seen_on(self, numbers: Collection[int]) -> int | None:
+        """The newest comment that this run or one before it read on these issues."""
+        before = self._handle.claim.consumed_through.comment
+        read = [comment.id for comment in self._given if comment.issue in numbers]
+        return max(read if before is None else [*read, before], default=None)
 
     def _leaving(self, outcome: Outcome) -> list[BundleAnswer]:
         """The issues of the bundle that the agent could not finish."""
@@ -854,6 +871,69 @@ class IssueRun:
                 text = f"Worked together with #{self._issue.number}.\n\n{answer.restatement}"
                 self._fenced(partial(self.host.comment, number, _understanding_comment(text)))
         return "\n\nWorked in the same run:\n\n" + "\n".join(lines)
+
+    def _separate(self, tree: Path, base: str, branch: str, outcome: Outcome) -> bool:
+        """Ship the issues that have no file in common with this one with pull requests of their
+        own, from the commits just verified together (F4.10). Nothing goes out before every
+        branch is cut; when one cannot be, all stay in one pull request."""
+        if not self._companions or self.host.find_pull_request(branch) is not None:
+            return False
+        repo = self.host.repository
+        commits = [
+            (commit.sha, commit.message.partition("\n")[0])
+            for commit in self.workspace.commits(tree, base)
+        ]
+        groups = separate(
+            [(subject, self.workspace.files(tree, sha)) for sha, subject in commits],
+            (self._issue.number, *self._companions),
+        )
+        if len(groups) < 2:
+            return False
+
+        def of(group: tuple[int, ...]) -> list[str]:
+            return [sha for sha, subject in commits if foreign_commits([subject], group)]
+
+        own, *others = groups  # this issue is the first one, and so is its group
+        trees: list[Path] = []
+        for group in others:
+            part = self._companions[group[0]].claim.branch
+            cut = self.workspace.cut(repo, tree, group[0], part, base, of(group))
+            if cut is None:
+                for done, _ in zip(others, trees, strict=False):
+                    self.workspace.remove(repo, done[0], self._companions[done[0]].claim.branch)
+                return False
+            trees.append(cut)
+        for group, cut in zip(others, trees, strict=True):
+            self._ship(group, cut, base, outcome)
+        self.workspace.retain(tree, base, of(own))
+        return True
+
+    def _ship(self, group: tuple[int, ...], tree: Path, base: str, outcome: Outcome) -> None:
+        """Open the pull request of ``group``, led by its first issue, and let the group go. That
+        claim is written first and names the rest: until it is, a crash repeats these steps."""
+        first, *rest = group
+        issue, branch = self._others[first].issue, self._companions[first].claim.branch
+        pushed = self.workspace.remote_head(self.host.repository, branch)
+        self._push(tree, branch, self._link(issue, tree, branch, base, pushed))
+        pull = self.host.find_pull_request(branch) or self._open(
+            issue, tree, base, branch, outcome, rest
+        )
+        self._handle = self.coordinator.fence(self._handle)
+        step, label = (TRAIN_STEP, TRAIN_LABEL) if self._train else (SHIPPED_STEP, "worker:queued")
+        consumed = self._seen_on(group)
+        for number in group:
+            self.host.set_worker_label(number, label)
+            bundle = Bundle(first, tuple(rest) if number == first else (), agreed=number == first)
+            self.coordinator.leave(
+                self._companions.pop(number), step, consumed, bundle if rest else None
+            )
+            self._shipped.append(number)
+            self._others.pop(number)
+            self._gone.add(number)
+            log.info("%s#%d: shipped apart from #%d: %s", *self._where(number), pull.url)
+        whole = self._handle.claim.bundle
+        if whole is not None:
+            self._handle = self.coordinator.set_bundle(self._handle, whole.without(group))
 
     def _foreign(self, tree: Path, base: str) -> str | None:
         """What to do about commits of issues that left the bundle, or None."""
@@ -1108,7 +1188,6 @@ class IssueRun:
         linked at the base commit and the push fast-forwards it; an existing unlinked one is kept
         and linking it by hand is asked for once."""
         if branch in self.host.linked_branches(issue.number):
-            self._linked = True
             return pushed
         if pushed is None:
             oid = self.workspace.fork_point(tree, base)
@@ -1120,8 +1199,7 @@ class IssueRun:
                 if error.status >= 500:
                     raise  # GitHub's trouble, not the issue's: the run is retried
                 reason = f"the branch `{branch}` could not be linked to the issue: {error}"
-                raise _Stop(self._fail(issue, reason)) from error
-            self._linked = True
+                raise _Stop(self._fail(self._issue, reason)) from error
             return oid
         if not any(LINK_MARKER in comment.body for comment in self.host.comments(issue.number)):
             text = (
@@ -1131,7 +1209,6 @@ class IssueRun:
                 f"meanwhile.\n\n{LINK_MARKER}"
             )
             self._fenced(partial(self.host.comment, issue.number, text))
-        self._linked = True
         return pushed
 
     def _push_on_top(self, tree: Path) -> str:
@@ -1292,25 +1369,45 @@ class IssueRun:
         return head
 
     def _open(
-        self, issue: Issue, tree: Path, base: str, branch: str, outcome: Outcome
+        self,
+        issue: Issue,
+        tree: Path,
+        base: str,
+        branch: str,
+        outcome: Outcome,
+        others: Iterable[int] | None = None,
     ) -> PullRequest:
-        scenarios = "\n".join(f"- {scenario}" for scenario in outcome.scenarios)
+        """``others`` are the issues it closes besides ``issue``: by default, all of the run."""
+        together = tuple(self._companions if others is None else others)
+        bundle = self._handle.claim.bundle
+        apart = (
+            {bundle.id, *bundle.issues, *bundle.left} - {issue.number, *together}
+            if bundle
+            else set()
+        )
+        scenarios = "\n".join(
+            f"- {scenario}"
+            for scenario in outcome.scenarios
+            if not foreign_commits([scenario.partition(":")[0]], tuple(apart))
+        )
         body = "\n".join(self._changes(tree, base))
         if scenarios:
             body += f"\n\nScenarios:\n{scenarios}"
         body += "\n"
-        for number in (issue.number, *self._companions):
+        for number in (issue.number, *together):
             body += f"\nCloses #{number}"
-        self._title = self._subject(issue, tree, base)
+        title = self._subject(issue, tree, base, together)
+        if issue.number == self._issue.number:
+            self._title = title
         self._checkpoint()
         self._handle = self.coordinator.fence(self._handle)
-        return self.host.create_pull_request(branch, base, self._title, body)
+        return self.host.create_pull_request(branch, base, title, body)
 
-    def _subject(self, issue: Issue, tree: Path, base: str) -> str:
+    def _subject(self, issue: Issue, tree: Path, base: str, together: Iterable[int]) -> str:
         """The issue's title behind the prefix of the branch's first commit."""
         commits = self.workspace.commits(tree, base)
         prefix = commits[0].message[:1] if commits else "*"
-        others = ", ".join(f"#{number}" for number in self._companions)
+        others = ", ".join(f"#{number}" for number in together)
         return f"{prefix} {issue.title}" + (f" (with {others})" if others else "")
 
     def _changes(self, tree: Path, base: str) -> list[str]:
@@ -1403,7 +1500,11 @@ class IssueRun:
             self._conflict(True)
         changes = "\n".join(self._changes(tree, base))
         # The PR's own title carries the change-line prefix, also when another run opened it.
-        subject = current.title or getattr(self, "_title", "") or self._subject(issue, tree, base)
+        subject = (
+            current.title
+            or getattr(self, "_title", "")
+            or self._subject(issue, tree, base, self._companions)
+        )
         title = f"{subject} (#{pull.number})"
         self._check_cancelled()
         self._handle = self.coordinator.fence(self._handle)

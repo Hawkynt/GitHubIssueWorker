@@ -128,11 +128,14 @@ Write `.ghiw/outcome.json`, following the JSON schema in `.ghiw/outcome.schema.j
 TOGETHER = """\
 ## Commits of a run with several issues
 
-This run works {issues} together, on this one branch and with one pull request. Everything above
-applies to each of them. Make one commit per issue, with its specification, tests, code and
-documentation, and put the issue's number at the end of the subject, like
-`+ retries are counted (#{example})`. No commit may contain or name two issues. Run the whole build
-and test suite once, after the last issue.
+This run works {issues} together, on this one branch. Everything above applies to each of them.
+Make one commit per issue, with its specification, tests, code and documentation, and put the
+issue's number at the end of the subject, like `+ retries are counted (#{example})`. No commit may
+contain or name two issues. Run the whole build and test suite once, after the last issue.
+
+Issues whose commits have no file in common get a pull request each, made from their commits, so
+such a commit must build and pass the tests without those of the other issues. Start each entry of
+`scenarios` with the number of its issue, like `#{example}: given ...`.
 
 One of {others} that needs an answer, or cannot be done, must not hold up the rest: take its commits
 out of the branch, finish the others, and answer `done` with an entry for it in `bundle`: its number

@@ -13,6 +13,7 @@ from github_issue_worker.domain.bundle import (
     commit_problem,
     foreign_commits,
     may_join,
+    separate,
     without_closing,
 )
 from github_issue_worker.domain.issue import Actor, Issue
@@ -66,3 +67,23 @@ def test_every_issue_needs_a_commit_of_its_own(subjects: list[str], problem: str
 def test_the_traces_of_an_issue_that_left_are_found() -> None:
     assert foreign_commits(["+ a (#4)", "+ b (#42)"], (4,)) == ["+ a (#4)"]
     assert without_closing("+ a\n\nCloses #4\nCloses #42", (4,)) == "+ a\n\nCloses #42"
+
+
+@pytest.mark.parametrize(
+    ("commits", "groups"),
+    [
+        ([("+ a (#1)", "a"), ("+ b (#2)", "b"), ("+ c (#3)", "c")], ((1,), (2,), (3,))),
+        ([("+ a (#1)", "a"), ("+ b (#2)", "bc"), ("+ c (#3)", "c")], ((1,), (2, 3))),
+        ([("+ a (#1)", "a"), ("+ b (#2)", "b"), ("+ c (#3)", "ab")], ((1, 2, 3),)),
+        (
+            [("+ a (#1)", "a"), ("+ b (#2)", "b"), ("+ a (#1)", "c"), ("+ c (#3)", "c")],
+            ((1, 3), (2,)),
+        ),
+        ([("+ a (#1)", "a"), ("+ b (#2)", "b"), ("+ c (#3)", "c"), ("* tidy", "d")], ((1, 2, 3),)),
+    ],
+)
+def test_issues_are_kept_together_by_the_files_they_share(
+    commits: list[tuple[str, str]], groups: tuple[tuple[int, ...], ...]
+) -> None:
+    touched = [(subject, frozenset(files)) for subject, files in commits]
+    assert separate(touched, (1, 2, 3)) == groups
