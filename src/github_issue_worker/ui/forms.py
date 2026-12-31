@@ -33,6 +33,10 @@ HELP: dict[str, str] = {
     "manager.portableRoots": (
         "ClaudeCodePortable folders searched for agents besides ~/ClaudeCodePortable."
     ),
+    "manager.minFreeDiskGb": (
+        "With less free disk space, in GB, finished worktrees are removed, then no run starts "
+        "until there is room. 0 switches the check off."
+    ),
     "manager.minAvailableMemoryGb": (
         "No new run starts while less memory is available, in GB. 0 switches the check off."
     ),

@@ -267,6 +267,12 @@ class Manager:
     refresh_workers: Callable[[], None] | None = None
     refresh_repositories: Callable[[], None] | None = None
     """Follows the owners whose repositories are all watched (F1.7)."""
+    disk_shortage: Callable[[], str] = lambda: ""
+    """The free and the needed space while the disk has too little (F10.13), else empty."""
+    clear_every: timedelta = timedelta(minutes=10)
+    """How often low space brings the sweep forward."""
+    low_disk: str = field(default="", init=False)
+    """The shortage this pass was left with; while there is one, no run starts or continues."""
     worker_limit: Callable[[str], int | None] = lambda account: None
     """How many workers of an account may run here at once (F13.8); None for all of them."""
     refresh_accounts: Callable[[list[RepositoryWatch]], None] | None = None
@@ -287,6 +293,8 @@ class Manager:
     _untrusted_issues: set[tuple[str, int]] = field(default_factory=set)
     _untrusted_comments: set[tuple[str, int]] = field(default_factory=set)
     _swept: dict[str, datetime] = field(default_factory=dict)
+    _cleared: datetime | None = field(default=None, init=False)
+    """When low space last brought the sweep forward."""
     _train_seen: dict[str, datetime] = field(default_factory=dict, init=False)
     _access_checked: dict[str, tuple[RepositoryWatch, datetime]] = field(
         default_factory=dict, init=False
@@ -414,6 +422,7 @@ class Manager:
             start = self._rotation % len(watches)
             watches = watches[start:] + watches[:start]
             self._rotation += 1
+        self._make_room(watches)
         self._offers = []
         self._counted -= self._recount
         self._recount.clear()
@@ -439,6 +448,28 @@ class Manager:
             self._hand_out()
         else:
             self._show_shares()
+
+    def _make_room(self, watches: list[RepositoryWatch]) -> None:
+        """With little space left, remove what finished issues left behind; if that is not
+        enough, nothing starts until there is room again (F10.13)."""
+        shortage = self.disk_shortage()
+        now = self.clock.now()
+        due = self._cleared is None or now - self._cleared >= self.clear_every
+        if shortage and due and not self.paused():
+            self._cleared = now
+            for watch in watches:
+                try:
+                    with self._lock:
+                        if not (watch.stopping.is_set() or watch.suspension_reason):
+                            self._sweep_now(watch)
+                except Exception:
+                    log.exception("%s: clean-up for low disk space failed", watch.name)
+            shortage = self.disk_shortage()
+        if shortage and not self.low_disk:
+            log.warning("low disk space, nothing new starts: %s", shortage)
+        elif self.low_disk and not shortage:
+            log.info("enough disk space again; work goes on")
+        self.low_disk = shortage
 
     def show_presence(self) -> None:
         """While the last runs finish without further passes, the other managers still count them,
@@ -738,9 +769,13 @@ class Manager:
         """Every ``sweep_every``, finished issues lose their branch and worktree (F5.5)."""
         now = self.clock.now()
         last = self._swept.get(watch.name)
-        if self.sweep is None or (last is not None and now - last < self.sweep_every):
+        if last is None or now - last >= self.sweep_every:
+            self._sweep_now(watch)
+
+    def _sweep_now(self, watch: RepositoryWatch) -> None:
+        if self.sweep is None:
             return
-        self._swept[watch.name] = now
+        self._swept[watch.name] = self.clock.now()
         claimed: set[int] = set()
         mine: set[int] = set()
         for number in watch.store.issues():
@@ -1486,7 +1521,9 @@ class Manager:
         return not slot.busy and slot.name not in self._own.values()
 
     def _may_start(self, slot: WorkerSlot) -> bool:
-        """Its account's number of workers and the machine's memory leave room for a run."""
+        """Its account's number of workers and the machine's disk and memory leave room."""
+        if self.low_disk:
+            return False
         limit = self.worker_limit(slot.account)
         if limit is not None:
             running = sum(1 for s in self.workers if s.busy and s.account == slot.account)

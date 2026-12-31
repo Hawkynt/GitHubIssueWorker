@@ -271,6 +271,8 @@ class IssueRun:
     cancelled: Callable[[], bool] = lambda: False
     trusted: Callable[[str], bool] = lambda login: False
     """Whether a login's reviews on a pull request are input to act on (F2.4, F16.2)."""
+    disk_shortage: Callable[[], str] = lambda: ""
+    """The free and the needed space while the disk has too little (F10.13), else empty."""
 
     def run(
         self, handle: ClaimHandle, issue: Issue, comments: tuple[Comment, ...], kind: RunKind
@@ -1385,6 +1387,10 @@ class IssueRun:
         return Verdict("awaiting-review", detail=pull.url)
 
     def _fail(self, issue: Issue, reason: str) -> Verdict:
+        if shortage := self.disk_shortage():
+            # A full disk fails any build, so it says nothing about the issue (F10.13).
+            log.info("%s#%d: %s", self.host.repository, issue.number, reason)
+            return self._blocked(issue, Outcome("blocked", f"low disk space, {shortage}"))
         self._fenced(lambda: self.host.comment(issue.number, f"I gave up on this issue: {reason}"))
         self._tell_companions("failed; see there. A comment here starts the work again.")
         self._release("worker:failed", "failed")

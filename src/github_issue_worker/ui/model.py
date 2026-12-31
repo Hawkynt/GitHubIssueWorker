@@ -130,6 +130,8 @@ class Snapshot:
     """The whole manager is paused (F10.10)."""
     draining: bool = False
     """The manager finishes its running work and exits (F10.11)."""
+    low_disk: str = ""
+    """The free and the needed space while too little keeps runs from starting (F10.13)."""
 
 
 LOG_TAIL = 200

@@ -96,6 +96,9 @@ class ManagerSettings(_Settings):
     portable_roots: list[str] = Field(default_factory=list)
     """ClaudeCodePortable folders worker detection searches besides ``~/ClaudeCodePortable`` and the
     portable session this manager may run in."""
+    min_free_disk_gb: float = Field(default=5, ge=0)
+    """With less free disk space, finished worktrees go and then no run starts (F10.13); 0 switches
+    the check off."""
     min_available_memory_gb: float = Field(default=6, ge=0)
     """No new run starts with less memory available (F13.10); 0 switches the check off."""
 
