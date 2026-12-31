@@ -158,6 +158,8 @@ class WorkerSlot:
     models: list[str] = field(default_factory=list)
     auth_error: str | None = None
     """An installation needing sign-in keeps its issues and takes no new work."""
+    login_ends: datetime | None = None
+    """When the installation's login ends, once that is within a week (F12.14)."""
 
     @property
     def group(self) -> str:

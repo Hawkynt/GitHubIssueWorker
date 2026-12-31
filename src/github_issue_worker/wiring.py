@@ -45,6 +45,7 @@ from github_issue_worker.application.manager import (
 from github_issue_worker.application.pacing import Pacer
 from github_issue_worker.application.poller import Poller, PollState
 from github_issue_worker.application.repository_removal import release_repository
+from github_issue_worker.application.status import when
 from github_issue_worker.configuration import (
     Configuration,
     RepositorySettings,
@@ -57,6 +58,7 @@ from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.claim import ClaimPolicy, RunEntry
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate
 from github_issue_worker.domain.issue import Actor, Comment, Issue
+from github_issue_worker.domain.login import ends_soon
 from github_issue_worker.domain.model_name import display_model
 from github_issue_worker.domain.presence import AccountPresence
 from github_issue_worker.domain.quota import Pace, QuotaReading
@@ -67,6 +69,7 @@ from github_issue_worker.ports.agents import (
     AgentAdapter,
     AgentRun,
     AuthenticatedAgent,
+    AuthenticationStatus,
     Invocation,
     MeteredAgent,
     ObservableAgent,
@@ -357,6 +360,10 @@ class Runtime:
     _history_evidence: HistoryEvidence | None = field(default=None, init=False, repr=False)
     _sharing: AccountSharing | None = field(default=None, init=False, repr=False)
     _auth_checked: dict[str, float] = field(default_factory=dict, init=False, repr=False)
+    _login_warned: dict[str, tuple[datetime, int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    """Per worker, the login end and the days left it was last logged with (F12.14)."""
     _version_checked: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     probe: Callable[[WorkerSettings, Path], str] = worker_version
     """Proves a worker's installation exists and says its version; replaceable in tests."""
@@ -528,6 +535,22 @@ class Runtime:
                         "worker %s: %s", slot.name, detail or "login restored; processing resumed"
                     )
                 slot.auth_error = detail
+                if detail:
+                    slot.login_ends = None
+
+    def _set_login_end(self, worker: str, status: AuthenticationStatus) -> None:
+        """Show a login that ends within a week, and log it once for each day left (F12.14)."""
+        now = self.api.clock.now()
+        ends = status.ends_at if status.ends_at and ends_soon(status.ends_at, now) else None
+        for slot in self.slots:
+            if slot.group == worker:
+                slot.login_ends = ends
+        if ends is None:
+            return
+        warned = (ends, (ends - now).days)
+        if self._login_warned.get(worker) != warned:
+            self._login_warned[worker] = warned
+            log.warning("worker %s: login ends %s. %s", worker, when(ends, now), status.detail)
 
     def refresh_auth(self) -> None:
         """Probe local sign-in state at most once a minute; never send a model prompt."""
@@ -545,6 +568,7 @@ class Runtime:
                 self._set_auth(worker, status.detail or "Sign-in required")
             elif status.authenticated is True:
                 self._set_auth(worker, None)
+                self._set_login_end(worker, status)
 
     def refresh_workers(self) -> None:
         """Before each pass: who is signed in, and on which version."""

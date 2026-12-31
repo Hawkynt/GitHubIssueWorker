@@ -86,6 +86,9 @@ class RunReport:
 class AuthenticationStatus:
     authenticated: bool | None
     detail: str = ""
+    """What to do when signed out, or before the login ends."""
+    ends_at: datetime | None = None
+    """When the present login ends; None when the agent does not say."""
 
 
 @runtime_checkable
