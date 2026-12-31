@@ -11,13 +11,8 @@ enforce this and is never used for claims.
 from __future__ import annotations
 
 import json
-import subprocess
-import threading
-import time
-from collections.abc import Callable
-from pathlib import Path
 
-from github_issue_worker.adapters.home import account_home, tool_environment
+from github_issue_worker.adapters.git_refs import HiddenRefs
 from github_issue_worker.domain.claim import Claim
 from github_issue_worker.ports.claims import ClaimConflict, ClaimStoreError, StoredClaim
 
@@ -27,34 +22,8 @@ _FILE = "claim.json"
 _REJECTED = ("[rejected]", "stale info", "already exists", "fetch first")
 
 
-class GitClaimStore:
+class GitClaimStore(HiddenRefs):
     """A `ClaimStore` over a local clone of the watched repository and its remote."""
-
-    def __init__(
-        self,
-        clone: Path | Callable[[], Path],
-        remote: str = "origin",
-        home: Path | None = None,
-        push_url: str | None = None,
-        sleep: Callable[[float], None] = time.sleep,
-        attempts: int = 3,
-    ) -> None:
-        self._sleep = sleep
-        self._attempts = attempts
-        self._clone = clone
-        self._clone_lock = threading.Lock()
-        self._remote = remote
-        self._home = home or account_home()
-        # The workspace disables the clone's push URL so that agents cannot push: claims go to the
-        # explicit URL instead.
-        self._push_url = push_url or remote
-
-    def _working_copy(self) -> Path:
-        """Open the cached clone only after the manager has checked access (F1.5)."""
-        with self._clone_lock:
-            if callable(self._clone):
-                self._clone = self._clone()
-            return self._clone
 
     def issues(self) -> list[int]:
         listed = self._run("ls-remote", self._remote, f"{_CLAIMS}/*").stdout
@@ -103,19 +72,7 @@ class GitClaimStore:
         commits = self._run("log", "--first-parent", "--format=%H", f"-n{limit}", seen).stdout
         wanted = "".join(f"{commit}:{_FILE}\n" for commit in commits.split())
         listed = self._run("cat-file", "--batch", stdin=wanted).stdout
-        # Each object is a header line and the file's content; the JSON decoder finds its end, so
-        # the byte sizes in the headers are not needed on the decoded text.
-        decoder = json.JSONDecoder()
-        versions = []
-        position = 0
-        while (header := listed.find("\n", position)) != -1:
-            if listed[position:header].endswith(" missing"):
-                position = header + 1
-                continue
-            data, position = decoder.raw_decode(listed, header + 1)
-            versions.append(Claim.from_json(data))
-            while position < len(listed) and listed[position].isspace():
-                position += 1
+        versions = [Claim.from_json(data) for data in self._documents(listed)]
         return versions[::-1]
 
     def create(self, claim: Claim) -> str:
@@ -133,23 +90,14 @@ class GitClaimStore:
         self._run("update-ref", "-d", f"{_SEEN}/{issue}", check=False)
 
     def _commit(self, claim: Claim, parent: str | None) -> str:
-        content = json.dumps(claim.to_json(), indent=2, sort_keys=True) + "\n"
-        blob = self._run("hash-object", "-w", "--stdin", stdin=content).stdout.strip()
-        tree = self._run("mktree", stdin=f"100644 blob {blob}\t{_FILE}\n").stdout.strip()
-        message = f"claim #{claim.issue} gen {claim.generation} {claim.state} by {claim.holder}"
-        parents = ["-p", parent] if parent else []
-        # Claim commits are machine records outside refs/heads: unsigned, and authored by the
-        # holder rather than by a person.
-        identity = str(claim.holder)
-        email = f"{claim.holder.manager}@ghiw.invalid"
-        env = {
-            "GIT_AUTHOR_NAME": identity,
-            "GIT_AUTHOR_EMAIL": email,
-            "GIT_COMMITTER_NAME": identity,
-            "GIT_COMMITTER_EMAIL": email,
-        }
-        args = ["commit-tree", "--no-gpg-sign", tree, *parents, "-m", message]
-        return self._run(*args, env=env).stdout.strip()
+        return self._commit_file(
+            _FILE,
+            claim.to_json(),
+            message=f"claim #{claim.issue} gen {claim.generation} {claim.state} by {claim.holder}",
+            author=str(claim.holder),
+            manager=claim.holder.manager,
+            parent=parent,
+        )
 
     def _push(self, issue: int, refspec: str, expected: str) -> None:
         ref = f"{_CLAIMS}/{issue}"
@@ -168,39 +116,3 @@ class GitClaimStore:
         if any(marker in output for marker in _REJECTED):
             raise ClaimConflict(f"the claim of issue {issue} changed: {output.strip()}")
         raise ClaimStoreError(f"writing the claim of issue {issue}: {output.strip()}")
-
-    def _run(
-        self,
-        *args: str,
-        stdin: str | None = None,
-        env: dict[str, str] | None = None,
-        check: bool = True,
-    ) -> subprocess.CompletedProcess[str]:
-        # Bytes, not text mode: on Windows a text pipe turns "\n" into "\r\n", and `git mktree`
-        # then named the claim file "claim.json\r" (seen on the Windows CI runner).
-        raw = subprocess.run(
-            ["git", *args],
-            cwd=self._working_copy(),
-            input=stdin.encode("utf-8") if stdin is not None else None,
-            capture_output=True,
-            start_new_session=True,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-            # Messages are parsed, so they must be git's English ones whatever the user's locale.
-            env={
-                **tool_environment(self._home),
-                "LC_ALL": "C",
-                "LANGUAGE": "C",
-                "GIT_TERMINAL_PROMPT": "0",
-                **(env or {}),
-            },
-            check=False,
-        )
-        result = subprocess.CompletedProcess(
-            raw.args,
-            raw.returncode,
-            raw.stdout.decode("utf-8", "replace"),
-            raw.stderr.decode("utf-8", "replace"),
-        )
-        if check and result.returncode != 0:
-            raise ClaimStoreError(f"git {args[0]} failed: {result.stderr.strip()}")
-        return result
