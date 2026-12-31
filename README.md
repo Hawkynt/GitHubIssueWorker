@@ -505,6 +505,8 @@ request that closes them all.
   trusted comment on any of them continues the work.
 - `worker:skip` on one of the others takes only that one out: the run stops, and the next one removes
   its commits and its `Closes` line before anything else is pushed.
+- The finished run is recorded for every issue that was still in the bundle at its end. Its time and
+  cost are shared among them equally, so the cockpit counts three merged issues but one run.
 
 The manager then hands the issue to its worker's agent with a fixed working contract, and checks
 the result itself instead of trusting the report. The contract, in order:
@@ -852,7 +854,10 @@ older than this field do not know that, so update all of them before setting `bu
 run on the issue, by any manager, appended with a compare-and-swap like every claim write. The
 cockpit's statistics come from the `runs` of all claims in the watched repositories, so managers
 on different machines that watch the same repositories compute the same numbers; time to merge runs
-from the issue's first run since its last merge, wherever that ran.
+from the issue's first run since its last merge, wherever that ran. An entry has two more fields when
+they apply: `costUsd`, what the run cost as far as its agent says, and `issues`, all issues a bundle's
+run worked, its first one first. Each of their claims carries the entry with the whole time and cost;
+whoever adds them up divides both by the number of issues and counts the run itself once.
 
 **One claim per worker, held up to seven days.** A worker holds at most one claim, or those of one
 bundle. The claim is valid
@@ -1548,8 +1553,11 @@ operational items, demonstrated on a real repository. Commits that implement an 
   fail pauses the bundle instead of leaving it.
 - [ ] 🟧 **F4.10** Bundled issues that touch different files get a pull request each, all pushed after
   one common build and test run, so that the merge train can take them in one batch.
-- [ ] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
-  them. Until then a bundle's runs are counted for its first issue.
+- [x] 🟧 **F4.11** History and statistics count every issue of a bundle and share time and cost among
+  them: the run is recorded in the claim of each issue still in the bundle at its end and in the
+  local history, and a merge by the train is credited to each. Merges and time to merge count per
+  issue; runs, their hours and the flight log count the run once; its time and cost are shared
+  equally. Candidates nobody agreed on yet are not counted.
 
 ### F5 — Workspace
 
@@ -1883,8 +1891,9 @@ operational items, demonstrated on a real repository. Commits that implement an 
   claims during the hourly sweep. Claims carry their holder's model for remote rows. Readouts (merged today, last 7 days with a
   30-day trace, all time, median time from first run to merge, merge rate), issues merged per day
   split by model, agent or repository over 30/90/180 days, runs per model per week over 26 weeks,
-  time to merge by model, agent or repository, a model ledger (runs, merged, median time, first
-  and last use), a flight log of runs per worker with the running ones live. Its default compressed
+  time to merge by model, agent or repository, a model ledger (runs, merged, median time, work
+  time, cost where the agent reports one, first and last use; time and cost belong to a run's final
+  model), a flight log of runs per worker with the running ones live. Its default compressed
   scale gives the latest 12 hours half the width and halves the space of each older 12-hour band;
   older work stays visible. Marks too narrow to distinguish are grouped per worker, with counts
   and run details on hover or keyboard focus; mixed-model groups are grey. A table retains every

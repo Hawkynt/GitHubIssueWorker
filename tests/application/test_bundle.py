@@ -10,12 +10,20 @@ from pathlib import Path
 import pytest
 
 from github_issue_worker.application.coordinator import ClaimHandle
+from github_issue_worker.application.history import (
+    LedgerRow,
+    RunRecord,
+    fleet_records,
+    kpis,
+    merged_history,
+    model_ledger,
+)
 from github_issue_worker.application.issue_run import IssueRun, RunSettings, Verdict
 from github_issue_worker.application.manager import Manager, RepositoryWatch, WorkerSlot
 from github_issue_worker.application.repository_removal import release_repository
 from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.bundle import Bundle
-from github_issue_worker.domain.claim import Claim, ClaimState, Holder
+from github_issue_worker.domain.claim import Claim, ClaimState, Holder, RunEntry
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.outcome import BundleAnswer, Outcome, Question
 from github_issue_worker.domain.run_limit import RunCutOff
@@ -509,17 +517,18 @@ def test_two_managers_racing_never_work_one_issue_twice(tmp_path: Path) -> None:
             )
         return join(number, *args, **kwargs)  # type: ignore[arg-type]
 
-    f.watch.coordinator = _Racing(f, beaten)  # type: ignore[assignment]
+    f.watch.coordinator = _Racing(f, join=beaten)  # type: ignore[assignment]
     f.manager.tick()
     assert sorted(f.host.closed) == [1, 3]
     assert f.claim(2).holder == Holder(OTHER, "codex") and f.claim(2).state.holds
 
 
 class _Racing:
-    """The fixture's coordinator with another ``join``."""
+    """The fixture's coordinator with other methods in place of some of its own."""
 
-    def __init__(self, f: BundleFixture, join: Callable[..., ClaimHandle | None]) -> None:
-        self._coordinator, self.join = f.coordinator, join
+    def __init__(self, f: BundleFixture, **replaced: Callable[..., object]) -> None:
+        self._coordinator = f.coordinator
+        self.__dict__.update(replaced)
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._coordinator, name)
@@ -750,6 +759,92 @@ def test_candidates_nobody_judged_before_a_crash_are_let_go(tmp_path: Path) -> N
         f.later()
     assert f.host.pulls[100].body.endswith("\n\nCloses #1")
     assert sorted(f.host.closed) == [1, 2, 3]
+
+
+def statistics(f: BundleFixture, records: list[RunRecord]) -> tuple[LedgerRow, int]:
+    """What the cockpit makes of the claims and of the local history, which must agree."""
+    shared = fleet_records(f.watch.name, [f.claim(n) for n in sorted(f.store.issues())])
+    found = []
+    for runs in (merged_history([], shared), merged_history(records, shared)):
+        (row,) = model_ledger(runs)
+        found.append((row, kpis(runs, f.clock.now()).total))
+    assert found[0] == found[1]
+    return found[0]
+
+
+@pytest.mark.parametrize("method", ["squash", "train"])
+def test_a_run_of_three_issues_adds_three_merges_and_its_time_and_cost_once(
+    tmp_path: Path, method: str
+) -> None:
+    f = BundleFixture(tmp_path, method=method)
+    records: list[RunRecord] = []
+    f.manager.on_finished = records.append
+
+    def spend(number: int) -> None:
+        f.clock.advance(timedelta(minutes=30))
+        f.manager.workers[0].cost_usd = 1.5
+
+    f.implement = spend
+    f.three()
+    took = timedelta(minutes=30)
+    if method == "train":
+        assert [r.verdict for r in records] == ["handed-over"] * 3
+        f.host.pulls[100] = replace(f.host.pulls[100], merged=True, state="closed", merge_sha="5a")
+        f.later(timedelta(minutes=6))
+        took += timedelta(minutes=6)  # the merge is credited to the run that handed it over
+    for number in (1, 2, 3):
+        (run,) = f.claim(number).runs
+        assert (run.verdict, run.issues, run.cost_usd) == ("merged", (1, 2, 3), 1.5)
+    merges = [r for r in records if r.verdict == "merged"]
+    assert sorted(r.issue for r in merges) == [1, 2, 3]
+    assert {(r.issues, r.cost_usd) for r in merges} == {((1, 2, 3), 1.5)}
+    row, total = statistics(f, merges)
+    assert total == 3 and (row.runs, row.merged, row.merge_share) == (1, 3, 1.0)
+    assert row.work_time == took and row.cost_usd == pytest.approx(1.5)
+
+
+def test_only_the_issues_still_in_the_bundle_share_its_run(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.unfit = {2}
+    f.three()
+    assert f.claim(1).runs[0].issues == f.claim(3).runs[0].issues == (1, 3)
+    (alone,) = f.claim(2).runs  # its own, right after
+    assert alone.issues == () and f.runs_of("implement") == [1, 2]
+
+
+@pytest.mark.parametrize("agreed", [False, True])
+def test_a_crashed_run_counts_for_the_issues_that_were_agreed_on(
+    tmp_path: Path, agreed: bool
+) -> None:
+    f = BundleFixture(tmp_path)
+
+    def crash(anything: object) -> RunReport:
+        raise RuntimeError("power cut")
+
+    if agreed:
+        f.implement = crash
+    else:
+        f.understand = crash
+    f.three()
+    recorded = {n: [run.verdict for run in f.claim(n).runs] for n in (1, 2, 3)}
+    assert recorded == {1: ["crashed"], 2: ["crashed"] * agreed, 3: ["crashed"] * agreed}
+    assert f.claim(1).runs[0].issues == ((1, 2, 3) if agreed else ())
+
+
+def test_a_claim_that_cannot_be_written_keeps_the_run_from_no_other_issue(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    records: list[RunRecord] = []
+    f.manager.on_finished = records.append
+
+    def fails(issue: int, entry: RunEntry, attempts: int = 5) -> None:
+        if issue == 2:
+            raise GitHubError(502, "bad gateway")
+        f.coordinator.record_run(issue, entry, attempts)
+
+    f.watch.coordinator = _Racing(f, record_run=fails)  # type: ignore[assignment]
+    f.three()
+    assert [len(f.claim(n).runs) for n in (1, 2, 3)] == [1, 0, 1]
+    assert [r.issue for r in records] == [1, 2, 3]
 
 
 def test_given_fewest_issues_first_when_bundled_then_the_others_no_longer_wait(

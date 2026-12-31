@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from github_issue_worker.ui.app import create_app
 from github_issue_worker.ui.demo import DemoBackend
 from github_issue_worker.ui.model import LOG_TAIL, IssueDetail
+from github_issue_worker.ui.pages import issue_fragment
 
 LOCAL = "/issues/acme/telemetry-gateway/214"
 REMOTE = "/issues/acme/billing-cli/91"
@@ -254,3 +255,11 @@ def test_an_issue_detail_is_held_only_while_working_or_paused(backend: DemoBacke
     assert detail.claim is not None
     assert not replace(detail, claim=replace(detail.claim, state="released")).held
     assert not IssueDetail(detail.issue).held
+
+
+def test_a_run_names_the_other_issues_it_worked(backend: DemoBackend) -> None:
+    detail = backend.issue("acme/telemetry-gateway", 214)
+    assert detail is not None
+    run = replace(detail.runs[0], issues=(214, 215, 216))
+    runs = panel(issue_fragment(replace(detail, runs=(run,)), backend.snapshot().now), "Runs")
+    assert "with #215, #216" in runs
