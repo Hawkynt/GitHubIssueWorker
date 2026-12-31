@@ -53,6 +53,8 @@ class WorkerView:
     """Response/tool activity was observed; quota-only invocations do not enter the flight log."""
     version: str = ""
     """What its installation answered ``--version`` with (F15.9); empty when not known."""
+    login_ends: datetime | None = None
+    """When its installation's login ends, once that is within a week (F12.14)."""
 
     @property
     def worker(self) -> str:
