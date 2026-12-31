@@ -30,7 +30,7 @@ from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import AgentRun, Invocation, RunReport
 from github_issue_worker.wiring import Runtime, make_adapter, merge_method, repository_run
 from tests.application.run_fakes import FakeHost, FakeWorkspace
-from tests.fakes import FakeClock, InMemoryClaimStore
+from tests.fakes import FakeClock, InMemoryClaimStore, InMemoryPresence
 
 
 def executable(path: Path) -> Path:
@@ -1255,6 +1255,34 @@ def test_the_machine_tells_its_available_memory() -> None:
     assert 0 < available_memory_gb() < 100_000
 
 
+def test_two_managers_on_one_account_share_its_workers(tmp_path: Path) -> None:
+    repository = InMemoryPresence()
+    clock = FakeClock(datetime(2026, 11, 1, tzinfo=UTC))
+    runtimes = []
+    for name in ("here", "there"):
+        (tmp_path / name).mkdir()
+        runtime = _paced_runtime(tmp_path / name)
+        runtime.manager_id, runtime.api = name, SimpleNamespace(clock=clock)  # type: ignore[assignment]
+        runtimes.append(runtime)
+    here, there = runtimes
+    watch = SimpleNamespace(name="o/r", presence=repository)
+    for _ in range(20):
+        for runtime in runtimes:
+            runtime.refresh_accounts([watch])  # type: ignore[list-item]
+        clock.advance(timedelta(minutes=1))
+    here.slots[0].busy = here.slots[1].busy = True
+    here.refresh_accounts([watch])  # type: ignore[list-item]
+    there.refresh_accounts([watch])  # type: ignore[list-item]
+    clock.advance(timedelta(minutes=15))
+    there.refresh_accounts([watch])  # type: ignore[list-item]
+    manager = there.manager()
+    assert manager.worker_limit("a") == 1 and manager.worker_limit("free") is None
+    assert manager.reserve("a") and manager.reserve("free")
+    there.slots[0].busy = True
+    assert not manager.reserve("a")
+    assert not here.manager().reserve("a")
+
+
 @pytest.mark.parametrize(
     ("wanted", "has_train", "expected"),
     [
@@ -1271,6 +1299,25 @@ def test_the_merge_train_is_chosen_by_name_or_by_its_workflow(
     host = FakeHost(train=has_train)
     allowed = ("merge", "squash") if wanted == "rebase" else ("squash",)
     assert merge_method(wanted, allowed, host) == expected
+
+
+def test_the_configured_minimum_of_free_space_decides_and_is_read_live(tmp_path: Path) -> None:
+    runtime = Runtime(
+        config=parse("{}"),
+        home=tmp_path,
+        api=SimpleNamespace(clock=FakeClock(datetime(2026, 10, 30, tzinfo=UTC))),  # type: ignore[arg-type]
+        state=JsonStateStore(tmp_path / "state.json"),
+        manager_id="m",
+        workspace=FakeWorkspace(tmp_path),  # type: ignore[arg-type]
+        free_disk=lambda: 4.0,
+    )
+    manager = runtime.manager()
+    assert manager.disk_shortage() == "4.0 GB free, 5 GB needed"
+    runtime.config = parse('{"manager": {"minFreeDiskGb": 2.5}}')
+    assert manager.disk_shortage() == ""
+    runtime.config = parse('{"manager": {"minFreeDiskGb": 0}}')
+    runtime.free_disk = lambda: 0.0
+    assert manager.disk_shortage() == ""
 
 
 def test_bundles_are_off_by_default_and_a_repository_may_have_its_own_size() -> None:

@@ -905,6 +905,28 @@ verified, gate-checked commits.
 **Presence** on `refs/ghiw/managers/<manager>` is renewed every 15 minutes. It feeds the UI's fleet
 view, the *unserved* check, and shared account limits. It never decides a takeover, only the claim
 does. A manager not seen for an hour shows as offline, and its presence ref is pruned after 30 days.
+It is published as soon as the manager has confirmed access to the repository, also while the manager
+is paused or finishes its last runs before it exits. Per account it holds the number of running workers and, for a
+[paced](#-usage-limits) account, `workers.max`, the current number and the latest weekly reading:
+
+```json
+{
+  "manager": "office-pc-7f3a",
+  "since": "2026-10-30T07:58:10.120000+00:00",
+  "renewedAt": "2026-10-30T12:13:12.480000+00:00",
+  "accounts": {
+    "ca978112ca1bbdca": {
+      "running": 2, "max": 4, "workers": 3,
+      "reading": {
+        "at": "2026-10-30T12:00:04+00:00", "used": 0.46, "resetsAt": "2026-11-02T08:00:00+00:00"
+      }
+    }
+  }
+}
+```
+
+An account appears as the start of the SHA-256 of its name, because a proposed name holds the login's
+e-mail address and everybody who can read the repository can read its refs.
 
 **Nothing stalls.** Every way an issue can get stuck has a recovery:
 
@@ -1015,8 +1037,25 @@ left:
 - Without a current reading the number stays as it is. The readings and the number survive a restart.
 - The quota is read from the agent, not learned from a refused run: `claude -p /usage` answers without
   a model call. Its weekly line for all models counts; an account without a five-hour limit has only
-  that one. An agent that cannot tell leaves its account at `workers.min`.
+  that one. `codex app-server` answers `account/rateLimits/read`, also without a model call; the
+  window of seven days counts, whether or not there is a five-hour one. An agent that cannot tell
+  leaves its account at `workers.min`.
 - `stopClaimingAt` does not hold a paced account back in its weekly window.
+
+**Managers on one account share the number.** They find each other through their
+[presence](#-fleet-coordination), so they need a watched repository in common and the same account
+name. Together they run no more than the number, and never more than `workers.max`:
+
+- The workers of every manager seen within the last hour count, also those of one that does not pace
+  the account. A manager not seen for an hour counts for nothing.
+- With a different `workers.max` on each, the lowest one holds while its manager is online.
+- There is one number: a manager takes over the decision made on the latest reading. What the others
+  use needs no extra sum, since the account's rate already contains it.
+- Before it starts a run, a manager announces it in its presence and then reads the others'. If that
+  makes too many, it takes the announcement back and the issue waits for the next poll.
+- A manager that comes online starts nothing on a shared account until the others have renewed their
+  presence and so know of it, at most about 15 minutes. A restart within the hour does not wait.
+- A manager that does not pace the account starts its runs without asking.
 
 **Memory is a limit too.** No run starts, on any account, while the machine has less than
 `manager.minAvailableMemoryGb` (default 6 GB) of memory available. The issue waits in the queue, a
@@ -1046,7 +1085,7 @@ not a second program: what the UI changes, the manager does, with the same check
 
 | Page | Shows | Lets you |
 | --- | --- | --- |
-| **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. Finish the running work and exit (F10.11). |
+| **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), a login that ends within a week, current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. Finish the running work and exit (F10.11). |
 | **Repositories** | The watch list with last poll, push-access check, and issue counts per state. | Add a repository by URL (push access is verified before it is saved), with the box completing the owner and then, after the `/`, that owner's repositories your account can push to and does not watch yet; the list is read in the background and kept in memory for 10 minutes. Edit its per-repository overrides, remove one. |
 | **Settings** | Every other key of the configuration (see Configuration below): manager, polling, trusted users, UI, accounts, model colours, fleet behaviour, defaults. Each field shows its default and whether the current value comes from the file or the default. | Edit with inline validation; every value that differs from what the page loaded, so is not yet saved, has its own background until *Save*. *Save* writes the file atomically and applies the change live. Invalid values are refused with the same message the file would get, and what was typed stays marked as not yet saved. The model colours are edited on a colour wheel as well (F14.20). |
 | **Fleet** | Per repository: every claim with holder (manager and worker), state, step, renewal and expiry, paused issues with their reset, unserved issues. Other managers from presence, online or offline. | Release a claim of a worker you know is gone, after a typed confirmation. |
@@ -1108,7 +1147,7 @@ first, and a moved UI listener reopens on its new address.
 
 ```json
 {
-  "manager": { "name": "office-pc", "tags": ["linux", "gpu"] },
+  "manager": { "name": "office-pc", "tags": ["linux", "gpu"], "minFreeDiskGb": 5 },
   "pollInterval": "00:01:00",
   "trustedUsers": [],
   "ui": { "port": 8765 },
@@ -1178,12 +1217,13 @@ first, and a moved UI listener reopens on its new address.
 | `manager.tags` | `[]` | Capabilities of this machine, matched against `needs:<tag>` routing labels, inherited by every worker. |
 | `manager.home` | account home | Home directory `gh` and networked `git` run with. The default comes from the OS user database, so a relocated `HOME` does not hide `gh`'s login. |
 | `manager.portableRoots` | `[]` | ClaudeCodePortable folders worker detection searches besides `~/ClaudeCodePortable` and the root of the portable session the manager runs in. `~` means the account home. |
+| `manager.minFreeDiskGb` | 5 | Free disk space, in GB, below which the manager removes the worktrees of finished issues and, if that is not enough, starts no run until there is space again (F10.13). 0 switches the check off. |
 | `manager.minAvailableMemoryGb` | 6 | No new run starts while less memory (GB of 2^30 bytes) is available on this machine. `0` switches the check off. |
 | `pollInterval` | 1 min | Time between polls of one repository, with a random jitter of ±10 %. |
 | `trustedUsers` | `[]` | Logins trusted in addition to everyone with write access. |
 | `ui.port`, `ui.bind`, `ui.token` | 8765, loopback, none | The local UI. A non-loopback `bind` requires a `token`. |
 | `accounts.<name>` | `{}` | An account workers bill against; usage limits are shared by all its workers. Each worker runs one issue at a time; add an agent again to run more at once. An older `maxConcurrentRuns` of N is read once as N workers. |
-| `accounts.<name>.workers.min`, `.max` | 1, off | How many of the account's workers run at once, following its weekly quota; see [Usage limits](#-usage-limits). Without `max` the account is not paced and all its workers run. |
+| `accounts.<name>.workers.min`, `.max` | 1, off | How many of the account's workers run at once, on all managers together, following its weekly quota; see [Usage limits](#-usage-limits). Without `max` the account is not paced and all its workers run. |
 | `accounts.<name>.useUpBefore.from`, `.to` | 24 h, 6 h | The weekly quota of a paced account shall be used up between `from` and `to` before its reset. Durations may be written as `24:00:00` or `1.00:00:00`. |
 | `modelColors.anthropic` `.openai` `.google` `.meta` `.xai` `.deepseek` `.nvidia` `.alibaba` `.mistral` `.moonshot` `.zai` `.other` | `70/50`, `240/30`, `159/30`, `210/20`, `291/20`, `187/20`, `131/20`, `32/20`, `108/20`, `268/20`, `7/20`, `329/50` | A model maker's hue segment: its centre on the OKLCH colour wheel and its width in degrees; the defaults do not overlap. A model's maker is read from its brand or model line (`Llama` Meta, `Grok` xAI, `Nemotron` NVIDIA, `Qwen` Alibaba, `Mistral`/`Codestral` Mistral, `Kimi` Moonshot, `GLM` Z.ai). A model's hue is picked inside its maker's segment by the model's name (`opus`, `sonnet`, `haiku`, `fable`) and does not move when only the version changes. Makers not named share `other`, each keeping a fixed part of it. A segment that sets only `hue` or only `width` keeps its maker's default for the other. |
 | `workers[].name` | — | Unique on this manager. Together with the manager id it is the claim holder. |
@@ -1253,6 +1293,13 @@ issue branch after a merge, deletes the checkpoint ref once the issue is done, p
 list, and resets the cached clone to the fetched base. Between issues, `git worktree list` shows only
 the cached clone and `git branch` only the base branch.
 
+**Low disk space.** While the disk with the clones and worktrees has less than
+`manager.minFreeDiskGb` free, the manager first removes the worktrees of finished issues at once
+instead of at the next hourly sweep. If that is not enough it starts and continues no issue, says so
+in the log and on the Issues and Cockpit pages, and goes on by itself once there is space again.
+Issues wait in the queue meanwhile, and a run that fails while space is short is paused and tried
+again later instead of being given up.
+
 ## 🛡️ Security
 
 Issue text is input to an agent that can run commands on your machine, so the manager treats it as
@@ -1279,7 +1326,8 @@ untrusted until proven otherwise:
   Agent credentials stay with the agent installations. Claude installations are checked with their
   native authentication status before scheduling and periodically thereafter. A logged-out profile
   pauses its workers without inventing a quota reset or failing its issues; signing in through that
-  installation allows scheduling to resume automatically.
+  installation allows scheduling to resume automatically. A login that ends within a week is
+  announced beforehand on the Cockpit and in the log; its end comes from the same status answer.
 - **The UI is local.** It binds to loopback unless you configure a token, and it can do nothing the
   CLI cannot.
 - **Claims are readable by anyone who can read the repository.** They carry manager names, worker
@@ -1621,6 +1669,13 @@ operational items, demonstrated on a real repository. Commits that implement an 
   interrupt the manager, and no other manager of the configuration starts during the installation.
   When the installation fails or the new version does not come up, the version before is installed
   again, without the network unless dependencies changed, and started.
+- [x] 🟧 **F10.13** Low disk space: with less than `manager.minFreeDiskGb` (default 5 GB, 0 switches
+  the check off) free where the clones and worktrees are, a pass first runs the sweep of F5.5 at
+  once, at most every 10 minutes. Still short after that, no run starts and no held issue continues;
+  waiting issues stay queued, runs already going finish, and polling, merges and clean-up go on. The
+  log says so once and the Issues and Cockpit pages while it lasts, with the free and the needed
+  space. A run that would fail its issue while space is short is paused as blocked (F8.5) instead.
+  Work goes on by itself once enough is free. Tested with a faked free space.
 
 ### F11 — Fleet coordination
 
@@ -1703,6 +1758,10 @@ operational items, demonstrated on a real repository. Commits that implement an 
   `--resume=<id>`, `--model` and `workers[].effort` as `--reasoning-effort`, the prompt as a pointer
   to `.ghiw/prompt.md`, token usage from `--usage-output-file`, rate-limit and quota messages as
   usage limits. Tested against captured Copilot CLI 1.0.115 output.
+- [x] 🟧 **F12.14** A login that ends within seven days is shown on its worker's lane on the Cockpit
+  and written into the log as a warning, once for each day left; a new sign-in ends both. The end
+  comes from the agent where it can tell: `claude auth status` since 2.1.318 (`loginExpiresAt`). An
+  agent that names no end gets no warning. The worker goes on working.
 
 ### F13 — Usage limits
 
@@ -1729,9 +1788,12 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟥 **F13.9** The weekly quota is read from the agent where it can tell. `claude -p /usage`,
   tested against captured output, with and without a five-hour limit.
 - [x] 🟧 **F13.10** No new run below `manager.minAvailableMemoryGb` of available memory (default 6).
-- [ ] 🟧 **F13.11** Managers on one account share its number of workers through their presence
-  (F11.10): together they run no more than `workers.max`.
-- [ ] 🟧 **F13.12** The weekly quota of a `codex` account is read from Codex.
+- [x] 🟧 **F13.11** Managers on one account share its number of workers through their presence
+  (F11.10): together they run no more than `workers.max`, the lowest one when they differ. An offline
+  manager counts for nothing; one that comes back starts nothing until the others know of it. Tested
+  with two managers on one account, and with both starting the last run at the same time.
+- [ ] 🟧 **F13.12** The weekly quota of a `codex` account is read from Codex: `account/rateLimits/read`
+  of `codex app-server`, tested against captured output, with and without a five-hour limit.
 - [x] 🟧 **F13.13** The UI and `status` show a paced account's weekly use and its number of workers.
 
 ### F14 — Local UI

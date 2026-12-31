@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from github_issue_worker.adapters.process import SCRUBBED, run_invocation
+from github_issue_worker.adapters.process import SCRUBBED, converse, run_invocation
 from github_issue_worker.ports.agents import Invocation
 
 PY = sys.executable
@@ -153,3 +153,26 @@ def test_live_output_uses_the_same_universal_newlines_as_the_finished_log(tmp_pa
         on_output=seen.append,
     )
     assert "".join(seen) == result.stdout == "first\nsecond\n"
+
+
+def test_a_conversation_keeps_stdin_open_until_the_answer(tmp_path: Path) -> None:
+    code = (
+        "import sys, threading, os\n"
+        "print('noise ' + sys.stdin.readline().strip(), flush=True)\n"
+        "threading.Timer(0.2, lambda: print('answer', flush=True)).start()\n"
+        "sys.stdin.read()\n"
+        "open('closed', 'w').close()\n"
+        "os._exit(0)\n"  # as codex app-server: end of input drops what is still unanswered
+    )
+    invocation = Invocation(argv=[PY, "-c", code], cwd=tmp_path, stdin="question\n")
+    assert converse(invocation, 10, lambda line: line == "answer") == "answer"
+    assert (tmp_path / "closed").exists()  # it was let to end by itself
+
+
+def test_a_conversation_without_an_answer_ends_with_the_process_or_the_timeout(
+    tmp_path: Path,
+) -> None:
+    leaves = Invocation(argv=[PY, "-c", "print('bye')"], cwd=tmp_path, stdin="question\n")
+    assert converse(leaves, 10, lambda line: line == "answer") is None
+    silent = Invocation(argv=[PY, "-c", "import sys; sys.stdin.read()"], cwd=tmp_path)
+    assert converse(silent, 0.3, lambda line: True) is None

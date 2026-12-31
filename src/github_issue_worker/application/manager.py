@@ -79,6 +79,7 @@ from github_issue_worker.domain.work import (
 from github_issue_worker.ports.claims import ClaimStore, ClaimStoreError
 from github_issue_worker.ports.clock import Clock
 from github_issue_worker.ports.github import GhUnavailable, GitHubError, RateLimited
+from github_issue_worker.ports.presence import PresenceStore
 from github_issue_worker.ports.repository import (
     Blocker,
     PullRequest,
@@ -158,6 +159,8 @@ class WorkerSlot:
     """What the agent said the current run cost so far."""
     auth_error: str | None = None
     """An installation needing sign-in keeps its issues and takes no new work."""
+    login_ends: datetime | None = None
+    """When the installation's login ends, once that is within a week (F12.14)."""
 
     @property
     def group(self) -> str:
@@ -172,6 +175,8 @@ class RepositoryWatch:
     store: ClaimStore
     mode: Literal["all", "labeled"] = "all"
     process_backlog: bool = False
+    presence: PresenceStore | None = None
+    """Where the managers of this repository show themselves to each other (F11.10)."""
     backlog: BacklogFilter = field(default_factory=BacklogFilter)
     """Which of the backlog's issues are taken up, and how many at once (F2.9)."""
     issues: bool = True
@@ -262,8 +267,18 @@ class Manager:
     """While paused the manager polls and shows, but claims, labels and starts nothing; what it
     saw waits until it is resumed (F10.10). A run already going finishes."""
     refresh_workers: Callable[[], None] | None = None
+    disk_shortage: Callable[[], str] = lambda: ""
+    """The free and the needed space while the disk has too little (F10.13), else empty."""
+    clear_every: timedelta = timedelta(minutes=10)
+    """How often low space brings the sweep forward."""
+    low_disk: str = field(default="", init=False)
+    """The shortage this pass was left with; while there is one, no run starts or continues."""
     worker_limit: Callable[[str], int | None] = lambda account: None
-    """How many workers of an account may run at once (F13.8); None for all of them."""
+    """How many workers of an account may run here at once (F13.8); None for all of them."""
+    refresh_accounts: Callable[[list[RepositoryWatch]], None] | None = None
+    """Exchanges presence through the repositories with confirmed access, then paces (F13.11)."""
+    reserve: Callable[[str], bool] = lambda account: True
+    """Take one of the workers an account shares with other managers, just before a start."""
     memory_low: Callable[[], bool] = lambda: False
     """Too little memory is available for another run (F13.10); running work goes on."""
     order: FleetOrder = "weight"
@@ -278,6 +293,8 @@ class Manager:
     _untrusted_issues: set[tuple[str, int]] = field(default_factory=set)
     _untrusted_comments: set[tuple[str, int]] = field(default_factory=set)
     _swept: dict[str, datetime] = field(default_factory=dict)
+    _cleared: datetime | None = field(default=None, init=False)
+    """When low space last brought the sweep forward."""
     _train_seen: dict[str, datetime] = field(default_factory=dict, init=False)
     _access_checked: dict[str, tuple[RepositoryWatch, datetime]] = field(
         default_factory=dict, init=False
@@ -380,17 +397,29 @@ class Manager:
             self._initialized.add(watch.name)
         return True
 
+    def _accessible(self, watch: RepositoryWatch) -> bool:
+        checked = self._access_checked.get(watch.name)
+        return (
+            checked is not None
+            and checked[0] is watch
+            and not watch.suspension_reason
+            and not watch.stopping.is_set()
+        )
+
     def tick(self) -> None:
         if self.stopping():
             return
         if self.refresh_workers is not None:
             self.refresh_workers()
         watches = list(self.repositories)
+        if self.refresh_accounts is not None:
+            self.refresh_accounts([w for w in watches if self._accessible(w)])
         if watches:
             # Round robin: each pass starts one repository further, so none is always first.
             start = self._rotation % len(watches)
             watches = watches[start:] + watches[:start]
             self._rotation += 1
+        self._make_room(watches)
         self._offers = []
         self._counted -= self._recount
         self._recount.clear()
@@ -416,6 +445,38 @@ class Manager:
             self._hand_out()
         else:
             self._show_shares()
+
+    def _make_room(self, watches: list[RepositoryWatch]) -> None:
+        """With little space left, remove what finished issues left behind; if that is not
+        enough, nothing starts until there is room again (F10.13)."""
+        shortage = self.disk_shortage()
+        now = self.clock.now()
+        due = self._cleared is None or now - self._cleared >= self.clear_every
+        if shortage and due and not self.paused():
+            self._cleared = now
+            for watch in watches:
+                try:
+                    with self._lock:
+                        if not (watch.stopping.is_set() or watch.suspension_reason):
+                            self._sweep_now(watch)
+                except Exception:
+                    log.exception("%s: clean-up for low disk space failed", watch.name)
+            shortage = self.disk_shortage()
+        if shortage and not self.low_disk:
+            log.warning("low disk space, nothing new starts: %s", shortage)
+        elif self.low_disk and not shortage:
+            log.info("enough disk space again; work goes on")
+        self.low_disk = shortage
+
+    def show_presence(self) -> None:
+        """While the last runs finish without further passes, the other managers still count them,
+        and hear when one ends (F13.11). A failure never ends the waiting for them."""
+        if self.refresh_accounts is None:
+            return
+        try:
+            self.refresh_accounts([w for w in self.repositories if self._accessible(w)])
+        except Exception:
+            log.exception("presence not renewed while the last runs finish")
 
     def _start_waiting(self, watches: list[RepositoryWatch]) -> None:
         """Repositories new to this order start to wait at the same moment, so none is ahead."""
@@ -705,9 +766,13 @@ class Manager:
         """Every ``sweep_every``, finished issues lose their branch and worktree (F5.5)."""
         now = self.clock.now()
         last = self._swept.get(watch.name)
-        if self.sweep is None or (last is not None and now - last < self.sweep_every):
+        if last is None or now - last >= self.sweep_every:
+            self._sweep_now(watch)
+
+    def _sweep_now(self, watch: RepositoryWatch) -> None:
+        if self.sweep is None:
             return
-        self._swept[watch.name] = now
+        self._swept[watch.name] = self.clock.now()
         claimed: set[int] = set()
         mine: set[int] = set()
         for number in watch.store.issues():
@@ -958,8 +1023,12 @@ class Manager:
                 if not at_train:
                     self._label(watch, number, "worker:queued")
                 return
-            slot = min(free, key=lambda candidate: candidate.priority)
             if self.stopping():
+                return
+            by_priority = sorted(free, key=lambda candidate: candidate.priority)
+            slot = next((s for s in by_priority if self.reserve(s.account)), None)
+            if slot is None:
+                self._wait(watch, number, eligible, label=not at_train)
                 return
             self._serial += 1
             self._served[watch.name] = self._serial
@@ -1407,6 +1476,9 @@ class Manager:
                     return
                 if claim.paused_until and claim.paused_until > self.clock.now():
                     return
+            if not self.reserve(slot.account):
+                return
+            if claim.state is ClaimState.PAUSED:
                 handle = watch.coordinator.resume(handle)
             kind = RunKind.PULL_REQUEST if issue.is_pull_request else RunKind.CONTINUATION
             self._start(watch, slot, handle, issue, new_input(context), kind)
@@ -1450,7 +1522,9 @@ class Manager:
         return not slot.busy and slot.name not in self._own.values()
 
     def _may_start(self, slot: WorkerSlot) -> bool:
-        """Its account's number of workers and the machine's memory leave room for a run."""
+        """Its account's number of workers and the machine's disk and memory leave room."""
+        if self.low_disk:
+            return False
         limit = self.worker_limit(slot.account)
         if limit is not None:
             running = sum(1 for s in self.workers if s.busy and s.account == slot.account)

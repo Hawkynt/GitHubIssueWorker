@@ -1038,6 +1038,7 @@ def _agent_row(
     running = sum(1 for instance in instances if instance.state == "working")
     model = next((i.model for i in instances if i.model and i.model != "-"), first.model)
     version = next((i.version for i in instances if i.version), "")
+    login_ends = next((i.login_ends for i in instances if i.login_ends), None)
     who = _who(
         first.worker,
         f"{e(first.agent)} on account <span class=nowrap>{e(first.account)}</span>"
@@ -1046,6 +1047,12 @@ def _agent_row(
             f"{e(version)}</span>"
             if version
             else f"<br><span class=load>{running} of {len(instances)} running</span>"
+        )
+        + (
+            f'<br><span class="flag feedback" title="Sign in again with this installation before then">'
+            f"Login ends</span> {when_live(login_ends, now)}"
+            if login_ends
+            else ""
         ),
         model,
     )
@@ -1611,6 +1618,16 @@ def _ledger(history: list[RunRecord], palette: Palette) -> str:
     )
 
 
+def _low_disk(snapshot: Snapshot) -> str:
+    """Inside the live part of a page, so it comes and goes with the shortage (F10.13)."""
+    if not snapshot.low_disk:
+        return ""
+    return (
+        "<p class=paused-all role=status><strong>Low disk space.</strong> Nothing new starts until "
+        f"there is room again: {e(snapshot.low_disk)}.</p>"
+    )
+
+
 def cockpit_fragment(
     snapshot: Snapshot,
     history: list[RunRecord],
@@ -1622,6 +1639,7 @@ def cockpit_fragment(
     models = _palette(history, "model", settings)
     return (
         _clock(snapshot.now)
+        + _low_disk(snapshot)
         + "<p class=status><i class=dot aria-hidden=true></i>Live: updated "
         + ticking(snapshot.now, snapshot.now)
         + " ago, manager clock <time data-clock>"
@@ -2563,7 +2581,9 @@ def issues_fragment(snapshot: Snapshot) -> str:
         listed,
         "Open issues",
     )
-    return _clock(snapshot.now) + f"{readouts}<div class=deck-grid>{board}</div>"
+    return (
+        _clock(snapshot.now) + _low_disk(snapshot) + f"{readouts}<div class=deck-grid>{board}</div>"
+    )
 
 
 def issues_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = ()) -> str:

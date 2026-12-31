@@ -11,19 +11,24 @@ Verified against codex-cli 0.166.0 (fixtures under ``tests/fixtures/codex``):
 - ``codex exec resume <id>`` takes the same flags.
 - A usage limit is reported only as text ("You've hit your usage limit ... try again at Mar 20th,
   2027 3:36 PM."), with the reset in the local time zone.
+- ``codex app-server`` (0.180.0) answers ``account/rateLimits/read`` without a model call. Which of
+  ``primary`` and ``secondary`` is the week depends on the account, so its length decides.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import tempfile
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
 from github_issue_worker.adapters.agents import prepare, read_outcome
+from github_issue_worker.adapters.process import converse
+from github_issue_worker.domain.quota import QuotaReading
 from github_issue_worker.ports.agents import (
     AgentRun,
     Invocation,
@@ -38,6 +43,35 @@ _RESET = re.compile(r"try again at (?P<when>.+?)\.?\s*$", re.IGNORECASE)
 _ORDINAL = re.compile(r"(\d+)(st|nd|rd|th)\b")
 _DATE_FORMATS = ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p")
 _TIME_FORMATS = ("%I:%M %p", "%H:%M")
+
+_WEEK_MINUTES = 7 * 24 * 60
+_READ_LIMITS = 1
+_QUESTIONS = (
+    {
+        "id": 0,
+        "method": "initialize",
+        "params": {"clientInfo": {"name": "github-issue-worker", "version": "0"}},
+    },
+    {"method": "initialized"},
+    {"id": _READ_LIMITS, "method": "account/rateLimits/read"},
+)
+
+
+def read_rate_limits(line: str, now: datetime) -> QuotaReading | None:
+    """The seven-day window in the answer to ``account/rateLimits/read``, if it names one."""
+    try:
+        limits = json.loads(line)["result"]["rateLimits"]
+        for window in (limits["primary"], limits["secondary"]):
+            if window and window["windowDurationMins"] == _WEEK_MINUTES:
+                reset = datetime.fromtimestamp(window["resetsAt"], UTC)
+                return QuotaReading(now, min(1.0, window["usedPercent"] / 100), reset)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def _answers_limits(line: str) -> bool:
+    return any(e.get("id") == _READ_LIMITS and "method" not in e for e in _events(line))
 
 
 class CodexAdapter:
@@ -107,6 +141,18 @@ class CodexAdapter:
                     worked = True
         model = self._session_model(session)
         return RunObservation(session, (model,) if model else (), worked)
+
+    def weekly_quota(self, now: datetime) -> QuotaReading | None:
+        """Asked of Codex's own app server, which starts no session for it."""
+        questions = "".join(json.dumps(question) + "\n" for question in _QUESTIONS)
+        argv = [self._executable, "app-server"]
+        try:
+            with tempfile.TemporaryDirectory(prefix="ghiw-usage-") as empty:
+                asked = Invocation(argv, Path(empty), stdin=questions, env=self._env)
+                line = converse(asked, timeout=30, answers=_answers_limits)
+        except OSError:
+            return None
+        return read_rate_limits(line, now) if line else None
 
     def _session_model(self, session: str | None) -> str | None:
         """``codex exec --json`` does not say which model ran; Codex's own session file does."""

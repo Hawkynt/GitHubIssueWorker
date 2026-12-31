@@ -53,6 +53,8 @@ class WorkerView:
     """Response/tool activity was observed; quota-only invocations do not enter the flight log."""
     version: str = ""
     """What its installation answered ``--version`` with (F15.9); empty when not known."""
+    login_ends: datetime | None = None
+    """When its installation's login ends, once that is within a week (F12.14)."""
 
     @property
     def worker(self) -> str:
@@ -128,6 +130,8 @@ class Snapshot:
     """The whole manager is paused (F10.10)."""
     draining: bool = False
     """The manager finishes its running work and exits (F10.11)."""
+    low_disk: str = ""
+    """The free and the needed space while too little keeps runs from starting (F10.13)."""
 
 
 LOG_TAIL = 200
