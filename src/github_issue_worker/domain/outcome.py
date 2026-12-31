@@ -6,6 +6,20 @@ import json
 from dataclasses import dataclass
 from typing import Any, Literal
 
+_QUESTIONS: dict[str, Any] = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["text", "options", "recommendation"],
+        "properties": {
+            "text": {"type": "string"},
+            "options": {"type": "array", "items": {"type": "string"}},
+            "recommendation": {"type": "string"},
+        },
+    },
+}
+
 OutcomeKind = Literal["done", "needs-input", "impossible", "blocked"]
 _KINDS: tuple[OutcomeKind, ...] = ("done", "needs-input", "impossible", "blocked")
 """``blocked``: this machine, not the issue, stops the work (a missing tool, a broken PATH). It
@@ -33,31 +47,20 @@ OUTCOME_SCHEMA: dict[str, Any] = {
         "labels": {"type": "array", "items": {"type": "string"}},
         "restatement": {"type": "string"},
         "waitFor": {"type": "integer"},
-        "questions": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["text", "options", "recommendation"],
-                "properties": {
-                    "text": {"type": "string"},
-                    "options": {"type": "array", "items": {"type": "string"}},
-                    "recommendation": {"type": "string"},
-                },
-            },
-        },
+        "questions": _QUESTIONS,
         "bundle": {
             "type": "array",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["issue", "fits", "reason", "restatement", "labels"],
+                "required": ["issue", "fits", "reason", "restatement", "labels", "questions"],
                 "properties": {
                     "issue": {"type": "integer"},
                     "fits": {"type": "boolean"},
                     "reason": {"type": "string"},
                     "restatement": {"type": "string"},
                     "labels": {"type": "array", "items": {"type": "string"}},
+                    "questions": _QUESTIONS,
                 },
             },
         },
@@ -124,7 +127,8 @@ class ThreadAnswer:
 
 @dataclass(frozen=True, slots=True)
 class BundleAnswer:
-    """Whether a candidate can be worked together with the issue of the run, and why (F4.8)."""
+    """Whether another issue can be worked together with the one of the run, and why (F4.8). Once
+    the work has begun, one that does not fit leaves the bundle (F4.9)."""
 
     issue: int
     fits: bool
@@ -132,6 +136,19 @@ class BundleAnswer:
     restatement: str = ""
     """The candidate in the agent's own words; without one it does not fit."""
     labels: tuple[str, ...] = ()
+    questions: tuple[Question, ...] = ()
+    """What has to be answered on that issue first; with one it does not fit."""
+
+
+def _parse_questions(data: dict[str, Any]) -> tuple[Question, ...]:
+    return tuple(
+        Question(
+            text=str(question.get("text", "")),
+            options=tuple(str(option) for option in question.get("options", [])),
+            recommendation=str(question.get("recommendation", "")),
+        )
+        for question in data.get("questions") or []
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,14 +186,7 @@ class Outcome:
         if not isinstance(summary, str) or not summary.strip():
             raise OutcomeError("outcome needs a non-empty summary")
 
-        questions = tuple(
-            Question(
-                text=str(question.get("text", "")),
-                options=tuple(str(option) for option in question.get("options", [])),
-                recommendation=str(question.get("recommendation", "")),
-            )
-            for question in data.get("questions") or []
-        )
+        questions = _parse_questions(data)
         if kind == "needs-input" and not questions:
             raise OutcomeError("a needs-input outcome must ask at least one question")
 
@@ -210,13 +220,15 @@ class Outcome:
             number = entry.get("issue")
             if type(number) is not int:
                 raise OutcomeError("every entry of bundle needs the number of its issue")
+            asked = _parse_questions(entry)
             bundle.append(
                 BundleAnswer(
                     issue=number,
-                    fits=entry.get("fits") is True,
+                    fits=entry.get("fits") is True and not asked,
                     reason=str(entry.get("reason") or "").strip(),
                     restatement=str(entry.get("restatement") or "").strip(),
                     labels=tuple(str(label) for label in entry.get("labels") or []),
+                    questions=asked,
                 )
             )
         return Outcome(

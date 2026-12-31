@@ -661,7 +661,9 @@ class Manager:
 
         busy = pending | own
         if watch.backlog.limit is not None:
-            for number in own:  # a bundle's other issues are in work as well (F4.8)
+            # A bundle's other issues are in work as well (F4.8), also while the next of them waits
+            # for a worker to lead the rest (F4.9).
+            for number in own | (taken & pending):
                 stored = watch.store.read(number)
                 busy.update(stored.claim.companions if stored else ())
         taken |= waiting & busy
@@ -1086,7 +1088,7 @@ class Manager:
         was said on them. Whether they fit is for the understanding run to say. ``active`` are the
         claims that were live before this run, ``free`` the workers it could have gone to."""
         leader = context.issue
-        if watch.max_bundle < 2 or not may_join(leader):
+        if watch.max_bundle < 2 or not may_join(leader) or handle.claim.bundle is not None:
             return handle, ()
         queued = self._pending.get(watch.name, set()) | set(self._turns.get(watch.name, ()))
         known = [self._known.get((watch.name, n)) for n in self._in_turn(watch, queued)]
