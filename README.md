@@ -1142,7 +1142,7 @@ first, and a moved UI listener reopens on its new address.
 
 ```json
 {
-  "manager": { "name": "office-pc", "tags": ["linux", "gpu"] },
+  "manager": { "name": "office-pc", "tags": ["linux", "gpu"], "minFreeDiskGb": 5 },
   "pollInterval": "00:01:00",
   "trustedUsers": [],
   "ui": { "port": 8765 },
@@ -1212,6 +1212,7 @@ first, and a moved UI listener reopens on its new address.
 | `manager.tags` | `[]` | Capabilities of this machine, matched against `needs:<tag>` routing labels, inherited by every worker. |
 | `manager.home` | account home | Home directory `gh` and networked `git` run with. The default comes from the OS user database, so a relocated `HOME` does not hide `gh`'s login. |
 | `manager.portableRoots` | `[]` | ClaudeCodePortable folders worker detection searches besides `~/ClaudeCodePortable` and the root of the portable session the manager runs in. `~` means the account home. |
+| `manager.minFreeDiskGb` | 5 | Free disk space, in GB, below which the manager removes the worktrees of finished issues and, if that is not enough, starts no run until there is space again (F10.13). 0 switches the check off. |
 | `manager.minAvailableMemoryGb` | 6 | No new run starts while less memory (GB of 2^30 bytes) is available on this machine. `0` switches the check off. |
 | `pollInterval` | 1 min | Time between polls of one repository, with a random jitter of ±10 %. |
 | `trustedUsers` | `[]` | Logins trusted in addition to everyone with write access. |
@@ -1286,6 +1287,13 @@ released or lost, the manager removes that issue's worktree and local branch, de
 issue branch after a merge, deletes the checkpoint ref once the issue is done, prunes the worktree
 list, and resets the cached clone to the fetched base. Between issues, `git worktree list` shows only
 the cached clone and `git branch` only the base branch.
+
+**Low disk space.** While the disk with the clones and worktrees has less than
+`manager.minFreeDiskGb` free, the manager first removes the worktrees of finished issues at once
+instead of at the next hourly sweep. If that is not enough it starts and continues no issue, says so
+in the log and on the Issues and Cockpit pages, and goes on by itself once there is space again.
+Issues wait in the queue meanwhile, and a run that fails while space is short is paused and tried
+again later instead of being given up.
 
 ## 🛡️ Security
 
@@ -1653,6 +1661,13 @@ operational items, demonstrated on a real repository. Commits that implement an 
   interrupt the manager, and no other manager of the configuration starts during the installation.
   When the installation fails or the new version does not come up, the version before is installed
   again, without the network unless dependencies changed, and started.
+- [x] 🟧 **F10.13** Low disk space: with less than `manager.minFreeDiskGb` (default 5 GB, 0 switches
+  the check off) free where the clones and worktrees are, a pass first runs the sweep of F5.5 at
+  once, at most every 10 minutes. Still short after that, no run starts and no held issue continues;
+  waiting issues stay queued, runs already going finish, and polling, merges and clean-up go on. The
+  log says so once and the Issues and Cockpit pages while it lasts, with the free and the needed
+  space. A run that would fail its issue while space is short is paused as blocked (F8.5) instead.
+  Work goes on by itself once enough is free. Tested with a faked free space.
 
 ### F11 — Fleet coordination
 

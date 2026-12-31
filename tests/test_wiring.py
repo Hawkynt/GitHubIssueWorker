@@ -1300,6 +1300,25 @@ def test_the_merge_train_is_chosen_by_name_or_by_its_workflow(
     assert merge_method(wanted, allowed, host) == expected
 
 
+def test_the_configured_minimum_of_free_space_decides_and_is_read_live(tmp_path: Path) -> None:
+    runtime = Runtime(
+        config=parse("{}"),
+        home=tmp_path,
+        api=SimpleNamespace(clock=FakeClock(datetime(2026, 10, 30, tzinfo=UTC))),  # type: ignore[arg-type]
+        state=JsonStateStore(tmp_path / "state.json"),
+        manager_id="m",
+        workspace=FakeWorkspace(tmp_path),  # type: ignore[arg-type]
+        free_disk=lambda: 4.0,
+    )
+    manager = runtime.manager()
+    assert manager.disk_shortage() == "4.0 GB free, 5 GB needed"
+    runtime.config = parse('{"manager": {"minFreeDiskGb": 2.5}}')
+    assert manager.disk_shortage() == ""
+    runtime.config = parse('{"manager": {"minFreeDiskGb": 0}}')
+    runtime.free_disk = lambda: 0.0
+    assert manager.disk_shortage() == ""
+
+
 def test_bundles_are_off_by_default_and_a_repository_may_have_its_own_size() -> None:
     config = parse(
         json.dumps(

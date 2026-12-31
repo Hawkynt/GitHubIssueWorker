@@ -19,6 +19,7 @@ from github_issue_worker.adapters.agents.claude import ClaudeAdapter, ClaudeLoca
 from github_issue_worker.adapters.agents.codex import CodexAdapter
 from github_issue_worker.adapters.agents.command import CommandAdapter
 from github_issue_worker.adapters.agents.copilot import CopilotAdapter
+from github_issue_worker.adapters.disk import free_disk_gb
 from github_issue_worker.adapters.gh_api import GhApi
 from github_issue_worker.adapters.git_claims import GitClaimStore
 from github_issue_worker.adapters.git_presence import GitPresenceStore
@@ -32,6 +33,7 @@ from github_issue_worker.adapters.verifier import Verifier
 from github_issue_worker.adapters.workspace import Workspace, WorkspaceError
 from github_issue_worker.application.account_sharing import AccountSharing
 from github_issue_worker.application.coordinator import ClaimHandle, Coordinator
+from github_issue_worker.application.disk_space import shortage
 from github_issue_worker.application.dry_run import DryRunClaims, DryRunPresence
 from github_issue_worker.application.github_host import GitHubHost
 from github_issue_worker.application.history import HistoryStore, RunRecord
@@ -357,6 +359,8 @@ class Runtime:
     """Proves a worker's installation exists and says its version; replaceable in tests."""
     dry_run: bool = False
     """Write nothing outside the cache and log each write left out (F10.4)."""
+    free_disk: Callable[[], float] = lambda: float("inf")
+    """The free space, in GB, where the clones and worktrees are."""
     available_memory: Callable[[], float] = available_memory_gb
     """This machine's available memory in GB; replaceable in tests."""
     _memory_low: bool = field(default=False, init=False, repr=False)
@@ -474,7 +478,13 @@ class Runtime:
             conflict_changed=lambda conflict: setattr(slot, "merge_conflict", conflict),
             blocked=lambda blocker: setattr(slot, "blocker", blocker),
             cancelled=watch.stopping.is_set,
+            disk_shortage=self.disk_shortage,
         ).run(handle, issue, comments, kind)
+
+    def disk_shortage(self) -> str:
+        """Why the disk has no room for a run right now (F10.13); empty while it has."""
+        needed = self.config.manager.min_free_disk_gb
+        return shortage(self.free_disk(), needed) if needed else ""
 
     def _new_log(self, slot: WorkerSlot, repository: str, issue: int) -> Path:
         """Each agent run's output gets its own file, kept for the issue's log page."""
@@ -897,6 +907,7 @@ class Runtime:
             worker_limit=self.worker_limit,
             reserve=self.reserve_worker,
             memory_low=self.memory_low,
+            disk_shortage=self.disk_shortage,
             order=self.config.fleet.order,
             paused=self.state.paused,
         )
@@ -923,6 +934,7 @@ def build_runtime(
         workspace=Workspace(cache, remote_url, home, dry_run=dry_run),
         state_path=state_path,
         dry_run=dry_run,
+        free_disk=lambda: free_disk_gb(cache),
         log_root=dry_run_dir(cache) if dry_run else None,
     )
     runtime.sync_slots()

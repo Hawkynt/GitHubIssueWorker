@@ -1608,6 +1608,16 @@ def _ledger(history: list[RunRecord], palette: Palette) -> str:
     )
 
 
+def _low_disk(snapshot: Snapshot) -> str:
+    """Inside the live part of a page, so it comes and goes with the shortage (F10.13)."""
+    if not snapshot.low_disk:
+        return ""
+    return (
+        "<p class=paused-all role=status><strong>Low disk space.</strong> Nothing new starts until "
+        f"there is room again: {e(snapshot.low_disk)}.</p>"
+    )
+
+
 def cockpit_fragment(
     snapshot: Snapshot,
     history: list[RunRecord],
@@ -1619,6 +1629,7 @@ def cockpit_fragment(
     models = _palette(history, "model", settings)
     return (
         _clock(snapshot.now)
+        + _low_disk(snapshot)
         + "<p class=status><i class=dot aria-hidden=true></i>Live: updated "
         + ticking(snapshot.now, snapshot.now)
         + " ago, manager clock <time data-clock>"
@@ -2560,7 +2571,9 @@ def issues_fragment(snapshot: Snapshot) -> str:
         listed,
         "Open issues",
     )
-    return _clock(snapshot.now) + f"{readouts}<div class=deck-grid>{board}</div>"
+    return (
+        _clock(snapshot.now) + _low_disk(snapshot) + f"{readouts}<div class=deck-grid>{board}</div>"
+    )
 
 
 def issues_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = ()) -> str:
