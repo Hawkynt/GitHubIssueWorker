@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import queue
 import subprocess
 import tempfile
 import threading
@@ -80,6 +82,78 @@ def run_invocation(
         target = log or Path(scratch) / "stdout"
         target.parent.mkdir(parents=True, exist_ok=True)
         return _run(invocation, timeout, empty_gh_config, target, name, on_output)
+
+
+def converse(invocation: Invocation, timeout: float, answers: Callable[[str], bool]) -> str | None:
+    """Ask a server on its stdin and return the first line of stdout that ``answers``.
+
+    Unlike in `run_invocation` stdin stays open until then: a server drops what it has not answered
+    at the end of its input. ``None`` when it ends or ``timeout`` seconds pass without an answer.
+    """
+    with tempfile.TemporaryDirectory(prefix="ghiw-no-gh-") as empty_gh_config:
+        process = subprocess.Popen(
+            invocation.argv[0] if invocation.shell else invocation.argv,
+            shell=invocation.shell,
+            cwd=invocation.cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=agent_environment(dict(invocation.env), empty_gh_config),
+            start_new_session=True,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+        with _LIVE_LOCK:
+            _LIVE.add(process)
+        lines: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+        threading.Thread(target=_read_lines, args=(process, lines), daemon=True).start()
+        try:
+            return _first_answer(process, invocation.stdin, timeout, lines, answers)
+        finally:
+            _hang_up(process)
+            with _LIVE_LOCK:
+                _LIVE.discard(process)
+
+
+def _read_lines(process: subprocess.Popen[str], lines: queue.SimpleQueue[str | None]) -> None:
+    assert process.stdout is not None
+    with process.stdout as output:
+        for line in output:
+            lines.put(line.rstrip("\n"))
+    lines.put(None)
+
+
+def _first_answer(
+    process: subprocess.Popen[str],
+    question: str,
+    timeout: float,
+    lines: queue.SimpleQueue[str | None],
+    answers: Callable[[str], bool],
+) -> str | None:
+    assert process.stdin is not None
+    deadline = time.monotonic() + timeout
+    try:
+        process.stdin.write(question)
+        process.stdin.flush()
+        while (line := lines.get(timeout=max(deadline - time.monotonic(), 0))) is not None:
+            if answers(line):
+                return line
+    except (OSError, queue.Empty):
+        pass  # it left without listening, or stays silent
+    return None
+
+
+def _hang_up(process: subprocess.Popen[str]) -> None:
+    """End its input, which ends a server, and kill what is left of it."""
+    assert process.stdin is not None
+    with contextlib.suppress(OSError):
+        process.stdin.close()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=5)
+    _kill_group(process)
+    process.wait()
 
 
 def terminate(name: str) -> bool:

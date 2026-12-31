@@ -1032,7 +1032,9 @@ left:
 - Without a current reading the number stays as it is. The readings and the number survive a restart.
 - The quota is read from the agent, not learned from a refused run: `claude -p /usage` answers without
   a model call. Its weekly line for all models counts; an account without a five-hour limit has only
-  that one. An agent that cannot tell leaves its account at `workers.min`.
+  that one. `codex app-server` answers `account/rateLimits/read`, also without a model call; the
+  window of seven days counts, whether or not there is a five-hour one. An agent that cannot tell
+  leaves its account at `workers.min`.
 - `stopClaimingAt` does not hold a paced account back in its weekly window.
 
 **Managers on one account share the number.** They find each other through their
@@ -1762,7 +1764,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
   (F11.10): together they run no more than `workers.max`, the lowest one when they differ. An offline
   manager counts for nothing; one that comes back starts nothing until the others know of it. Tested
   with two managers on one account, and with both starting the last run at the same time.
-- [ ] 🟧 **F13.12** The weekly quota of a `codex` account is read from Codex.
+- [ ] 🟧 **F13.12** The weekly quota of a `codex` account is read from Codex: `account/rateLimits/read`
+  of `codex app-server`, tested against captured output, with and without a five-hour limit.
 - [x] 🟧 **F13.13** The UI and `status` show a paced account's weekly use and its number of workers.
 
 ### F14 — Local UI
