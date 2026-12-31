@@ -61,6 +61,7 @@ from github_issue_worker.configuration import (
 from github_issue_worker.ports.claims import ClaimStoreError
 from github_issue_worker.ports.github import GhUnavailable, GitHubError
 from github_issue_worker.product import NAME, REPOSITORY, version
+from github_issue_worker.watch_list import settings_for, watch_list
 
 if TYPE_CHECKING:
     from github_issue_worker.wiring import Runtime
@@ -132,7 +133,7 @@ def _add(config: Configuration, path: Path, args: argparse.Namespace, hosts: Hos
         )
         return 1
     host.ensure_worker_labels()
-    if repository not in {r.repository for r in config.repositories}:
+    if repository not in {r.repository for r in config.named}:
         # Assigned, not appended: only assignment marks the key as set, and save writes set keys.
         config.repositories = [*config.repositories, RepositorySettings(repository=repository)]
         save(config, path, dry_run=args.dry_run)
@@ -479,6 +480,10 @@ def _ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _watched(config: Configuration, runtime: Runtime) -> list[RepositorySettings]:
+    return watch_list(config, runtime.owned_repositories() if config.owners else ())
+
+
 def _list(
     config: Configuration, args: argparse.Namespace, home: Path, runtime_factory: RuntimeFactory
 ) -> int:
@@ -490,7 +495,7 @@ def _list(
         return 0
     runtime = runtime_factory(config, home, *_dirs(args))
     repositories = []
-    for settings in config.repositories:
+    for settings in _watched(config, runtime):
         watch = runtime.watch(settings)
         issues = tuple(watch.host.open_issues())
         stored = (watch.store.read(number) for number in watch.store.issues())
@@ -528,7 +533,7 @@ def _status(
 
     runtime = runtime_factory(config, home, *_dirs(args))
     repositories = []
-    for settings in config.repositories:
+    for settings in _watched(config, runtime):
         watch = runtime.watch(settings)
         store = watch.store
         stored = (store.read(number) for number in store.issues())
@@ -567,8 +572,7 @@ def _release(config: Configuration, args: argparse.Namespace, home: Path) -> int
 
     repository, number = normalize_issue(args.issue)
     runtime = build_runtime(config, home, *_dirs(args), dry_run=args.dry_run)
-    settings = next((r for r in config.repositories if r.repository == repository), None)
-    watch = runtime.watch(settings or RepositorySettings(repository=repository))
+    watch = runtime.watch(settings_for(config, repository))
     stored = watch.store.read(number)
     if stored is None or not stored.claim.state.holds:
         print(f"{repository}#{number} holds no claim")
@@ -595,8 +599,7 @@ def _work(config: Configuration, args: argparse.Namespace, home: Path) -> int:
 
     repository, number = normalize_issue(args.issue)
     runtime = build_runtime(config, home, *_dirs(args), dry_run=args.dry_run)
-    settings = next((r for r in config.repositories if r.repository == repository), None)
-    watch = runtime.watch(settings or RepositorySettings(repository=repository))
+    watch = runtime.watch(settings_for(config, repository))
     slots = [s for s in runtime.slots if s.available and (args.worker in (None, s.name))]
     if not slots:
         print("no available worker", file=sys.stderr)

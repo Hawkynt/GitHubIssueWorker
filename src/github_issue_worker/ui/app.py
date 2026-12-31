@@ -27,6 +27,7 @@ from github_issue_worker.configuration import (
     Configuration,
     ConfigurationError,
     ExecutableInstallation,
+    OwnerSettings,
     RepositorySettings,
     WorkerSettings,
     validate,
@@ -40,6 +41,7 @@ from github_issue_worker.ui.forms import (
     fields_of,
 )
 from github_issue_worker.ui.model import ActionError, Backend
+from github_issue_worker.watch_list import is_covered, without
 
 COOKIE = "ghiw_token"
 
@@ -218,7 +220,7 @@ def create_app(backend: Backend) -> FastAPI:
 
     @app.get("/repositories/suggest")
     def suggest_repositories(q: str = "") -> JSONResponse:
-        watched = [r.repository for r in backend.config().repositories]
+        watched = [r.repository for r in backend.config().named]
         found = suggest(backend.pushable_repositories(), watched, q.strip())
         return JSONResponse({"kind": found.kind, "items": list(found.items)})
 
@@ -233,7 +235,7 @@ def create_app(backend: Backend) -> FastAPI:
             return HTMLResponse(
                 pages.repositories_page(backend.snapshot(), config, problems=[str(error)]), 422
             )
-        if name not in {r.repository for r in config.repositories}:
+        if name not in {r.repository for r in config.named}:
             data = _dump(config)
             data["repositories"] = [*data.get("repositories", []), {"repository": name}]
             save(data)
@@ -242,9 +244,7 @@ def create_app(backend: Backend) -> FastAPI:
     @app.post("/repositories/remove")
     async def remove_repository(request: Request) -> RedirectResponse:
         name = (await form(request)).get("repository", "")
-        data = _dump(backend.config())
-        data["repositories"] = [r for r in data.get("repositories", []) if r["repository"] != name]
-        save(data)
+        save(_dump(without(backend.config(), name)))
         return back("/repositories", f"No longer watching {name}.")
 
     @app.post("/repositories/save", response_class=HTMLResponse, response_model=None)
@@ -253,27 +253,24 @@ def create_app(backend: Backend) -> FastAPI:
         name = submitted.get("repository", "")
         config = backend.config()
         data = _dump(config)
-        repositories = data.get("repositories", [])
-        position = next(i for i, r in enumerate(repositories) if r["repository"] == name)
-        current = next(r for r in config.repositories if r.repository == name)
-        repositories[position] = {
-            "repository": name,
-            **{
-                key: value
-                for key, value in apply_form(
-                    {k: v for k, v in repositories[position].items() if k != "repository"},
-                    REPOSITORY_FIELDS,
-                    submitted,
-                    RepositorySettings(repository=name),
-                    current,
-                ).items()
-            },
-        }
+        repositories = data.setdefault("repositories", [])
+        blank = RepositorySettings(repository=name)
+        own = next((r for r in config.named if r.repository == name), None)
+        if own is None:  # watched through its owner so far (F1.7)
+            if not is_covered(config, name):
+                return back("/repositories")
+            repositories.append({"repository": name})
+        position = config.repositories.index(own) if own else -1
+        repositories[position] = apply_form(
+            repositories[position], REPOSITORY_FIELDS, submitted, blank, own or blank
+        )
         areas = areas_from(submitted)
         if areas is not None:
             repositories[position].pop("areas", None)
             if areas:
                 repositories[position]["areas"] = areas
+        if own is None and repositories[-1] == {"repository": name}:
+            repositories.pop()  # nothing overridden: the owner's entry goes on standing for it
         try:
             save(data)
         except ConfigurationError as error:
@@ -282,6 +279,61 @@ def create_app(backend: Backend) -> FastAPI:
                 pages.repositories_page(backend.snapshot(), config, problems=problems), 422
             )
         return back("/repositories", f"Overrides of {name} saved.")
+
+    @app.post("/repositories/owner/add", response_class=HTMLResponse, response_model=None)
+    async def add_owner(request: Request) -> Any:
+        name = (await form(request)).get("owner", "").strip()
+        config = backend.config()
+        problems: list[str] = []
+        if name.casefold() not in {entry.owner.casefold() for entry in config.owners}:
+            data = _dump(config)
+            data["repositories"] = [*data.get("repositories", []), {"owner": name}]
+            try:
+                validate(data)
+                backend.check_owner(name)
+                save(data)
+            except ConfigurationError as error:
+                problems, _ = _problems(error)
+            except ActionError as error:
+                problems = [str(error)]
+        if problems:
+            return HTMLResponse(
+                pages.repositories_page(backend.snapshot(), config, problems=problems), 422
+            )
+        return back("/repositories", f"Watching the repositories of {name}.")
+
+    @app.post("/repositories/owner/save", response_class=HTMLResponse, response_model=None)
+    async def save_owner(request: Request) -> Any:
+        submitted = await form(request)
+        config = backend.config()
+        entry = next((o for o in config.owners if o.owner == submitted.get("owner")), None)
+        if entry is None:
+            return back("/repositories")
+        data = _dump(config)
+        position = config.repositories.index(entry)
+        data["repositories"][position] = apply_form(
+            data["repositories"][position],
+            pages.OWNER_FIELDS,
+            submitted,
+            OwnerSettings(owner=entry.owner),
+            entry,
+        )
+        try:
+            save(data)
+        except ConfigurationError as error:
+            problems, _ = _problems(error)
+            return HTMLResponse(
+                pages.repositories_page(backend.snapshot(), config, problems=problems), 422
+            )
+        return back("/repositories", f"Settings of {entry.owner} saved.")
+
+    @app.post("/repositories/owner/remove")
+    async def remove_owner(request: Request) -> RedirectResponse:
+        name = (await form(request)).get("owner", "")
+        data = _dump(backend.config())
+        data["repositories"] = [r for r in data.get("repositories", []) if r.get("owner") != name]
+        save(data)
+        return back("/repositories", f"No longer watching all repositories of {name}.")
 
     # --- workers ---------------------------------------------------------------------------------
 

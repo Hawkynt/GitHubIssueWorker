@@ -123,13 +123,9 @@ def test_a_poll_sends_since_and_etags_and_parses_issues_and_comments() -> None:
     assert new_state.comments_since == datetime(2026, 10, 30, 12, 6, 0, tzinfo=UTC)
 
 
-def test_not_modified_reports_nothing_and_keeps_the_state() -> None:
-    github = ScriptedGitHub(
-        {
-            f"repos/{REPO}/issues": [Response(304, {"etag": '"i1"'})],
-            f"repos/{REPO}/issues/comments": [Response(304, {"etag": '"c1"'})],
-        }
-    )
+def test_not_modified_costs_one_request_reports_nothing_and_keeps_the_state() -> None:
+    # A new or edited comment moves its issue's updated_at, so comments need no poll of their own.
+    github = ScriptedGitHub({f"repos/{REPO}/issues": [Response(304, {"etag": '"i1"'})]})
     state = PollState(
         watched_since=NOW,
         issues_since=NOW,
@@ -142,6 +138,7 @@ def test_not_modified_reports_nothing_and_keeps_the_state() -> None:
     from dataclasses import replace
 
     assert new_state == replace(state, last_polled_at=NOW)
+    assert len(github.requests) == 1
 
 
 def test_all_pages_are_read_and_only_the_first_is_conditional() -> None:
@@ -171,7 +168,6 @@ def test_last_successful_poll_advances_on_unchanged_responses_and_survives_resta
     api = ScriptedGitHub(
         {
             f"repos/{REPO}/issues": [Response(304, {}), Response(304, {})],
-            f"repos/{REPO}/issues/comments": [Response(304, {}), Response(304, {})],
         }
     )
     state = PollState(watched_since=NOW, issues_since=NOW)
@@ -193,7 +189,7 @@ def test_failed_poll_does_not_advance_last_successful_poll(tmp_path: Path) -> No
     store = JsonStateStore(tmp_path / "state.json")
     state = PollState(watched_since=NOW, last_polled_at=NOW)
     store.set_poll_state(REPO, state)
-    api = ScriptedGitHub({f"repos/{REPO}/issues": [Response(304, {})]})
+    api = ScriptedGitHub({f"repos/{REPO}/issues": [Response(200, {}, [issue_json(1)])]})
     clock = FakeClock(NOW + timedelta(minutes=5))
     with pytest.raises(KeyError):
         _, updated = poller(api, clock).poll(REPO, state)

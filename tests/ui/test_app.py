@@ -12,6 +12,7 @@ from github_issue_worker.configuration import (
     AccountSettings,
     AreaSettings,
     Configuration,
+    OwnerSettings,
     RepositorySettings,
     WorkerSettings,
 )
@@ -98,6 +99,7 @@ def test_every_configuration_key_has_a_field_on_some_page(client: TestClient) ->
         "installation.profile",
     } <= worker
     assert schema_paths(RepositorySettings) - {"areas"} - repository == set()
+    assert schema_paths(OwnerSettings) - repository == set()
     assert {f"areas[0].{path}" for path in schema_paths(AreaSettings)} <= repository
     assert "accounts[0].name" in settings
     assert {f"accounts[0].{path}" for path in schema_paths(AccountSettings)} <= settings
@@ -162,11 +164,11 @@ def test_adding_a_repository_checks_push_access(client: TestClient, backend: Dem
         follow_redirects=False,
     )
     assert response.status_code == 303
-    assert "acme/new-thing" in {r.repository for r in backend.config().repositories}
+    assert "acme/new-thing" in {r.repository for r in backend.config().named}
 
     refused = client.post("/repositories/add", data={"repository": "someone-else/thing"})
     assert refused.status_code == 422 and "cannot push" in refused.text
-    assert "someone-else/thing" not in {r.repository for r in backend.config().repositories}
+    assert "someone-else/thing" not in {r.repository for r in backend.config().named}
 
 
 def test_the_add_box_suggests_owners_then_their_unwatched_repositories(
@@ -205,7 +207,7 @@ def test_a_suggested_repository_is_added_through_the_verified_add(
     picked = client.get("/repositories/suggest", params={"q": "hana-ito/"}).json()["items"][0]
     response = client.post("/repositories/add", data={"repository": picked}, follow_redirects=False)
     assert response.status_code == 303
-    assert picked in {r.repository for r in backend.config().repositories}
+    assert picked in {r.repository for r in backend.config().named}
     assert (
         picked not in client.get("/repositories/suggest", params={"q": "hana-ito/"}).json()["items"]
     )
@@ -223,10 +225,74 @@ def test_with_a_token_the_suggestions_need_it_too(client: TestClient, backend: D
 
 def test_repository_overrides_and_removal(client: TestClient, backend: DemoBackend) -> None:
     client.post("/repositories/save", data={"repository": "acme/design-tokens", "test": "npm test"})
-    saved = next(r for r in backend.config().repositories if r.repository == "acme/design-tokens")
+    saved = next(r for r in backend.config().named if r.repository == "acme/design-tokens")
     assert saved.test == "npm test" and saved.mode is None
     client.post("/repositories/remove", data={"repository": "acme/design-tokens"})
-    assert "acme/design-tokens" not in {r.repository for r in backend.config().repositories}
+    assert "acme/design-tokens" not in {r.repository for r in backend.config().named}
+
+
+def test_given_an_override_when_saved_then_untouched_switches_stay_unset(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    client.post("/repositories/save", data={"repository": "acme/design-tokens", "test": "npm test"})
+    saved = next(r for r in backend.config().named if r.repository == "acme/design-tokens")
+    assert saved.model_fields_set == {"repository", "test"}
+    client.post(
+        "/repositories/save",
+        data={"repository": "acme/design-tokens", "issues": "false", "processBacklog": "true"},
+    )
+    saved = next(r for r in backend.config().named if r.repository == "acme/design-tokens")
+    assert (saved.issues, saved.process_backlog, saved.split_issues) == (False, True, None)
+
+
+def test_given_an_unwatched_repository_when_overridden_then_it_is_not_added_unverified(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    before = backend.config()
+    client.post("/repositories/save", data={"repository": "someone-else/thing", "test": "x"})
+    assert backend.config() == before
+
+
+def test_an_owner_is_added_edited_and_removed(client: TestClient, backend: DemoBackend) -> None:
+    refused = client.post("/repositories/owner/add", data={"owner": "nobody"})
+    assert refused.status_code == 422 and "nobody" in refused.text
+    invalid = client.post("/repositories/owner/add", data={"owner": "not an owner"})
+    assert invalid.status_code == 422
+
+    for spelt in ("hana-ito", "Hana-Ito"):  # an owner has one entry
+        added = client.post(
+            "/repositories/owner/add", data={"owner": spelt}, follow_redirects=False
+        )
+        assert added.status_code == 303
+    assert [owner.owner for owner in backend.config().owners] == ["acme-labs", "hana-ito"]
+    assert "hana-ito/dotfiles" in {r.name for r in backend.snapshot().repositories}
+
+    client.post(
+        "/repositories/owner/save",
+        data={"owner": "hana-ito", "except": "dotfiles", "mode": "labeled"},
+    )
+    saved = backend.config().owners[1]
+    assert (saved.except_, saved.mode, saved.issues) == (["dotfiles"], "labeled", None)
+    assert "hana-ito/dotfiles" not in {r.name for r in backend.snapshot().repositories}
+    bad = client.post("/repositories/owner/save", data={"owner": "hana-ito", "except": "a/b"})
+    assert bad.status_code == 422 and "except" in bad.text
+
+    client.post("/repositories/owner/remove", data={"owner": "hana-ito"})
+    assert [owner.owner for owner in backend.config().owners] == ["acme-labs"]
+
+
+def test_a_repository_of_a_watched_owner_gets_its_own_entry_or_is_excepted(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    name = "acme-labs/edge-cache"
+    client.post("/repositories/save", data={"repository": name})
+    assert name not in {r.repository for r in backend.config().named}  # nothing to override
+    client.post("/repositories/save", data={"repository": name, "test": "make test"})
+    assert next(r for r in backend.config().named if r.repository == name).test == "make test"
+    client.post("/repositories/remove", data={"repository": name})
+    assert name not in {r.repository for r in backend.config().named}
+    assert "edge-cache" in backend.config().owners[0].except_
+    assert name not in {r.name for r in backend.snapshot().repositories}
 
 
 def test_given_unset_switches_when_overrides_are_saved_then_the_defaults_still_apply(
@@ -237,10 +303,10 @@ def test_given_unset_switches_when_overrides_are_saved_then_the_defaults_still_a
     # What a browser sends for a form nobody touched but for one field.
     untouched = {"issues": "", "pullRequests": "", "splitIssues": "false", "test": "npm test"}
     client.post("/repositories/save", data={"repository": "acme/design-tokens", **untouched})
-    saved = next(r for r in backend.config().repositories if r.repository == "acme/design-tokens")
+    saved = next(r for r in backend.config().named if r.repository == "acme/design-tokens")
     assert (saved.issues, saved.pull_requests, saved.split_issues) == (None, None, False)
     client.post("/repositories/save", data={"repository": "acme/design-tokens", "splitIssues": ""})
-    saved = next(r for r in backend.config().repositories if r.repository == "acme/design-tokens")
+    saved = next(r for r in backend.config().named if r.repository == "acme/design-tokens")
     assert saved.split_issues is None and saved.issues is None
 
 
@@ -249,7 +315,7 @@ def _area_form(**fields: str) -> dict[str, str]:
 
 
 def _areas_of(backend: DemoBackend, name: str = "acme/design-tokens") -> list[AreaSettings]:
-    return next(r.areas for r in backend.config().repositories if r.repository == name)
+    return next(r.areas for r in backend.config().named if r.repository == name)
 
 
 def test_an_area_can_be_added_edited_and_removed(client: TestClient, backend: DemoBackend) -> None:
@@ -279,6 +345,17 @@ def test_an_area_can_be_added_edited_and_removed(client: TestClient, backend: De
 
     client.post("/repositories/save", data=_area_form(label="area:ui", remove="true"))
     assert _areas_of(backend) == []
+
+
+def test_an_area_gives_a_repository_of_a_watched_owner_its_own_entry(
+    client: TestClient, backend: DemoBackend
+) -> None:
+    name = "acme-labs/edge-cache"
+    blank = {"repository": name, "areas[0].label": ""}
+    client.post("/repositories/save", data=blank)
+    assert name not in {r.repository for r in backend.config().named}
+    client.post("/repositories/save", data=blank | {"areas[0].label": "area:ui"})
+    assert [area.label for area in _areas_of(backend, name)] == ["area:ui"]
 
 
 def test_an_area_without_a_label_is_refused_with_its_path(
@@ -816,7 +893,7 @@ class RefusingBackend(DemoBackend):
 def test_given_the_backend_refuses_when_removing_then_the_reason_is_shown_and_it_stays() -> None:
     backend = RefusingBackend()
     client = TestClient(create_app(backend))
-    before = {r.repository for r in backend.config().repositories}
+    before = {r.repository for r in backend.config().named}
     name = sorted(before)[0]
 
     response = client.post(
@@ -829,7 +906,7 @@ def test_given_the_backend_refuses_when_removing_then_the_reason_is_shown_and_it
     assert response.status_code == 303
     assert response.headers["location"].startswith("/repositories?notice=")
     assert "Permission%20denied" in response.headers["location"]
-    assert {r.repository for r in backend.config().repositories} == before
+    assert {r.repository for r in backend.config().named} == before
 
 
 @pytest.mark.parametrize("path", ["/settings", "/repositories/add"])
@@ -1112,9 +1189,11 @@ def test_the_size_of_a_bundle_is_set_for_all_and_for_one_repository(
     name = "acme/design-tokens"
     for given, expected in (("2", 2), ("", None)):
         client.post("/repositories/save", data={"repository": name, "bundle.max": given})
-        saved = next(r for r in backend.config().repositories if r.repository == name)
+        saved = next(r for r in backend.config().named if r.repository == name)
         assert saved.bundle.max == expected
     assert "Issues per run" in client.get("/repositories").text
+    client.post("/repositories/owner/save", data={"owner": "acme-labs", "bundle.max": "4"})
+    assert backend.config().owners[0].bundle.max == 4
 
 
 def test_given_a_paced_account_when_saved_and_renamed_then_it_keeps_its_settings(

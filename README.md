@@ -99,8 +99,10 @@ on a repository that account cannot push to.
 - **Watch list of repositories** — add a repository by URL, from the CLI or the UI. Push access is
   verified up front, on every start, and every hour. A repository that loses it is suspended
   with a log entry; other repositories keep running.
+- **All repositories of an owner** — one entry watches every repository of an owner that your account
+  can push to, including new ones, without archived ones and those you except.
 - **New issues, new comments, reopened issues** — detected by polling with conditional requests, so
-  an idle repository costs no rate limit.
+  an idle repository costs next to no rate limit. See [API budget](#api-budget).
 - **Open pull requests, too** — with `pullRequests` on, open pull requests the manager did not open
   are worked like issues: red CI repaired, review threads answered and resolved, the change finished
   and merged. `issues` and `pullRequests` switch each kind on or off per repository. See
@@ -357,10 +359,11 @@ it, release it or open its pull request from the top of the page.
 
 ![Issue page with its claim, runs, journal, log tail and claim history](docs/screenshots/issue.png)
 
-**Repositories.** Readouts for the watch list, then one panel per repository with its overrides; a
-repository is added only when your account can push to it.
+**Repositories.** Readouts for the watch list, then one panel per repository with its overrides and
+one per owner whose repositories are all watched; a repository is added only when your account can
+push to it.
 
-![Repositories page with three watched repositories](docs/screenshots/repositories.png)
+![Repositories page with the watched repositories and an owner](docs/screenshots/repositories.png)
 
 **Fleet.** Readouts for the claims, then every claim in the watched repositories, this manager's and
 other managers', one panel per repository, with step, renewal and expiry. Releasing another manager's claim needs the issue typed out.
@@ -1120,7 +1123,7 @@ not a second program: what the UI changes, the manager does, with the same check
 | Page | Shows | Lets you |
 | --- | --- | --- |
 | **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), a login that ends within a week, current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. Finish the running work and exit (F10.11). |
-| **Repositories** | The watch list with last poll, push-access check, and issue counts per state. | Add a repository by URL (push access is verified before it is saved), with the box completing the owner and then, after the `/`, that owner's repositories your account can push to and does not watch yet; the list is read in the background and kept in memory for 10 minutes. Edit its per-repository overrides and its areas, remove one. |
+| **Repositories** | The watch list with last poll, push-access check, and issue counts per state. | Add a repository by URL (push access is verified before it is saved), with the box completing the owner and then, after the `/`, that owner's repositories your account can push to and does not watch yet; the list is read in the background and kept in memory for 10 minutes. Edit its per-repository overrides and its areas, remove one. Watch all repositories of an owner, edit what applies to all of them and which are left out. |
 | **Settings** | Every other key of the configuration (see Configuration below): manager, polling, trusted users, UI, accounts, model colours, fleet behaviour, defaults. Each field shows its default and whether the current value comes from the file or the default. | Edit with inline validation; every value that differs from what the page loaded, so is not yet saved, has its own background until *Save*. *Save* writes the file atomically and applies the change live. Invalid values are refused with the same message the file would get, and what was typed stays marked as not yet saved. The model colours are edited on a colour wheel as well (F14.20). |
 | **Fleet** | Per repository: every claim with holder (manager and worker), state, step, renewal and expiry, paused issues with their reset, unserved issues. Other managers from presence, online or offline. | Release a claim of a worker you know is gone, after a typed confirmation. |
 | **Issue** (`/issues/<owner>/<repo>/<number>`, linked from every row of Issues and Fleet) | One issue's holder, state, step, branch, renewal and expiry; every finished run of it, from its claim and this manager's history; the journal and the outcome from this machine's worktree of the issue; the last 200 lines of a local agent's log, as on the Log page; and the claim's history, newest first, read from the commits of its claim ref, with consecutive renewals folded into one row. Journal and outcome of an issue worked on another machine say they are not available here. | Skip it (adds `worker:skip`; a run in progress stops at its next checkpoint), release it (a run of this manager is stopped as by *stop & release*; another manager's claim only after typing `<repo>#<number>`), open its pull request. |
@@ -1242,7 +1245,8 @@ first, and a moved UI listener reopens on its new address.
     { "repository": "Hawkynt/ShiftDiff" },
     { "repository": "Hawkynt/MediaUploadService", "mode": "labeled", "test": "pytest -q",
       "areas": [ { "label": "area:ui", "paths": ["src/ui/**"], "worker": "claude",
-                   "instructions": "Keep every page usable without a mouse.", "maxActiveIssues": 1 } ] }
+                   "instructions": "Keep every page usable without a mouse.", "maxActiveIssues": 1 } ] },
+    { "owner": "Hawkynt", "except": ["dotfiles"], "maxActiveIssuesPerRepository": 2 }
   ]
 }
 ```
@@ -1283,6 +1287,9 @@ first, and a moved UI listener reopens on its new address.
 | `fleet.stopClaimingAt` | 0.9 | Reported utilisation at which a worker takes no new issue. |
 | `fleet.localHandOff` | `true` | On a usage limit, pass the issue to an idle local worker on another account. |
 | `fleet.handOffWhenPausedLongerThan` | off | Release a paused issue to the fleet when its reset is further away than this. |
+| `repositories[].repository` | — | One watched repository, `owner/name`. |
+| `repositories[].owner` | — | Instead of `repository`: all repositories of this owner that the account can push to, without archived ones (F1.7). |
+| `repositories[].except` | `[]` | Beside `owner`: names, without the owner, of repositories that entry leaves out. |
 | `mode` | `all` | `all`: every trusted issue. `labeled`: only issues carrying the `worker` label. |
 | `issues` | `true` | Work the repository's issues. `false` ignores them entirely: no label, no claim. |
 | `pullRequests` | `false` | Also work open pull requests the manager did not open: repair red CI, answer and resolve review threads, finish and merge them. See [Pull requests](#pull-requests). |
@@ -1296,7 +1303,7 @@ first, and a moved UI listener reopens on its new address.
 | `createMissingLabels` | `false` | Let triage create a label that does not exist yet. The `worker:*` labels are always created. |
 | `priority` | 1 | With `fleet.order: "weight"`, the repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
 | `maxActiveIssuesPerRepository` | 4 | Fleet-wide soft limit of live working and paused claims in one repository, including takeover grace. Defaults to 4; a repository override takes precedence. |
-| `repositories[].areas[].label` | — | Issues and pull requests with this label belong to the area. Once per repository, in any case. Areas have no defaults for all repositories. See [Fleet coordination](#-fleet-coordination). |
+| `repositories[].areas[].label` | — | Issues and pull requests with this label belong to the area. Once per repository, in any case. Areas have no defaults for all repositories, and an entry with `owner` takes none. See [Fleet coordination](#-fleet-coordination). |
 | `repositories[].areas[].paths` | `[]` | Globs of the files the area lives in, named in the brief. |
 | `repositories[].areas[].worker` | none | The name of the worker of this manager that takes the area's issues when it is free. |
 | `repositories[].areas[].instructions` | none | Text the brief of every run in the area carries. |
@@ -1308,6 +1315,30 @@ first, and a moved UI listener reopens on its new address.
 | `bundle.max` | 1 | How many issues one run may work together when they fit, see [How an issue is worked](#-how-an-issue-is-worked). 1: every issue has its own run. |
 | `maxProseLines` | 2 | Commit body lines allowed besides change lines (`+ - * # !` and a space, or their indented continuation). More, and the commit is sent back to be rewritten as change lines. |
 | `forbiddenWords` | agent and vendor names | Case-insensitive whole-word regular-expression fragments the commit gate refuses (`claude`, `anthropic`, `codex`, `openai`, `gemini`, `antigravity`, `opencode`, `copilot`, `llm`, `agents?`). `AI` as a word, `generated with` and 🤖 stay forbidden whatever this list says. |
+
+The keys from `mode` on are set under `defaults` and overridden in an entry of `repositories`. An
+`owner` entry's keys apply to all its repositories. A repository with an entry of its own takes that
+entry's keys first, then the owner's, then `defaults`; one named in `except` takes nothing from the
+owner's entry and is watched only when it has its own.
+
+### API budget
+
+GitHub allows an account 5,000 REST requests an hour. A conditional request that is answered `304 Not
+Modified` does not count, so watching many repositories stays far below that:
+
+| What | Requests | Counted |
+| --- | --- | --- |
+| Poll of a repository where nothing changed | 1 per `pollInterval` | 0 |
+| Poll of a repository where something changed | 2, plus those for the issues that changed | yes |
+| Start | up to 4 per repository, more when its `worker:*` labels have to be created | yes |
+| Push-access check and housekeeping | 2 per repository and hour | yes |
+| `owner` entries | 1 per 100 repositories the account can reach, every 10 minutes | yes |
+| `mergeMethod` `train` or `auto` | 12 per repository and hour | yes |
+| An open page of the local UI | 1 per repository whose issues changed | yes |
+
+50 idle repositories of one owner therefore cost about 100 counted requests an hour, and 700 with a
+merge train in each. `pullRequests` and `fleet.order: "fewest-issues"` ask over GraphQL, which has a
+budget of its own.
 
 Local state (poll cursors, ETags, native conversation ids, costs, the manager id) lives in
 `~/.local/state/GitHubIssueWorker/` (`%LOCALAPPDATA%` on Windows). Clones and worktrees live under
@@ -1442,12 +1473,21 @@ operational items, demonstrated on a real repository. Commits that implement an 
   failed queries retry on the next poll cycle. Other repositories continue in either case.
   The one-hour interval is fixed and introduces no configuration key.
 - [ ] 🟧 **F1.6** Per-repository overrides for every key under `defaults`, plus `build` and `test`.
+- [x] 🟧 **F1.7** An entry `{ "owner": "o", "except": [...] }` in `repositories` watches every
+  repository of that owner the account can push to, except archived ones and those named. The list is
+  read at the start and every 10 minutes: a new repository is watched from then on as if it had been
+  added by hand (F2.5), and one that is archived, gone or no longer writable leaves the watch list
+  once its running work has ended, without a write to it. When the list cannot be read, the last one
+  stays and it is read again after a minute. An entry of its own goes before the owner's entry, key
+  by key; names compare without regard to case, and an owner has one entry. Removing a repository
+  that an owner's entry covers adds it to that entry's `except`.
 
 ### F2 — Event detection
 
 - [ ] 🟥 **F2.1** Polls issues (`state=all`, `since`) and issue comments (`since`) per repository,
-  plus reviews and review comments of the workers' open PRs, all with `If-None-Match`. An unchanged
-  repository answers `304` and costs no rate limit.
+  plus reviews and review comments of the workers' open PRs, all with `If-None-Match`. Comments are
+  asked for only when an issue changed, since a new or edited comment moves its issue's
+  `updated_at`: an unchanged repository costs one request, answers `304` and costs no rate limit.
 - [ ] 🟥 **F2.2** Classifies events as *opened*, *reopened*, *commented*, *review-commented*,
   *routing-changed* and *labelled-skip*. Pull requests returned by the issues endpoint are not
   treated as issues.
@@ -1462,6 +1502,9 @@ operational items, demonstrated on a real repository. Commits that implement an 
   backs off instead of failing.
 - [x] 🟧 **F2.7** `mode: labeled` acts only on issues carrying `worker`. `worker:skip` is honoured in
   every mode and stops a run in progress at its next checkpoint.
+- [x] 🟧 **F2.10** Watching stays within the [API budget](#api-budget): an owner with 50 idle
+  repositories, polled every minute for an hour, costs what the table there says. The UI lists a
+  repository's open issues again only after a poll found a change in it.
 - [ ] 🟦 **F2.8** Optional webhook receiver as an alternative to polling, for hosts that are
   reachable.
 - [x] 🟧 **F2.9** The backlog, the issues opened before the watch began, is taken up in portions and by
@@ -1856,7 +1899,9 @@ operational items, demonstrated on a real repository. Commits that implement an 
   version, account and usage state with reset time, current issue (link), step, local branch,
   worktree path, time on the issue, last checkpoint and run cost, updated live.
 - [ ] 🟥 **F14.3** Repositories page: watch list with last poll, push-access result and per-state
-  counts; add (verified before saving), edit per-repository overrides, remove.
+  counts; add (verified before saving), edit per-repository overrides, remove. An owner is added,
+  edited with its `except` and removed the same way (F1.7); a switch left on *default* in an
+  override stays unset.
 - [ ] 🟥 **F14.10** Issues page, the start page: every open issue of the watched repositories with
   what is happening in words and who works it, local (this machine's worker, its model and step,
   with log, pause and stop & release) or remote (another manager's worker). Stop & release kills
@@ -2125,6 +2170,8 @@ headers the manager needs for conditional polling, server time and rate limits.
 - **It acts as you.** Comments, commits and merges carry your account, from every manager. The
   hidden marker is how managers tell their own comments apart, so a marker copied into a comment by
   hand hides that comment from them.
+- **An `owner` entry clones what it watches.** Claims are read through a local clone, so the first pass
+  over a new owner clones each of its repositories; name large ones you do not need in `except`.
 - **Polling, not push.** Reaction time is the poll interval. Webhooks are F2.8.
 - **A vanished worker holds its issue for up to eight days.** That is the price of letting a machine
   be off for a week without losing its work. `release --force` ends it early when you know the

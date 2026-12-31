@@ -183,3 +183,21 @@ def test_remove_uses_the_configuration_scoped_control_directory_selected_for_wat
         main(["--config", str(path), "remove", "o/r"], home=tmp_path, runtime_factory=factory) == 0
     )
     assert control_directories == [state_paths[0].parent]
+
+
+def test_list_shows_the_repositories_of_a_watched_owner(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "config.json"
+    path.write_text('{"repositories": [{"owner": "o", "except": ["b"]}]}')
+    runtime = SimpleNamespace(
+        owned_repositories=lambda: ("o/a", "o/b", "x/y"),
+        state=SimpleNamespace(poll_state=lambda repository: PollState()),
+        watch=lambda settings: SimpleNamespace(
+            host=SimpleNamespace(open_issues=lambda: []), store=InMemoryClaimStore()
+        ),
+        api=SimpleNamespace(clock=FakeClock(NOW)),
+    )
+    assert main(["--config", str(path), "list"], runtime_factory=lambda *args: runtime) == 0
+    out = capsys.readouterr().out
+    assert "o/a" in out and "o/b" not in out and "x/y" not in out

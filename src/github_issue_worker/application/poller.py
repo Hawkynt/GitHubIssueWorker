@@ -1,8 +1,9 @@
 """Conditional polling of one repository's issues and comments (F2.1, F2.5).
 
-Each stream keeps its own ``since`` cursor and ETag. An unchanged repository answers ``304`` to both
-requests and costs no rate limit. The cursor is the newest ``updated_at`` seen, so the newest item
-comes back once more on the next poll; consumers are idempotent.
+Each stream keeps its own ``since`` cursor and ETag. A new or edited comment moves its issue's
+``updated_at``, so comments are asked for only when an issue changed: an unchanged repository costs
+one request, answers ``304`` and costs no rate limit. The cursor is the newest ``updated_at`` seen,
+so the newest item comes back once more on the next poll; consumers are idempotent.
 """
 
 from __future__ import annotations
@@ -101,13 +102,16 @@ class Poller:
             state.issues_etag,
             parse_issue,
         )
-        comments, comments_since, comments_etag = self._stream(
-            f"repos/{repository}/issues/comments",
-            {},
-            state.comments_since,
-            state.comments_etag,
-            parse_comment,
-        )
+        comments: tuple[Comment, ...] = ()
+        comments_since, comments_etag = state.comments_since, state.comments_etag
+        if issues:
+            comments, comments_since, comments_etag = self._stream(
+                f"repos/{repository}/issues/comments",
+                {},
+                comments_since,
+                comments_etag,
+                parse_comment,
+            )
         new_state = replace(
             state,
             issues_since=issues_since,

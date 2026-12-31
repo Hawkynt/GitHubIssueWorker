@@ -43,10 +43,12 @@ from github_issue_worker.application.manager import (
     Manager,
     RepositoryWatch,
     WorkerSlot,
+    first_line,
 )
 from github_issue_worker.application.pacing import Pacer
 from github_issue_worker.application.poller import Poller, PollState
 from github_issue_worker.application.repository_removal import release_repository
+from github_issue_worker.application.repository_suggestions import writable_repositories
 from github_issue_worker.application.status import when
 from github_issue_worker.configuration import (
     Configuration,
@@ -80,10 +82,17 @@ from github_issue_worker.ports.agents import (
     TokenUsage,
 )
 from github_issue_worker.ports.claims import ClaimStore
+from github_issue_worker.ports.github import GhUnavailable, GitHubError
 from github_issue_worker.ports.presence import PresenceStore
 from github_issue_worker.ports.repository import RepositoryHost
+from github_issue_worker.watch_list import settings_for, watch_list, without
 
 log = logging.getLogger(__name__)
+
+OWNED_EVERY = timedelta(minutes=10)
+"""How often the owners' repositories are listed (F1.7)."""
+OWNED_RETRY = timedelta(minutes=1)
+"""When they are listed again after GitHub could not be reached."""
 
 
 def state_dir(home: Path) -> Path:
@@ -376,6 +385,10 @@ class Runtime:
     """Proves a worker's installation exists and says its version; replaceable in tests."""
     dry_run: bool = False
     """Write nothing outside the cache and log each write left out (F10.4)."""
+    owned: tuple[str, ...] = ()
+    """What the account can write to, as last read for the owners' entries (F1.7)."""
+    _owned_due: datetime | None = field(default=None, init=False, repr=False)
+    """When that is read again; None until it was read."""
     free_disk: Callable[[], float] = lambda: float("inf")
     """The free space, in GB, where the clones and worktrees are."""
     available_memory: Callable[[], float] = available_memory_gb
@@ -383,6 +396,44 @@ class Runtime:
     _memory_low: bool = field(default=False, init=False, repr=False)
     log_root: Path | None = None
     """Where run transcripts go, when not beside the state (a dry run keeps them in the cache)."""
+
+    def owned_repositories(self) -> tuple[str, ...]:
+        """What the account can write to, read now when it never was."""
+        if self._owned_due is None:
+            self.owned = writable_repositories(self.api)
+            self._owned_due = self.api.clock.now() + OWNED_EVERY
+        return self.owned
+
+    def _watch_list(self, config: Configuration) -> list[RepositorySettings]:
+        return watch_list(config, self.owned_repositories() if config.owners else ())
+
+    def refresh_repositories(self, manager: Manager) -> None:
+        """Watch the owners' new repositories and leave those archived, gone or no longer writable.
+
+        Nothing is written to one that left: its claims run out. It stays while a worker is on it.
+        """
+        now = self.api.clock.now()
+        if not self.config.owners or (self._owned_due is not None and now < self._owned_due):
+            return
+        try:
+            listed = writable_repositories(self.api)
+        except (GitHubError, GhUnavailable) as error:
+            log.warning("the owners' repositories could not be read: %s", first_line(error))
+            self._owned_due = now + OWNED_RETRY
+            return
+        self._owned_due = now + OWNED_EVERY
+        worked = {slot.current[0] for slot in self.slots if slot.busy and slot.current}
+        self.owned = listed + tuple(n for n in self.owned if n in worked and n not in listed)
+        wanted = {settings.repository: settings for settings in self._watch_list(self.config)}
+        for name, watch in list(self.watches.items()):
+            if name not in wanted:
+                log.info("%s: archived, gone or no longer writable; not watched any more", name)
+                manager.forget_repository(watch)
+                self.watches.pop(name)
+        for name, settings in wanted.items():
+            if name not in self.watches:
+                log.info("%s: found; watched from now on", name)
+                manager.repositories.append(self.watch(settings))
 
     def watch(self, settings: RepositorySettings) -> RepositoryWatch:
         name = settings.repository
@@ -726,15 +777,13 @@ class Runtime:
         """Acknowledge removal only after work is safe and claims are released (F1.4)."""
         with self.configuration_lock:
             current = load(path)
-            settings = next((r for r in current.repositories if r.repository == repository), None)
             watch = self.watches.get(repository)
-            if settings is None and watch is None:
+            if watch is None and without(current, repository) is current:
                 return
-            watch = watch or self.watch(settings or RepositorySettings(repository=repository))
+            watch = watch or self.watch(settings_for(current, repository))
             self._release_repository(watch, manager)
             # Re-read after draining work, preserving unrelated settings saved in the meantime.
-            current = load(path)
-            current.repositories = [r for r in current.repositories if r.repository != repository]
+            current = without(load(path), repository)
             save(current, path, dry_run=self.dry_run)
             if manager is not None:
                 manager.forget_repository(watch)
@@ -751,7 +800,7 @@ class Runtime:
         Repositories and workers are added and removed, existing ones updated. A worker that is
         busy when it is removed finishes its current run first and then takes nothing new.
         """
-        wanted = {settings.repository: settings for settings in config.repositories}
+        wanted = {settings.repository: settings for settings in self._watch_list(config)}
         for name, watch in list(self.watches.items()):
             if name not in wanted:
                 self._release_repository(watch, manager)
@@ -916,9 +965,14 @@ class Runtime:
         history.append(replace(run, issue_started=started))
 
     def manager(self) -> Manager:
-        for settings in self.config.repositories:
+        try:
+            watched = self._watch_list(self.config)
+        except (GitHubError, GhUnavailable) as error:
+            log.warning("the owners' repositories could not be read: %s", first_line(error))
+            watched = self.config.named
+        for settings in watched:
             self.watch(settings)
-        return Manager(
+        manager = Manager(
             manager_id=self.manager_id,
             manager_tags=frozenset(self.config.manager.tags),
             repositories=list(self.watches.values()),
@@ -942,6 +996,8 @@ class Runtime:
             order=self.config.fleet.order,
             paused=self.state.paused,
         )
+        manager.refresh_repositories = lambda: self.refresh_repositories(manager)
+        return manager
 
 
 def build_runtime(
