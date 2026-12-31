@@ -464,6 +464,8 @@ class Workspace:
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",  # what git writes everywhere; the default is Windows' code page
+            errors="replace",
             start_new_session=True,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             env={
