@@ -13,6 +13,7 @@ from github_issue_worker.application.coordinator import ClaimHandle
 from github_issue_worker.application.issue_run import IssueRun, RunSettings, Verdict
 from github_issue_worker.application.manager import Manager, RepositoryWatch, WorkerSlot
 from github_issue_worker.application.repository_removal import release_repository
+from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.bundle import Bundle
 from github_issue_worker.domain.claim import Claim, ClaimState, Holder
 from github_issue_worker.domain.issue import Comment, Issue
@@ -23,6 +24,7 @@ from github_issue_worker.ports.agents import AgentRun, RunReport, UsageLimit
 from github_issue_worker.ports.github import GitHubError
 from github_issue_worker.product import MARKER_PREFIX
 from tests.application.run_fakes import FakeWorkspace
+from tests.application.test_backlog import backlog, changed, old
 from tests.application.test_manager import ME, OWNER, Fixture, issue, slot
 
 OTHER = "laptop-01ab"
@@ -746,3 +748,62 @@ def test_candidates_nobody_judged_before_a_crash_are_let_go(tmp_path: Path) -> N
         f.later()
     assert f.host.pulls[100].body.endswith("\n\nCloses #1")
     assert sorted(f.host.closed) == [1, 2, 3]
+
+
+def test_given_fewest_issues_first_when_bundled_then_the_others_no_longer_wait(
+    tmp_path: Path,
+) -> None:
+    # F3.10, F3.11: they were offered in the same pass as the issue that took them along.
+    f = BundleFixture(tmp_path, most=2)
+    f.manager.order = "fewest-issues"
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    f.three()
+    assert len(jobs) == 1
+    assert f.claim(1).companions == (2,)
+    assert [(place.number, place.position) for place in f.manager.places] == [(3, 1)]
+    assert f.host.worker_label.get(2) != "worker:queued"
+    assert f.host.worker_label[3] == "worker:queued"
+
+
+def test_given_a_backlog_filter_when_bundled_then_an_issue_left_out_is_not_taken_along(
+    tmp_path: Path,
+) -> None:
+    # F2.9: it was edited, so the poll reports it, but its label keeps it out of the backlog.
+    f = BundleFixture(tmp_path)
+    f.watch.backlog = BacklogFilter.of([], ["roadmap"])
+    backlog(f, old(1), old(2, "roadmap"))
+    changed(f, old(2, "roadmap"))
+    f.manager.tick()
+    assert f.runs_of("implement") == [1]
+    assert f.store.current(2) is None and f.host.closed == [1]
+
+
+def test_given_a_new_issue_leads_when_bundled_then_the_backlog_is_taken_along(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    backlog(f, old(1, "priority:low"))
+    f.new_issues(issue(9))
+    f.manager.tick()
+    assert len(jobs) == 1
+    assert f.claim(9).companions == (1,)
+
+
+def test_given_a_backlog_limit_when_bundled_then_every_issue_of_the_bundle_counts(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    f.watch.backlog = BacklogFilter(limit=2)
+    backlog(f, *(old(n) for n in range(1, 5)))
+    for _ in range(4):
+        f.manager.tick()
+    assert f.claim(1).companions == (2,)
+    assert not {3, 4} & set(f.host.worker_label)
+    jobs.pop()()
+    f.manager.tick()
+    assert f.claim(3).state.holds

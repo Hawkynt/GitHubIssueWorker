@@ -155,6 +155,7 @@ class Manager:
         self.repositories: list[Watch] = [Watch(host) for host in hosts or []]
         self.workers: list[object] = []
         self.ticks = 0
+        self.shown = 0
 
     def start(self) -> None:
         for watch in self.repositories:
@@ -165,6 +166,9 @@ class Manager:
 
     def tick(self) -> None:
         self.ticks += 1
+
+    def show_presence(self) -> None:
+        self.shown += 1
 
 
 class State:
@@ -320,6 +324,7 @@ def test_given_a_busy_worker_after_the_pass_when_once_runs_then_it_waits_for_it(
     assert run_once(watched_config(tmp_path), Api(), manager) == 0
     assert manager.ticks == 1
     assert manager.slot.polls >= 2  # waited for the worker instead of exiting on it
+    assert manager.shown == 2  # the others count the run while it goes on, and hear of its end
 
 
 def test_given_no_config_when_once_starts_then_it_detects_workers_of_one_and_saves(
@@ -522,6 +527,7 @@ class StatusRuntime:
         self.slots = [WorkerSlot(name="alpha", agent="claude", account="personal")]
         self.state = Limits()
         self.api = SimpleNamespace(clock=Clock())
+        self.pacer = SimpleNamespace(view=lambda account: None)
         self._store = Store(claims)
 
     def watch(self, settings: object) -> SimpleNamespace:

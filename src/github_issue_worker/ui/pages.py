@@ -24,6 +24,7 @@ from github_issue_worker.application.history import (
     weekly_mix,
 )
 from github_issue_worker.configuration import (
+    AccountSettings,
     ClaudeCodePortableInstallation,
     Configuration,
     DefaultsSettings,
@@ -97,6 +98,7 @@ nav a { display: block; padding: .4rem .6rem; border-radius: 4px; color: var(--i
   text-decoration: none; }
 nav a[aria-current="page"] { background: var(--steel-soft); color: var(--steel); font-weight: 600; }
 nav .pause-all { margin: -1rem 0 1.25rem; }
+.drain { margin: 0 0 1.75rem; }
 .paused-all { background: var(--amber-soft); color: var(--amber);
   border: 1px solid currentColor; padding: .6rem 1rem; border-radius: 4px; margin: 0 0 1rem; }
 main { padding: 1.75rem 2.25rem 3rem; max-width: 70rem; }
@@ -822,7 +824,13 @@ def _out(href: str, text: str, attributes: str = "") -> str:
 
 
 def page(
-    title: str, path: str, snapshot_id: str, body: str, live: bool = False, paused: bool = False
+    title: str,
+    path: str,
+    snapshot_id: str,
+    body: str,
+    live: bool = False,
+    paused: bool = False,
+    draining: bool = False,
 ) -> str:
     links = "".join(
         f'<a href="{href}"{" aria-current=page" if href == path else ""}>{name}</a>'
@@ -842,6 +850,11 @@ def page(
             '<form method=post action="/pause" class=pause-all>'
             '<button title="Claim, label and start nothing until resumed">Pause all</button>'
             "</form>"
+        )
+    if draining:
+        body = (
+            "<p class=paused-all role=status><strong>Finishing.</strong> Nothing new is started; "
+            "the manager exits once the running work is done.</p>" + body
         )
     return (
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
@@ -1024,6 +1037,7 @@ def _agent_row(
     running = sum(1 for instance in instances if instance.state == "working")
     model = next((i.model for i in instances if i.model and i.model != "-"), first.model)
     version = next((i.version for i in instances if i.version), "")
+    login_ends = next((i.login_ends for i in instances if i.login_ends), None)
     who = _who(
         first.worker,
         f"{e(first.agent)} on account <span class=nowrap>{e(first.account)}</span>"
@@ -1032,6 +1046,12 @@ def _agent_row(
             f"{e(version)}</span>"
             if version
             else f"<br><span class=load>{running} of {len(instances)} running</span>"
+        )
+        + (
+            f'<br><span class="flag feedback" title="Sign in again with this installation before then">'
+            f"Login ends</span> {when_live(login_ends, now)}"
+            if login_ends
+            else ""
         ),
         model,
     )
@@ -1489,12 +1509,13 @@ def _usage(snapshot: Snapshot) -> str:
         rows.append(
             f'<tr data-account="{e(account.name)}"><td class=nowrap>{e(account.name)}</td>'
             f"<td>{state}</td><td class=nowrap>{reset}</td>"
+            f"<td>{e(account.pace.text) if account.pace else '<span class=quiet>-</span>'}</td>"
             f"<td>{waiting or '<span class=quiet>-</span>'}</td></tr>"
         )
     count = sum(1 for account in snapshot.accounts if account.state == "limited")
     content = (
         "<div class=scroll><table><thead><tr><th>Account</th><th>State</th><th>Resets</th>"
-        f"<th>Waiting</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+        f"<th>Weekly quota</th><th>Waiting</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
         if rows
         else '<p class=empty>No accounts yet. Add one under <a href="/settings">Settings</a>.</p>'
     )
@@ -1587,6 +1608,16 @@ def _ledger(history: list[RunRecord], palette: Palette) -> str:
     )
 
 
+def _low_disk(snapshot: Snapshot) -> str:
+    """Inside the live part of a page, so it comes and goes with the shortage (F10.13)."""
+    if not snapshot.low_disk:
+        return ""
+    return (
+        "<p class=paused-all role=status><strong>Low disk space.</strong> Nothing new starts until "
+        f"there is room again: {e(snapshot.low_disk)}.</p>"
+    )
+
+
 def cockpit_fragment(
     snapshot: Snapshot,
     history: list[RunRecord],
@@ -1598,6 +1629,7 @@ def cockpit_fragment(
     models = _palette(history, "model", settings)
     return (
         _clock(snapshot.now)
+        + _low_disk(snapshot)
         + "<p class=status><i class=dot aria-hidden=true></i>Live: updated "
         + ticking(snapshot.now, snapshot.now)
         + " ago, manager clock <time data-clock>"
@@ -1618,6 +1650,39 @@ def cockpit_fragment(
     )
 
 
+DRAIN = (
+    '<details class=drain><summary>Finish and exit</summary><form method=post action="/drain">'
+    "<p class=quiet>For a restart or an update: starts nothing new, finishes the running work and "
+    "ends this manager. This page is gone with it.</p>"
+    "<button class=danger>Finish the running work and exit</button></form></details>"
+)
+"""Outside the live part of the page, so a refresh does not close it (F10.11)."""
+
+
+def draining_page(snapshot: Snapshot) -> str:
+    """The answer to a drain, complete in itself: the manager may be gone right after it."""
+    running = "".join(
+        f'<li>{e(worker.name)}: <a href="{e(issue_href(worker.repository, worker.issue))}">'
+        f"{e(worker.repository)}#{worker.issue}</a></li>"
+        for worker in snapshot.workers
+        if worker.since and worker.repository and worker.issue  # busy, whatever else it is
+    )
+    body = "<h1>Finishing</h1>" + (
+        f"<p>Still running:</p><ul>{running}</ul>"
+        '<p><a href="/workers">Back to the cockpit</a>, which answers until they are done.</p>'
+        if running
+        else "<p>Nothing is running, so the manager exits now and its pages stop answering.</p>"
+    )
+    return page(
+        "Finishing",
+        "/workers",
+        snapshot.manager_id,
+        body,
+        paused=snapshot.paused,
+        draining=True,
+    )
+
+
 def cockpit_page(
     snapshot: Snapshot,
     history: list[RunRecord],
@@ -1629,10 +1694,18 @@ def cockpit_page(
         "<h1>Cockpit</h1>"
         "<p class=lede>The crew at work right now, and everything this manager has finished: "
         "kept across restarts in its state directory.</p>"
-        f"{_notice(notice)}"
+        f"{_notice(notice)}{'' if snapshot.draining else DRAIN}"
         f"<div id=live>{cockpit_fragment(snapshot, history, view, model_colors)}</div>"
     )
-    return page("Cockpit", "/workers", snapshot.manager_id, body, live=True, paused=snapshot.paused)
+    return page(
+        "Cockpit",
+        "/workers",
+        snapshot.manager_id,
+        body,
+        live=True,
+        paused=snapshot.paused,
+        draining=snapshot.draining,
+    )
 
 
 # --- repositories --------------------------------------------------------------------------------
@@ -1707,7 +1780,14 @@ def repositories_page(
         "is only added when your account can push to it.</p>"
         f"{_notice(notice)}{_problems(problems)}{readouts}<div class=deck-grid>{add}{listed}</div>"
     )
-    return page("Repositories", "/repositories", snapshot.manager_id, body, paused=snapshot.paused)
+    return page(
+        "Repositories",
+        "/repositories",
+        snapshot.manager_id,
+        body,
+        paused=snapshot.paused,
+        draining=snapshot.draining,
+    )
 
 
 def _override_form(repository: RepositorySettings, defaults: DefaultsSettings) -> str:
@@ -1821,7 +1901,15 @@ def fleet_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = (
         "other. A claim nobody renews for its validity plus grace is free for others.</p>"
         f"{_notice(notice)}{_problems(problems)}<div id=live>{fleet_fragment(snapshot)}</div>"
     )
-    return page("Fleet", "/fleet", snapshot.manager_id, body, live=True, paused=snapshot.paused)
+    return page(
+        "Fleet",
+        "/fleet",
+        snapshot.manager_id,
+        body,
+        live=True,
+        paused=snapshot.paused,
+        draining=snapshot.draining,
+    )
 
 
 # --- settings and worker forms -------------------------------------------------------------------
@@ -1931,6 +2019,7 @@ def settings_page(
     error_paths: frozenset[str] = frozenset(),
     submitted: Mapping[str, str] | None = None,
     paused: bool = False,
+    draining: bool = False,
 ) -> str:
     fields = fields_of(Configuration, skip=frozenset({"workers", "repositories", "accounts"}))
     defaults = Configuration()
@@ -1980,7 +2069,7 @@ def settings_page(
         for title, inputs in groups.items()
         if inputs
     )
-    accounts = _accounts(config)
+    accounts = _accounts(config, submitted)
     page_body = (
         "<h1>Settings</h1>"
         "<p class=lede>Everything here is also in the configuration file; saving writes the file "
@@ -1990,15 +2079,39 @@ def settings_page(
         f'<form class=deck-grid method=post action="/settings" data-unsaved>{body}{accounts}'
         f"<p><button class=primary>Save settings</button></p></form>{UNSAVED}"
     )
-    return page("Settings", "/settings", snapshot_id, page_body, paused=paused)
+    return page("Settings", "/settings", snapshot_id, page_body, paused=paused, draining=draining)
 
 
-def _accounts(config: Configuration) -> str:
+ACCOUNT_FIELDS = fields_of(AccountSettings)
+"""The columns of the accounts table: every key of an account (F14.8)."""
+_ACCOUNT_COLUMNS = {
+    "workers.min": "Fewest workers",
+    "workers.max": "Most workers",
+    "useUpBefore.from": "Use up from",
+    "useUpBefore.to": "Use up to",
+}
+
+
+def _accounts(config: Configuration, submitted: Mapping[str, str] | None = None) -> str:
     rows = []
     for index, name in enumerate([*config.accounts, ""]):
+        settings = config.accounts.get(name, AccountSettings())
+        cells = []
+        for field in ACCOUNT_FIELDS:
+            key = f"accounts[{index}].{field.path}"
+            saved = display(value_at(settings, field.path))
+            value = saved if submitted is None else submitted.get(key, saved)
+            kind = "number min=1" if field.kind == "number" else "text"
+            hint = ' placeholder="all"' if field.optional else ""
+            label = _ACCOUNT_COLUMNS.get(field.path, field.label)
+            cells.append(
+                f'<td><input type={kind} style="width:7rem;min-width:0" name="{key}" value="{e(value)}"{hint} '
+                f'aria-label="{e(label)}"{_saved(saved, value)}></td>'
+            )
         rows.append(
             f'<tr><td><input name="accounts[{index}].name" value="{e(name)}" '
             f'placeholder="{"new account" if not name else ""}" aria-label="Account name"{_saved(name, name)}></td>'
+            + "".join(cells)
             + (
                 f'<td><label><input type=checkbox name="accounts[{index}].remove" value=true{_saved("false", "false")}> remove</label></td>'
                 if name
@@ -2010,8 +2123,11 @@ def _accounts(config: Configuration) -> str:
         '<fieldset class="panel wide"><legend>Accounts</legend>'
         "<p class=quiet>What workers bill against. Usage limits are tracked per account, so "
         "every worker on one account pauses together. Each worker runs one issue at a time: "
-        "add an agent again on the Workers page to run more at once.</p>"
-        "<div class=scroll><table><thead><tr><th>Name</th><th></th></tr>"
+        "add an agent again on the Workers page to run more at once. With a highest "
+        "number of workers set, how many run follows the weekly quota, so it is used up between the two "
+        "times before its reset.</p>"
+        "<div class=scroll><table><thead><tr><th>Name</th>"
+        f"{''.join(f'<th>{e(_ACCOUNT_COLUMNS.get(f.path, f.label))}</th>' for f in ACCOUNT_FIELDS)}<th></th></tr>"
         f"</thead><tbody>{''.join(rows)}</tbody></table></div></fieldset>"
     )
 
@@ -2155,6 +2271,7 @@ def worker_page(
     detected: list[dict[str, Any]] | None = None,
     problems: Iterable[str] = (),
     paused: bool = False,
+    draining: bool = False,
     root: str = "",
     profiles: list[dict[str, Any]] | None = None,
     notice: str = "",
@@ -2264,7 +2381,7 @@ def worker_page(
         f"<p><button class=primary>Save worker</button></p></form>{remove}</div>"
         f"{AGENT_OPTIONS_SCRIPT}"
     )
-    return page(title, "/", snapshot_id, body, paused=paused)
+    return page(title, "/", snapshot_id, body, paused=paused, draining=draining)
 
 
 def _per_agent(table: Callable[[str], tuple[str, ...]]) -> str:
@@ -2384,6 +2501,9 @@ def _issue_row(issue: IssueView, workers: Mapping[str, WorkerView], now: datetim
         status += f" <span class=quiet>{e(issue.wait_reason)}</span>"
     if issue.paused_until:
         status += f" <span class=quiet>resets {when(issue.paused_until, now)}</span>"
+    if issue.place is not None:
+        turn = "next" if issue.place == 1 else f"place {issue.place}"
+        status += f"<br><small class=quiet>{turn}: {e(issue.place_reason)}</small>"
     if issue.merge_conflict:
         step += ' <span class="flag conflict">Merge conflict</span>'
     worker = workers.get(issue.worker or "") if issue.local else None
@@ -2429,7 +2549,15 @@ def issues_fragment(snapshot: Snapshot) -> str:
     else:
         workers = {worker.name: worker for worker in snapshot.workers}
         order = sorted(
-            issues, key=lambda i: (not i.local, i.worker is None, i.repository, i.number)
+            issues,
+            key=lambda i: (
+                not i.local,
+                i.worker is None,
+                i.place is None,
+                i.place or 0,
+                i.repository,
+                i.number,
+            ),
         )
         rows = "".join(_issue_row(issue, workers, snapshot.now) for issue in order)
         listed = (
@@ -2438,11 +2566,14 @@ def issues_fragment(snapshot: Snapshot) -> str:
         )
     board = _panel(
         "Open issues",
-        "Worked on this machine first, then by other managers, then the ones nobody works yet.",
+        "Worked on this machine first, then by other managers, then the ones waiting for a "
+        "worker in their order, then the rest.",
         listed,
         "Open issues",
     )
-    return _clock(snapshot.now) + f"{readouts}<div class=deck-grid>{board}</div>"
+    return (
+        _clock(snapshot.now) + _low_disk(snapshot) + f"{readouts}<div class=deck-grid>{board}</div>"
+    )
 
 
 def issues_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = ()) -> str:
@@ -2453,7 +2584,15 @@ def issues_page(snapshot: Snapshot, notice: str = "", problems: Iterable[str] = 
         "machine can be paused, stopped or watched.</p>"
         f"{_notice(notice)}{_problems(problems)}<div id=live>{issues_fragment(snapshot)}</div>"
     )
-    return page("Issues", "/", snapshot.manager_id, body, live=True, paused=snapshot.paused)
+    return page(
+        "Issues",
+        "/",
+        snapshot.manager_id,
+        body,
+        live=True,
+        paused=snapshot.paused,
+        draining=snapshot.draining,
+    )
 
 
 # --- the agent's log -----------------------------------------------------------------------------
@@ -2495,6 +2634,7 @@ def log_page(snapshot: Snapshot, worker: WorkerView, text: str | None) -> str:
         body,
         live=True,
         paused=snapshot.paused,
+        draining=snapshot.draining,
     )
 
 
@@ -2737,6 +2877,7 @@ def issue_page(
     notice: str = "",
     problems: Iterable[str] = (),
     paused: bool = False,
+    draining: bool = False,
 ) -> str:
     issue = detail.issue
     title = _out(
@@ -2750,4 +2891,12 @@ def issue_page(
         f"{_notice(notice)}{_problems(problems)}{_issue_actions(detail, pull_request)}"
         f"<div id=live>{issue_fragment(detail, now)}</div>"
     )
-    return page(f"#{issue.number} {issue.title}", "/", manager_id, body, live=True, paused=paused)
+    return page(
+        f"#{issue.number} {issue.title}",
+        "/",
+        manager_id,
+        body,
+        live=True,
+        paused=paused,
+        draining=draining,
+    )

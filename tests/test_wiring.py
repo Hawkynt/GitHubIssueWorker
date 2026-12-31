@@ -24,11 +24,12 @@ from github_issue_worker.domain.claim import ClaimPolicy, Holder
 from github_issue_worker.domain.commit_message import DEFAULT_FORBIDDEN_WORDS, CommitGate, Rule
 from github_issue_worker.domain.issue import Actor, Issue
 from github_issue_worker.domain.outcome import Outcome
+from github_issue_worker.domain.quota import QuotaReading
 from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import AgentRun, Invocation, RunReport
 from github_issue_worker.wiring import Runtime, make_adapter, merge_method, repository_run
 from tests.application.run_fakes import FakeHost, FakeWorkspace
-from tests.fakes import FakeClock, InMemoryClaimStore
+from tests.fakes import FakeClock, InMemoryClaimStore, InMemoryPresence
 
 
 def executable(path: Path) -> Path:
@@ -1178,6 +1179,109 @@ def test_given_dry_run_when_a_repository_is_removed_then_the_configuration_file_
     assert path.read_bytes() == before
 
 
+class _Metered:
+    """An agent that tells its account's weekly quota."""
+
+    kind = "claude"
+
+    def __init__(self, used: float | None) -> None:
+        self.used = used
+
+    def weekly_quota(self, now: datetime) -> QuotaReading | None:
+        return None if self.used is None else QuotaReading(now, self.used, now + timedelta(hours=9))
+
+
+def _paced_runtime(tmp_path: Path, **manager: object) -> Runtime:
+    names = ("silent", "local", "claude")
+    config = parse(
+        json.dumps(
+            {
+                "manager": manager,
+                "accounts": {"a": {"workers": {"max": 3}}, "free": {}},
+                "workers": [{"name": n, "agent": "claude", "account": "a"} for n in names],
+            }
+        )
+    )
+    return Runtime(
+        config=config,
+        home=tmp_path,
+        api=SimpleNamespace(clock=FakeClock(datetime(2026, 11, 1, tzinfo=UTC))),  # type: ignore[arg-type]
+        state=JsonStateStore(tmp_path / "state.json"),
+        manager_id="m",
+        workspace=FakeWorkspace(tmp_path),  # type: ignore[arg-type]
+        slots=[WorkerSlot(n, "claude", "a") for n in names],
+        adapters={"silent": _Metered(None), "local": object(), "claude": _Metered(0.5)},  # type: ignore[dict-item]
+    )
+
+
+def test_given_a_paced_account_when_workers_refresh_then_its_agent_sets_the_number(
+    tmp_path: Path,
+) -> None:
+    runtime = _paced_runtime(tmp_path)
+    runtime.pacer.refresh()
+    # Nine hours before the reset with half the week left: all of them.
+    view = runtime.pacer.view("a")
+    assert view is not None and view.text == "50% of the week used, 3 of 3 workers"
+    assert runtime.pacer.limit("free") is None
+    manager = runtime.manager()
+    assert manager.worker_limit("a") == 3 and manager.worker_limit("free") is None
+    assert manager.refresh_workers == runtime.refresh_workers
+
+
+def test_given_a_signed_out_worker_then_it_is_not_asked_for_the_quota(tmp_path: Path) -> None:
+    runtime = _paced_runtime(tmp_path)
+    runtime.slots[2].auth_error = "login required"
+    runtime.pacer.refresh()
+    view = runtime.pacer.view("a")
+    assert view is not None and (view.workers, view.used) == (1, None)
+
+
+@pytest.mark.parametrize(
+    ("settings", "available", "low"),
+    [({}, 5.9, True), ({}, 6.0, False), ({"minAvailableMemoryGb": 0}, 0.1, False)],
+)
+def test_no_run_starts_below_the_configured_memory(
+    tmp_path: Path, settings: dict[str, object], available: float, low: bool
+) -> None:
+    runtime = _paced_runtime(tmp_path, **settings)
+    runtime.available_memory = lambda: available
+    assert runtime.manager().memory_low() is low
+
+
+def test_the_machine_tells_its_available_memory() -> None:
+    from github_issue_worker.adapters.memory import available_memory_gb
+
+    assert 0 < available_memory_gb() < 100_000
+
+
+def test_two_managers_on_one_account_share_its_workers(tmp_path: Path) -> None:
+    repository = InMemoryPresence()
+    clock = FakeClock(datetime(2026, 11, 1, tzinfo=UTC))
+    runtimes = []
+    for name in ("here", "there"):
+        (tmp_path / name).mkdir()
+        runtime = _paced_runtime(tmp_path / name)
+        runtime.manager_id, runtime.api = name, SimpleNamespace(clock=clock)  # type: ignore[assignment]
+        runtimes.append(runtime)
+    here, there = runtimes
+    watch = SimpleNamespace(name="o/r", presence=repository)
+    for _ in range(20):
+        for runtime in runtimes:
+            runtime.refresh_accounts([watch])  # type: ignore[list-item]
+        clock.advance(timedelta(minutes=1))
+    here.slots[0].busy = here.slots[1].busy = True
+    here.refresh_accounts([watch])  # type: ignore[list-item]
+    there.refresh_accounts([watch])  # type: ignore[list-item]
+    clock.advance(timedelta(minutes=15))
+    there.refresh_accounts([watch])  # type: ignore[list-item]
+    manager = there.manager()
+    assert manager.worker_limit("a") == 1 and manager.worker_limit("free") is None
+    assert manager.reserve("a") and manager.reserve("free")
+    there.slots[0].busy = True
+    assert not manager.reserve("a")
+    assert not here.manager().reserve("a")
+
+
 @pytest.mark.parametrize(
     ("wanted", "has_train", "expected"),
     [
@@ -1194,6 +1298,25 @@ def test_the_merge_train_is_chosen_by_name_or_by_its_workflow(
     host = FakeHost(train=has_train)
     allowed = ("merge", "squash") if wanted == "rebase" else ("squash",)
     assert merge_method(wanted, allowed, host) == expected
+
+
+def test_the_configured_minimum_of_free_space_decides_and_is_read_live(tmp_path: Path) -> None:
+    runtime = Runtime(
+        config=parse("{}"),
+        home=tmp_path,
+        api=SimpleNamespace(clock=FakeClock(datetime(2026, 10, 30, tzinfo=UTC))),  # type: ignore[arg-type]
+        state=JsonStateStore(tmp_path / "state.json"),
+        manager_id="m",
+        workspace=FakeWorkspace(tmp_path),  # type: ignore[arg-type]
+        free_disk=lambda: 4.0,
+    )
+    manager = runtime.manager()
+    assert manager.disk_shortage() == "4.0 GB free, 5 GB needed"
+    runtime.config = parse('{"manager": {"minFreeDiskGb": 2.5}}')
+    assert manager.disk_shortage() == ""
+    runtime.config = parse('{"manager": {"minFreeDiskGb": 0}}')
+    runtime.free_disk = lambda: 0.0
+    assert manager.disk_shortage() == ""
 
 
 def test_bundles_are_off_by_default_and_a_repository_may_have_its_own_size() -> None:

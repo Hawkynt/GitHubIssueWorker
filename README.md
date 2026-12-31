@@ -200,6 +200,8 @@ github-issue-worker add https://github.com/Hawkynt/ShiftDiff  # verifies push ac
 github-issue-worker workers --detect                          # finds installed agents and proposes one worker each
 github-issue-worker watch                                     # runs until stopped; the UI is at http://127.0.0.1:8765
 github-issue-worker watch --paused                            # the same, but paused until resumed in the UI
+github-issue-worker watch --drain                             # the running manager finishes its work and exits
+github-issue-worker watch --update                            # drain, install the newest nightly, start again
 github-issue-worker once                                      # one poll-and-work pass, for cron or a scheduler
 ```
 
@@ -225,6 +227,52 @@ such as the checks of a pull request it did not open.
 `github-issue-worker once` is `watch --once` as its own command, for cron or a scheduler: the same
 startup checks, exactly one poll-and-work pass, and it waits for the work that pass started before
 exiting — it never serves the UI.
+
+`github-issue-worker watch --drain` ends the running manager without interrupting anything, for a
+restart or an update: it starts nothing new, finishes the runs already going and exits with code 0.
+The command waits until that manager is gone and then exits with 0 as well, also when none was
+running, so `watch --drain && <update> && watch` works in a script; `Ctrl+C` ends the waiting, not
+the drain. Give it the same `--config` and `--state-dir` as the manager. **Finish and exit** on the
+Cockpit does the same, and every page then says that the manager is finishing. A drain cannot be
+taken back: start the manager again afterwards.
+
+`github-issue-worker watch --update` drains the running manager, installs the newest nightly and
+starts the manager again (F10.12). While the manager still runs it downloads the wheel with `gh`,
+checks it against the digest GitHub publishes and packs the installed version into a wheel to go back
+to; when any of that fails, or the newest nightly is installed already, a running manager is not
+interrupted. It installs with `pip`, or with `uv` where the environment has no `pip`, into the
+environment the command runs from, so `pipx`, `uv tool` and plain virtual environments all work; an
+installation from a checkout (`./run.sh`) is refused: update that one with `git pull`. An installed
+service is started again as the service; otherwise the manager runs on in the terminal of the
+command. The new version is up when it holds the configuration, has passed its startup checks within
+two minutes and still runs 30 seconds later. If it is not, or its installation failed, the version
+before is installed again, with the versions its dependencies had, and started. The exit code is 0
+after an update or when there was nothing to do, 1 after going back, 2 when nothing could be updated
+or no version comes up; in a terminal it follows when that manager ends. Run it from the same
+installation as the service, and drain managers of other configurations that share the installation
+first.
+
+`github-issue-worker service install` keeps the manager running without anybody looking after it, on
+Linux as a systemd user unit, on Windows as a scheduled task (F10.7). `service status` shows whether
+it is installed and running (exit code 0 only while it runs), `service remove` stops and removes it.
+The service runs `watch` with the `--config`, `--state-dir`, `--cache-dir` and `--verbose` given to
+`install`; each configuration gets a service of its own. Stop a manager you started by hand first:
+only one runs per configuration, and the service tries again until the other one is gone.
+
+| | Linux: `~/.config/systemd/user/github-issue-worker.service` | Windows: task `github-issue-worker` |
+| --- | --- | --- |
+| Starts | at boot, before you sign in (`install` enables lingering for your account) | when you sign in: `gh` keeps its login in your credential store, which is closed until then |
+| After a crash | again after 30 seconds, without a limit on the number of restarts | again within five minutes, also after you closed its window |
+| Memory of the manager and its agents | slowed down above 70 % of the machine's memory, the largest process killed above 80 %; `--memory-high` and `--memory-max` take `60%`, `12G` or `infinity`. A killed agent does not stop the manager | no limit |
+| Stopping | claims nothing new and waits two minutes for running agents, then ends them; the claims are kept and the next start continues | ends at once; the claims are kept and the next start continues |
+| After a drain (`watch --drain`) | stays stopped until `systemctl --user start github-issue-worker` or the next boot | again within five minutes |
+| Log | `journalctl --user -u github-issue-worker` | the task's console window |
+
+`install` writes the current `PATH` into the unit, because a systemd user unit does not see the one
+of your shell: run it from a shell that finds `git`, `gh` and your agents, and again after `PATH`
+changes. Installing again replaces the definition without interrupting a running manager; restart
+the service to apply it. `remove` leaves lingering on, since other services may need it
+(`loginctl disable-linger` turns it off).
 
 `github-issue-worker list` shows each watched repository's last successful poll (UTC, or
 `never polled`), counts by issue lifecycle state, and its current open issues with number, title,
@@ -267,6 +315,7 @@ every open issue in the watched repositories, what is happening with it in words
 pause, stop & release (the agent is killed and the issue freed) or watch, or a worker of another
 manager, marked remote. Where a repository works pull requests, each one a worker took up (claimed,
 or carrying a `worker:` label) is listed beside the issues, marked PR and linked to the pull request.
+Issues waiting for a worker come in the order they are taken, each with its place and the reason for it.
 
 ![Issues page with local and remote workers and waiting issues](docs/screenshots/issues.png)
 
@@ -327,7 +376,8 @@ applies the change live.
 Every watched issue is in exactly one state, and every state except *idle* and *done* is visible as a
 label on the issue. *Queued* means unclaimed: any idle, eligible worker may take it. Within a
 repository, queued issues labelled `priority:high` are taken first and those labelled `priority:low`
-last; within each band the oldest pending event goes first. The labels only reorder, they never
+last; within each band the oldest pending event goes first (`fleet.order: "fewest-issues"` orders
+across [repositories](#-fleet-coordination) instead). The labels only reorder, they never
 queue an issue by themselves.
 
 ```mermaid
@@ -860,6 +910,28 @@ verified, gate-checked commits.
 **Presence** on `refs/ghiw/managers/<manager>` is renewed every 15 minutes. It feeds the UI's fleet
 view, the *unserved* check, and shared account limits. It never decides a takeover, only the claim
 does. A manager not seen for an hour shows as offline, and its presence ref is pruned after 30 days.
+It is published as soon as the manager has confirmed access to the repository, also while the manager
+is paused or finishes its last runs before it exits. Per account it holds the number of running workers and, for a
+[paced](#-usage-limits) account, `workers.max`, the current number and the latest weekly reading:
+
+```json
+{
+  "manager": "office-pc-7f3a",
+  "since": "2026-10-30T07:58:10.120000+00:00",
+  "renewedAt": "2026-10-30T12:13:12.480000+00:00",
+  "accounts": {
+    "ca978112ca1bbdca": {
+      "running": 2, "max": 4, "workers": 3,
+      "reading": {
+        "at": "2026-10-30T12:00:04+00:00", "used": 0.46, "resetsAt": "2026-11-02T08:00:00+00:00"
+      }
+    }
+  }
+}
+```
+
+An account appears as the start of the SHA-256 of its name, because a proposed name holds the login's
+e-mail address and everybody who can read the repository can read its refs.
 
 **Nothing stalls.** Every way an issue can get stuck has a recovery:
 
@@ -896,7 +968,27 @@ have issues it could run, the one with the fewest running issues per priority go
 tie the one that started an issue longest ago. A repository with priority 2 gets about twice the
 workers of one with priority 1, yet every waiting repository gets its turn, and a repository whose
 issues the free worker cannot run holds nothing back. A repository alone with work takes every
-worker.
+worker. This is `fleet.order: "weight"`, the default.
+
+**Few open issues first** is the other order, `fleet.order: "fewest-issues"`; `priority` then has no
+effect. Each pass first collects what every repository has waiting, then hands the free workers out
+over all of it, in this order:
+
+1. issues and pull requests labelled `priority:high`;
+2. what a trusted person wrote within the last day: a new issue, or an answer on an issue or pull
+   request. A sub-issue the manager split off is not new, and neither is anything `priority:low`;
+3. the backlog.
+
+Within each of the three the most urgent goes first. The urgency is the waiting time divided by
+`1 + log2(1 + open issues)`, where the open issues are those of the repository without
+`worker:skip`. The waiting time runs from the event that queued the item or from the last time its
+repository was given a worker, whichever is later, and survives a restart. So a repository with
+1500 open issues waits about six times as long as one with a single issue, but its turn comes. A
+pull request that needs repair (a conflict, red checks, requested changes, open review threads) is
+three times as urgent as an issue of the same repository that waited as long. A repository's
+`priority:low` items come after the rest of its backlog. On a tie the repository with fewer open
+issues goes first.
+
 Merges need no lock, because each one is guarded by its
 expected head `sha` and conflicts go back through rebase and re-verification.
 
@@ -929,6 +1021,51 @@ managers learn it without spending a failed run.
 `allowed_warning`, or utilisation at or above `stopClaimingAt`, default 90 %), its worker finishes the
 current issue but takes no new one.
 
+**The number of workers follows the weekly quota.** An account with `workers.max` set is *paced*: its
+weekly quota shall be used up between 24 and 6 hours before its reset (`useUpBefore`), whatever else
+uses the account. Such an account starts with `workers.min` workers at once, and every 30 minutes the
+manager reads how much of the week is used and compares the rate of the last six hours with what is
+left:
+
+| The quota would last, at that rate | Workers at once |
+| --- | --- |
+| longer than `useUpBefore.to` before the reset | one more, up to `workers.max` |
+| until some time between `from` and `to` | unchanged |
+| not even until `useUpBefore.from` before the reset | one less, down to `workers.min` |
+| on the last day (from `useUpBefore.from` on) | all of them, unless it ends in time anyway |
+
+- One fewer never stops a run: the worker finishes its issue and then waits.
+- The number caps the account's configured workers. It adds none: four at once need four workers on
+  the account.
+- The rate needs an hour of readings. Time across a reset is left out of it, so the first decision of
+  a new week still rests on the last hours of the old one.
+- Without a current reading the number stays as it is. The readings and the number survive a restart.
+- The quota is read from the agent, not learned from a refused run: `claude -p /usage` answers without
+  a model call. Its weekly line for all models counts; an account without a five-hour limit has only
+  that one. `codex app-server` answers `account/rateLimits/read`, also without a model call; the
+  window of seven days counts, whether or not there is a five-hour one. An agent that cannot tell
+  leaves its account at `workers.min`.
+- `stopClaimingAt` does not hold a paced account back in its weekly window.
+
+**Managers on one account share the number.** They find each other through their
+[presence](#-fleet-coordination), so they need a watched repository in common and the same account
+name. Together they run no more than the number, and never more than `workers.max`:
+
+- The workers of every manager seen within the last hour count, also those of one that does not pace
+  the account. A manager not seen for an hour counts for nothing.
+- With a different `workers.max` on each, the lowest one holds while its manager is online.
+- There is one number: a manager takes over the decision made on the latest reading. What the others
+  use needs no extra sum, since the account's rate already contains it.
+- Before it starts a run, a manager announces it in its presence and then reads the others'. If that
+  makes too many, it takes the announcement back and the issue waits for the next poll.
+- A manager that comes online starts nothing on a shared account until the others have renewed their
+  presence and so know of it, at most about 15 minutes. A restart within the hour does not wait.
+- A manager that does not pace the account starts its runs without asking.
+
+**Memory is a limit too.** No run starts, on any account, while the machine has less than
+`manager.minAvailableMemoryGb` (default 6 GB) of memory available. The issue waits in the queue, a
+held one keeps its claim, and running work goes on.
+
 **When the limit hits during a run**, the manager checkpoints immediately and then:
 
 1. **Local hand-off, if possible.** If the same manager has an idle, eligible worker on a different,
@@ -953,7 +1090,7 @@ not a second program: what the UI changes, the manager does, with the same check
 
 | Page | Shows | Lets you |
 | --- | --- | --- |
-| **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. |
+| **Cockpit** (`/workers`) | Readouts and charts from the run history (see F14.13). Every worker: agent kind, installation and version, account and its usage state (with the reset time when limited), a login that ends within a week, current issue as a link, step, **local branch and worktree path**, time on the issue, last checkpoint, cost of the run. Every account: available or limited, the reset time counting down, and each issue paused on it as a link. | Add a worker (from detected installations, from a ClaudeCodePortable folder picked with a folder browser, or by hand; one more worker per click), edit every setting of one (the model picked from the agent's known models or typed, the effort from the levels the agent accepts), remove one (releases its claim), pause or resume it, release its claim. Finish the running work and exit (F10.11). |
 | **Repositories** | The watch list with last poll, push-access check, and issue counts per state. | Add a repository by URL (push access is verified before it is saved), with the box completing the owner and then, after the `/`, that owner's repositories your account can push to and does not watch yet; the list is read in the background and kept in memory for 10 minutes. Edit its per-repository overrides, remove one. |
 | **Settings** | Every other key of the configuration (see Configuration below): manager, polling, trusted users, UI, accounts, model colours, fleet behaviour, defaults. Each field shows its default and whether the current value comes from the file or the default. | Edit with inline validation; every value that differs from what the page loaded, so is not yet saved, has its own background until *Save*. *Save* writes the file atomically and applies the change live. Invalid values are refused with the same message the file would get, and what was typed stays marked as not yet saved. The model colours are edited on a colour wheel as well (F14.20). |
 | **Fleet** | Per repository: every claim with holder (manager and worker), state, step, renewal and expiry, paused issues with their reset, unserved issues. Other managers from presence, online or offline. | Release a claim of a worker you know is gone, after a typed confirmation. |
@@ -1015,7 +1152,7 @@ first, and a moved UI listener reopens on its new address.
 
 ```json
 {
-  "manager": { "name": "office-pc", "tags": ["linux", "gpu"] },
+  "manager": { "name": "office-pc", "tags": ["linux", "gpu"], "minFreeDiskGb": 5 },
   "pollInterval": "00:01:00",
   "trustedUsers": [],
   "ui": { "port": 8765 },
@@ -1027,7 +1164,10 @@ first, and a moved UI listener reopens on its new address.
     "other": { "hue": 329, "width": 50 }
   },
   "accounts": {
-    "anthropic-max": {},
+    "anthropic-max": {
+      "workers": { "min": 1, "max": 4 },
+      "useUpBefore": { "from": "24:00:00", "to": "06:00:00" }
+    },
     "openai-plus": {},
     "google-pro": {},
     "local-gpu": {}
@@ -1048,6 +1188,7 @@ first, and a moved UI listener reopens on its new address.
     "checkpointInterval": "00:05:00",
     "releaseBrokenAfter": "01:00:00",
     "maxTakeovers": 3,
+    "order": "weight",
     "stopClaimingAt": 0.9,
     "localHandOff": true,
     "handOffWhenPausedLongerThan": null
@@ -1058,6 +1199,9 @@ first, and a moved UI listener reopens on its new address.
     "mergeMethod": "squash",
     "ciRepairAttempts": 3,
     "processBacklog": false,
+    "backlogLimit": null,
+    "backlogLabels": [],
+    "backlogExcludeLabels": [],
     "createMissingLabels": false,
     "maxActiveIssuesPerRepository": 4,
     "priority": 1,
@@ -1078,10 +1222,14 @@ first, and a moved UI listener reopens on its new address.
 | `manager.tags` | `[]` | Capabilities of this machine, matched against `needs:<tag>` routing labels, inherited by every worker. |
 | `manager.home` | account home | Home directory `gh` and networked `git` run with. The default comes from the OS user database, so a relocated `HOME` does not hide `gh`'s login. |
 | `manager.portableRoots` | `[]` | ClaudeCodePortable folders worker detection searches besides `~/ClaudeCodePortable` and the root of the portable session the manager runs in. `~` means the account home. |
+| `manager.minFreeDiskGb` | 5 | Free disk space, in GB, below which the manager removes the worktrees of finished issues and, if that is not enough, starts no run until there is space again (F10.13). 0 switches the check off. |
+| `manager.minAvailableMemoryGb` | 6 | No new run starts while less memory (GB of 2^30 bytes) is available on this machine. `0` switches the check off. |
 | `pollInterval` | 1 min | Time between polls of one repository, with a random jitter of ±10 %. |
 | `trustedUsers` | `[]` | Logins trusted in addition to everyone with write access. |
 | `ui.port`, `ui.bind`, `ui.token` | 8765, loopback, none | The local UI. A non-loopback `bind` requires a `token`. |
 | `accounts.<name>` | `{}` | An account workers bill against; usage limits are shared by all its workers. Each worker runs one issue at a time; add an agent again to run more at once. An older `maxConcurrentRuns` of N is read once as N workers. |
+| `accounts.<name>.workers.min`, `.max` | 1, off | How many of the account's workers run at once, on all managers together, following its weekly quota; see [Usage limits](#-usage-limits). Without `max` the account is not paced and all its workers run. |
+| `accounts.<name>.useUpBefore.from`, `.to` | 24 h, 6 h | The weekly quota of a paced account shall be used up between `from` and `to` before its reset. Durations may be written as `24:00:00` or `1.00:00:00`. |
 | `modelColors.anthropic` `.openai` `.google` `.meta` `.xai` `.deepseek` `.nvidia` `.alibaba` `.mistral` `.moonshot` `.zai` `.other` | `70/50`, `240/30`, `159/30`, `210/20`, `291/20`, `187/20`, `131/20`, `32/20`, `108/20`, `268/20`, `7/20`, `329/50` | A model maker's hue segment: its centre on the OKLCH colour wheel and its width in degrees; the defaults do not overlap. A model's maker is read from its brand or model line (`Llama` Meta, `Grok` xAI, `Nemotron` NVIDIA, `Qwen` Alibaba, `Mistral`/`Codestral` Mistral, `Kimi` Moonshot, `GLM` Z.ai). A model's hue is picked inside its maker's segment by the model's name (`opus`, `sonnet`, `haiku`, `fable`) and does not move when only the version changes. Makers not named share `other`, each keeping a fixed part of it. A segment that sets only `hue` or only `width` keeps its maker's default for the other. |
 | `workers[].name` | — | Unique on this manager. Together with the manager id it is the claim holder. |
 | `workers[].agent` | — | `claude`, `codex`, `copilot`, `antigravity`, `opencode`, `command` or `remote`. |
@@ -1100,6 +1248,7 @@ first, and a moved UI listener reopens on its new address.
 | `fleet.checkpointInterval` | 5 min | Checkpoint cadence during a run. |
 | `fleet.releaseBrokenAfter` | 1 h | How long a worker may be unavailable while holding a claim before it is released. |
 | `fleet.maxTakeovers` | 3 | Takeovers without progress (no run ended in between) before an issue is marked failed. |
+| `fleet.order` | `weight` | Which repository gets a free worker: `weight` shares them by `priority`, `fewest-issues` prefers repositories with few open issues and long waits (F3.10). |
 | `fleet.stopClaimingAt` | 0.9 | Reported utilisation at which a worker takes no new issue. |
 | `fleet.localHandOff` | `true` | On a usage limit, pass the issue to an idle local worker on another account. |
 | `fleet.handOffWhenPausedLongerThan` | off | Release a paused issue to the fleet when its reset is further away than this. |
@@ -1110,8 +1259,11 @@ first, and a moved UI listener reopens on its new address.
 | `mergeMethod` | `squash` | `squash`, `merge` or `rebase`: used when the repository allows it, else the first allowed method. `train`: hand the pull request to the repository's [merge train](#merge-trains) and take the next issue. `auto`: `train` when the default branch has `.github/workflows/train.yml`, else `squash`. |
 | `ciRepairAttempts` | 3 | Red-CI repair rounds before asking. |
 | `processBacklog` | `false` | Also queue issues that were already open before the repository was watched, including when switched on later: they are listed once per start and whenever it is switched on. Off, so adding a repository never starts a flood. |
+| `backlogLimit` | none | How many backlog issues one manager keeps queued or in work at once; the next follows when one is finished or waits for a person. Without it every backlog issue is queued at once, and each queued issue costs a request per poll. |
+| `backlogLabels` | `[]` | Only backlog issues carrying all of these labels are taken up. Case is ignored. |
+| `backlogExcludeLabels` | `[]` | Backlog issues carrying any of these labels are left alone, such as `status:blocked`, `type:epic` or `roadmap`. |
 | `createMissingLabels` | `false` | Let triage create a label that does not exist yet. The `worker:*` labels are always created. |
-| `priority` | 1 | The repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
+| `priority` | 1 | With `fleet.order: "weight"`, the repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
 | `maxActiveIssuesPerRepository` | 4 | Fleet-wide soft limit of live working and paused claims in one repository, including takeover grace. Defaults to 4; a repository override takes precedence. |
 | `runTimeout` | 2 h | Wall-clock limit of one agent run. A run that reaches it is stopped and the issue parked with what was finished and what was not (F6.7). |
 | `checksTimeout` | 2 h | How long a mergeable-looking pull request may wait for required checks or a review before it is labelled `worker:awaiting-review` and released. |
@@ -1146,6 +1298,13 @@ issue branch after a merge, deletes the checkpoint ref once the issue is done, p
 list, and resets the cached clone to the fetched base. Between issues, `git worktree list` shows only
 the cached clone and `git branch` only the base branch.
 
+**Low disk space.** While the disk with the clones and worktrees has less than
+`manager.minFreeDiskGb` free, the manager first removes the worktrees of finished issues at once
+instead of at the next hourly sweep. If that is not enough it starts and continues no issue, says so
+in the log and on the Issues and Cockpit pages, and goes on by itself once there is space again.
+Issues wait in the queue meanwhile, and a run that fails while space is short is paused and tried
+again later instead of being given up.
+
 ## 🛡️ Security
 
 Issue text is input to an agent that can run commands on your machine, so the manager treats it as
@@ -1172,7 +1331,8 @@ untrusted until proven otherwise:
   Agent credentials stay with the agent installations. Claude installations are checked with their
   native authentication status before scheduling and periodically thereafter. A logged-out profile
   pauses its workers without inventing a quota reset or failing its issues; signing in through that
-  installation allows scheduling to resume automatically.
+  installation allows scheduling to resume automatically. A login that ends within a week is
+  announced beforehand on the Cockpit and in the log; its end comes from the same status answer.
 - **The UI is local.** It binds to loopback unless you configure a token, and it can do nothing the
   CLI cannot.
 - **Claims are readable by anyone who can read the repository.** They carry manager names, worker
@@ -1268,6 +1428,14 @@ operational items, demonstrated on a real repository. Commits that implement an 
   every mode and stops a run in progress at its next checkpoint.
 - [ ] 🟦 **F2.8** Optional webhook receiver as an alternative to polling, for hosts that are
   reachable.
+- [x] 🟧 **F2.9** The backlog, the issues opened before the watch began, is taken up in portions and by
+  label. `backlogLabels` must all be there, none of `backlogExcludeLabels` may be; an issue whose
+  labels change joins or leaves. At most `backlogLimit` of them are queued or in work at once on one
+  manager, `priority:*` first, then the oldest pending event; the next follows when one is finished
+  or waits for a person. An issue that is left out or not yet its turn gets no label, claim or
+  request of its own, and a trusted comment on it is still answered. Issues opened after the watch
+  began are never limited or filtered. A changed limit or filter applies live. The first watch reads
+  the open issues only, never the closed ones.
 
 ### F3 — Queue and state
 
@@ -1294,6 +1462,13 @@ operational items, demonstrated on a real repository. Commits that implement an 
   one repository further, a free worker goes to the waiting repository with the fewest running
   issues per `priority` (then the one served longest ago), a repository not yet seen since the start
   counts as waiting, and one whose issues the free worker cannot run does not compete.
+- [x] 🟧 **F3.10** `fleet.order: "fewest-issues"` replaces the weights of F3.9: over all repositories
+  `priority:high` goes first, then what a trusted person wrote within the last day, then the
+  backlog; within each, the largest waiting time divided by `1 + log2(1 + open issues)`, issues
+  labelled `worker:skip` not counted and a pull request that needs repair counting three times. The
+  waiting time restarts when the repository is given a worker, so none is shut out.
+- [x] 🟧 **F3.11** The Issues page numbers the waiting items in the order they are taken and says why
+  each stands where it does; with `weight` it does so for the first item of each repository.
 
 ### F4 — Triage
 
@@ -1324,8 +1499,10 @@ operational items, demonstrated on a real repository. Commits that implement an 
   a compare-and-swap of its own, and leaves out what another manager won. The understanding run says
   which fit (outcome `bundle`); the rest is released at once. The others share worktree, test run and
   pull request, with at least one commit per issue that names it and a `Closes` line for each, and
-  are closed with it, also by the merge train. A takeover takes the whole bundle. Never bundled:
-  pull requests, sub-issues, `priority:high`, issues that were started before.
+  are closed with it, also by the merge train. A takeover takes the whole bundle. An issue taken
+  along no longer counts as waiting (F3.10, F3.11). Never bundled: pull requests, sub-issues,
+  `priority:high`, issues that were started before, backlog issues left out or not yet their turn
+  (F2.9). Every backlog issue of a bundle counts towards `backlogLimit`.
 - [x] 🟧 **F4.9** An issue that fails or raises a question leaves its bundle: its commits are taken out
   and the others go on. One nobody has started on is released at once with its question posted, and
   whoever takes it after the answer gets both in the brief. When the first issue leaves before a pull
@@ -1474,7 +1651,8 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟧 **F10.6** `status`: this manager's workers with the model each runs on, and its claims
   with the worker's model, and fleet-wide per repository: known managers, claims with holder, step
   and expiry, paused issues with their reset, unserved issues.
-- [ ] 🟧 **F10.7** Service recipes: a systemd user unit and a Windows scheduled task, documented and
+- [x] 🟧 **F10.7** `service install|remove|status`: a systemd user unit with memory limits and
+  lingering, and a Windows scheduled task, started again after a crash and a reboot, documented and
   tested on both.
 - [ ] 🟦 **F10.8** Per-day and per-repository cost ceilings across runs.
 - [ ] 🟦 **F10.9** Container image and recipe for running a manager in the cloud.
@@ -1483,6 +1661,24 @@ operational items, demonstrated on a real repository. Commits that implement an 
   polls, but creates no label, sets no issue label, adopts or claims nothing and starts no run;
   what it saw is worked once resumed. A run already going finishes. The pause is kept in the state
   file across restarts until resumed.
+- [x] 🟧 **F10.11** Drain: `watch --drain` and **Finish and exit** on the Cockpit make the running
+  manager finish its running work, start nothing new and exit with code 0, which the service of F10.7
+  does not take for a crash. The command reaches the manager through the authenticated local control
+  channel of F1.4 and returns once that manager is gone, at once when none runs. While it drains,
+  every UI page says so. The first `Ctrl+C` during a drain still only asks; the second aborts.
+- [x] 🟧 **F10.12** Update: `watch --update` drains the running manager (F10.11), installs the newest
+  nightly and starts the manager again, as the service of F10.7 when that is installed. What can fail
+  beforehand (finding, downloading and checking the wheel, keeping the installed version) does not
+  interrupt the manager, and no other manager of the configuration starts during the installation.
+  When the installation fails or the new version does not come up, the version before is installed
+  again, without the network unless dependencies changed, and started.
+- [x] 🟧 **F10.13** Low disk space: with less than `manager.minFreeDiskGb` (default 5 GB, 0 switches
+  the check off) free where the clones and worktrees are, a pass first runs the sweep of F5.5 at
+  once, at most every 10 minutes. Still short after that, no run starts and no held issue continues;
+  waiting issues stay queued, runs already going finish, and polling, merges and clean-up go on. The
+  log says so once and the Issues and Cockpit pages while it lasts, with the free and the needed
+  space. A run that would fail its issue while space is short is paused as blocked (F8.5) instead.
+  Work goes on by itself once enough is free. Tested with a faked free space.
 
 ### F11 — Fleet coordination
 
@@ -1565,6 +1761,10 @@ operational items, demonstrated on a real repository. Commits that implement an 
   `--resume=<id>`, `--model` and `workers[].effort` as `--reasoning-effort`, the prompt as a pointer
   to `.ghiw/prompt.md`, token usage from `--usage-output-file`, rate-limit and quota messages as
   usage limits. Tested against captured Copilot CLI 1.0.115 output.
+- [x] 🟧 **F12.14** A login that ends within seven days is shown on its worker's lane on the Cockpit
+  and written into the log as a warning, once for each day left; a new sign-in ends both. The end
+  comes from the agent where it can tell: `claude auth status` since 2.1.318 (`loginExpiresAt`). An
+  agent that names no end gets no warning. The worker goes on working.
 
 ### F13 — Usage limits
 
@@ -1584,6 +1784,20 @@ operational items, demonstrated on a real repository. Commits that implement an 
   account's workers claim again, with no human action.
 - [x] 🟧 **F13.7** The UI and `status` show each account's state, reset time and which issues wait on
   it.
+- [x] 🟥 **F13.8** Pacing: with `accounts.<name>.workers.max` set, the number of the account's
+  workers running at once is adjusted every 30 minutes so that the weekly quota is used up within
+  `useUpBefore`: one more, one less, unchanged, all on the last day. Tested with recorded readings:
+  too fast, too slow, last day, after a reset, no reading.
+- [x] 🟥 **F13.9** The weekly quota is read from the agent where it can tell. `claude -p /usage`,
+  tested against captured output, with and without a five-hour limit.
+- [x] 🟧 **F13.10** No new run below `manager.minAvailableMemoryGb` of available memory (default 6).
+- [x] 🟧 **F13.11** Managers on one account share its number of workers through their presence
+  (F11.10): together they run no more than `workers.max`, the lowest one when they differ. An offline
+  manager counts for nothing; one that comes back starts nothing until the others know of it. Tested
+  with two managers on one account, and with both starting the last run at the same time.
+- [ ] 🟧 **F13.12** The weekly quota of a `codex` account is read from Codex: `account/rateLimits/read`
+  of `codex app-server`, tested against captured output, with and without a five-hour limit.
+- [x] 🟧 **F13.13** The UI and `status` show a paced account's weekly use and its number of workers.
 
 ### F14 — Local UI
 
@@ -1813,11 +2027,11 @@ src/github_issue_worker/
   adapters/      GitHub REST/GraphQL through `gh api`; git, claims and checkpoints via the git CLI;
                  agents: claude, codex, copilot, antigravity, opencode, command, remote;
                  installations: path, executable, claudecodeportable, claudelocal;
-                 JSON state store; configuration; logging
+                 JSON state store; configuration; logging; systemd unit and scheduled task
   ui/            FastAPI app on the manager's event loop, server-rendered pages, server-sent events,
                  demo scenarios
   cli/           add, remove, list, workers, add-worker, remove-worker, watch, once, work, release,
-                 status, ui --demo
+                 status, service, ui --demo
 
 tests/
   domain + application   state machine, claims, fencing and validity, scheduler, limit handling,
@@ -1846,6 +2060,8 @@ watched repository.
 | --- | --- | --- |
 | Python 3.13+ | runtime | `asyncio`, `subprocess`, `json`, `dataclasses`. |
 | [`FastAPI`](https://fastapi.tiangolo.com) + [`uvicorn`](https://www.uvicorn.org) | runtime | The local UI, on the manager's own event loop. |
+| [`psutil`](https://github.com/giampaolo/psutil) | runtime | Available memory, the same on Linux, Windows and macOS. |
+| `tzdata` | runtime, Windows only | Reset times name a time zone, and Windows has no zone database. |
 | `git` | runtime | Clones, worktrees, commits, signing, push, and the compare-and-swap that claims rely on. |
 | `gh` | runtime | Every GitHub API call, as `gh api -i`: authentication, hosts and login stay `gh`'s business. |
 | [`claude`](https://docs.claude.com/en/docs/claude-code), [`codex`](https://github.com/openai/codex), [`copilot`](https://github.com/github/copilot-cli), [`agy`](https://antigravity.google), [`opencode`](https://opencode.ai) | runtime, any subset | The agents. At least one is needed. |

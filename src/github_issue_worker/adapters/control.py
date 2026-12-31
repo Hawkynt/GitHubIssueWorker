@@ -1,4 +1,4 @@
-"""Authenticated local removal requests, independent of the web UI (F1.4).
+"""Authenticated local removal (F1.4) and drain (F10.11) requests, independent of the web UI.
 
 The standard library supplies HTTP parsing and transport. A process-scoped file lease serializes
 manager startup and offline removal; it never reserves an issue or replaces a repository claim.
@@ -26,7 +26,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 
 class ControlError(Exception):
-    """Removal was not acknowledged; it is safe to retry, not to assume completion."""
+    """The request was not acknowledged; it is safe to retry, not to assume completion."""
 
 
 class ControlLease:
@@ -80,10 +80,17 @@ class ControlLease:
 
 
 class ControlServer:
-    def __init__(self, directory: Path, config: Path, remove: Callable[[str], None]) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        config: Path,
+        remove: Callable[[str], None],
+        drain: Callable[[], None],
+    ) -> None:
         self._descriptor = directory / "control.json"
         self._config = str(config.resolve())
         self._remove = remove
+        self._drain = drain
         self._token = secrets.token_urlsafe(32)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -100,7 +107,7 @@ class ControlServer:
                 pass
 
             def do_POST(self) -> None:
-                if self.path != "/remove":
+                if self.path not in ("/remove", "/drain"):
                     self.send_error(404)
                     return
                 if not secrets.compare_digest(
@@ -117,6 +124,10 @@ class ControlServer:
                         raise ValueError("invalid request object")
                     if data.get("config") != owner._config:
                         raise ValueError("configuration does not match the running manager")
+                    if self.path == "/drain":
+                        owner._drain()
+                        self._reply(200, "draining")
+                        return
                     repo = data.get("repository")
                     if not isinstance(repo, str) or not repo:
                         raise ValueError("missing repository")
@@ -187,6 +198,15 @@ def remove_or_request(
         finally:
             lease.close()
         return
+    _request(directory, config, "remove", {"repository": repository})
+
+
+def request_drain(directory: Path, config: Path) -> None:
+    """Ask the running manager to finish its work and exit; returns once it has agreed (F10.11)."""
+    _request(directory, config, "drain", {})
+
+
+def _request(directory: Path, config: Path, action: str, details: dict[str, str]) -> None:
     try:
         descriptor = json.loads((directory / "control.json").read_text(encoding="utf-8"))
         if not isinstance(descriptor, dict):
@@ -196,18 +216,18 @@ def remove_or_request(
         port = int(descriptor["port"])
         if not 0 < port < 65536:
             raise ValueError("invalid control port")
-        payload = json.dumps({"config": str(config.resolve()), "repository": repository}).encode()
+        payload = json.dumps({"config": str(config.resolve()), **details}).encode()
         request = Request(
-            f"http://127.0.0.1:{port}/remove",
+            f"http://127.0.0.1:{port}/{action}",
             payload,
             {"Authorization": f"Bearer {descriptor['token']}", "Content-Type": "application/json"},
         )
         # Local control never uses a configured HTTP proxy.
         with build_opener(ProxyHandler({})).open(request, timeout=120) as response:
             if response.status != 200:
-                raise ControlError("removal was not acknowledged; retry")
+                raise ControlError(f"{action} was not acknowledged; retry")
     except HTTPError as error:
         detail = error.read().decode("utf-8", "replace")
-        raise ControlError(f"removal refused ({error.code}): {detail}") from error
+        raise ControlError(f"{action} refused ({error.code}): {detail}") from error
     except (OSError, ValueError, KeyError, URLError) as error:
-        raise ControlError(f"manager control unavailable; retry removal: {error}") from error
+        raise ControlError(f"manager control unavailable; retry {action}: {error}") from error
