@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -17,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from github_issue_worker.adapters.agents import prepare, read_outcome
+from github_issue_worker.adapters.process import run_invocation
+from github_issue_worker.domain.quota import QuotaReading
 from github_issue_worker.ports.agents import (
     PROMPT_FILE,
     AgentRun,
@@ -38,6 +42,29 @@ _POINTER = (
     f"Read the file {PROMPT_FILE.as_posix()} in the current directory and carry out every "
     "instruction in it."
 )
+
+
+def read_usage(text: str, now: datetime) -> QuotaReading | None:
+    """The week of the Gemini models in ``/usage`` (captured, 1.6.7).
+
+    The models of other vendors have a week of their own, which a worker does not use up. A week
+    nothing was used of names no reset, and so is no reading.
+    """
+    try:
+        groups = json.loads(text)["command"]["data"]["groups"]
+        week = next(
+            bucket
+            for group in groups
+            for bucket in group["buckets"]
+            if bucket["id"] == "gemini-weekly"
+        )
+        used = 1 - float(week["remaining_fraction"])
+        reset = datetime.fromisoformat(week["reset_time"])
+    except (ValueError, KeyError, TypeError, StopIteration):
+        return None
+    if reset.tzinfo is None:
+        return None
+    return QuotaReading(now, min(1.0, max(0.0, used)), reset)
 
 
 class AntigravityAdapter:
@@ -86,6 +113,16 @@ class AntigravityAdapter:
                 worked = True
         model = self._model(session)
         return RunObservation(session, (model,) if model else (), worked)
+
+    def weekly_quota(self, now: datetime) -> QuotaReading | None:
+        """``agy -p /usage``: answered by the CLI itself, without a turn or a conversation."""
+        argv = [self._executable, "-p", "/usage", "--output-format", "json"]
+        try:
+            with tempfile.TemporaryDirectory(prefix="ghiw-usage-") as empty:
+                result = run_invocation(Invocation(argv, Path(empty), env=self._env), timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return read_usage(result.stdout, now)
 
     def _model(self, session: str | None) -> str | None:
         """Only the log of this conversation can identify its model under concurrent runs."""
