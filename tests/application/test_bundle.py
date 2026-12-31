@@ -733,3 +733,24 @@ def test_given_a_backlog_limit_when_bundled_then_every_issue_of_the_bundle_count
     jobs.pop()()
     f.manager.tick()
     assert f.claim(3).state.holds
+
+
+def test_given_a_backlog_limit_when_issues_are_shipped_apart_then_each_counts_until_merged(
+    tmp_path: Path,
+) -> None:
+    # F2.9 with F4.10: 2 has its own pull request and waits for a worker to see it through.
+    f = BundleFixture(tmp_path)
+    jobs: list[Callable[[], None]] = []
+    f.manager.spawn = jobs.append
+    f.watch.backlog = BacklogFilter(limit=2)
+    f.apart(i1="a", i2="b")
+    backlog(f, *(old(n) for n in range(1, 5)))
+    f.manager.tick()
+    jobs.pop()()
+    assert f.host.closed == [1] and f.claim(2).step == "shipped"
+    f.manager.tick()
+    assert 4 not in f.manager._pending[f.watch.name] and 4 not in f.host.worker_label
+    while jobs:
+        jobs.pop()()
+        f.later()
+    assert sorted(f.host.closed) == [1, 2, 3, 4]
