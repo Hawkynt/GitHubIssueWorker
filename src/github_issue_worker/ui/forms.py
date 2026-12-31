@@ -23,6 +23,9 @@ FieldKind = Literal["bool", "number", "text", "duration", "choice", "list", "sec
 SECRETS = frozenset({"ui.token"})
 ACRONYMS = {"Ci": "CI", "ci": "CI", "usd": "USD", "gb": "GB"}
 
+LABELS = {"bundle.max": "Issues per run", "defaults.bundle.max": "Issues per run"}
+"""Fields whose key says too little without its section."""
+
 HELP: dict[str, str] = {
     "manager.name": "Shown in logs, in the fleet view and in claims. Default: the host name.",
     "manager.tags": "Capabilities of this machine, matched against needs:<tag> issue labels.",
@@ -92,6 +95,7 @@ HELP: dict[str, str] = {
     "defaults.forbiddenWords": "Words commit messages must not contain, as regular expressions.",
     "defaults.maxProseLines": "Body lines a commit may have besides + - * # ! change lines.",
     "defaults.splitIssues": "Let a large issue with independent parts become parallel sub-issues.",
+    "defaults.bundle.max": "Issues one run may work together when they fit. 1: each on its own.",
 }
 
 
@@ -157,7 +161,7 @@ def fields_of(
             kind, choices = "env", ()
         else:
             kind, choices = "text", ()
-        found.append(FormField(path, _label(alias), kind, choices, optional))
+        found.append(FormField(path, LABELS.get(path) or _label(alias), kind, choices, optional))
     return found
 
 

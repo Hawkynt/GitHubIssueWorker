@@ -1298,3 +1298,21 @@ def test_the_merge_train_is_chosen_by_name_or_by_its_workflow(
     host = FakeHost(train=has_train)
     allowed = ("merge", "squash") if wanted == "rebase" else ("squash",)
     assert merge_method(wanted, allowed, host) == expected
+
+
+def test_bundles_are_off_by_default_and_a_repository_may_have_its_own_size() -> None:
+    config = parse(
+        json.dumps(
+            {
+                "defaults": {"bundle": {"max": 3}},
+                "repositories": [
+                    {"repository": "o/a"},
+                    {"repository": "o/b", "bundle": {"max": 1}},
+                    {"repository": "o/c", "bundle": {}},
+                ],
+            }
+        )
+    )
+    assert [repository_run(config, r).max_bundle for r in config.repositories] == [3, 1, 3]
+    plain = parse('{"repositories": [{"repository": "o/a"}]}')
+    assert repository_run(plain, plain.repositories[0]).max_bundle == 1

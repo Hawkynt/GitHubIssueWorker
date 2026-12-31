@@ -117,6 +117,7 @@ class RepositoryRun:
     max_prose_lines: int = 2
     split_issues: bool = True
     create_missing_labels: bool = False
+    max_bundle: int = 1
 
     @property
     def merge_train(self) -> bool:
@@ -148,6 +149,7 @@ def repository_run(config: Configuration, repository: RepositorySettings) -> Rep
         max_prose_lines=int(pick("max_prose_lines")),  # type: ignore[call-overload]
         split_issues=bool(pick("split_issues")),
         create_missing_labels=bool(pick("create_missing_labels")),
+        max_bundle=repository.bundle.max or defaults.bundle.max,
     )
 
 
@@ -390,6 +392,7 @@ class Runtime:
                 backlog=backlog_filter(self.config, settings),
                 settings=run,
                 merge_train=run.merge_train,
+                max_bundle=run.max_bundle,
                 base_branch=run.base_branch,
                 max_active_issues_per_repository=(
                     settings.max_active_issues_per_repository
@@ -706,6 +709,7 @@ class Runtime:
                 run = repository_run(config, settings)
                 watch.settings = run
                 watch.merge_train, watch.base_branch = run.merge_train, run.base_branch
+                watch.max_bundle = run.max_bundle
                 watch.mode = settings.mode or config.defaults.mode
                 watch.issues = _switch(settings.issues, config.defaults.issues)
                 watch.process_backlog = _switch(

@@ -236,6 +236,16 @@ MergeMethod = Literal["squash", "merge", "rebase", "train", "auto"]
 else it squashes (F7.9)."""
 
 
+class BundleSettings(_Settings):
+    """Several issues that fit together are worked in one run (F4.8)."""
+
+    max: int = Field(default=1, ge=1)
+
+
+class BundleOverride(_Settings):
+    max: int | None = Field(default=None, ge=1)
+
+
 class DefaultsSettings(_Settings):
     issues: bool = True
     """Work the repository's issues (F16.1)."""
@@ -261,6 +271,7 @@ class DefaultsSettings(_Settings):
     forbidden_words: list[str] = Field(default_factory=lambda: list(DEFAULT_FORBIDDEN_WORDS))
     max_prose_lines: int = Field(default=2, ge=0)
     split_issues: bool = True
+    bundle: BundleSettings = Field(default_factory=BundleSettings)
 
 
 class RepositorySettings(_Settings):
@@ -287,6 +298,7 @@ class RepositorySettings(_Settings):
     forbidden_words: list[str] | None = None
     max_prose_lines: int | None = Field(default=None, ge=0)
     split_issues: bool | None = None
+    bundle: BundleOverride = Field(default_factory=BundleOverride)
 
 
 class Configuration(_Settings):

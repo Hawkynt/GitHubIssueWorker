@@ -573,6 +573,9 @@ def _release(config: Configuration, args: argparse.Namespace, home: Path) -> int
     if stored is None or not stored.claim.state.holds:
         print(f"{repository}#{number} holds no claim")
         return 0
+    if stored.claim.leader is not None:
+        print(f"worked with {repository}#{stored.claim.leader}; release that one", file=sys.stderr)
+        return 1
     if stored.claim.holder.manager != runtime.manager_id and not args.force:
         print(
             f"claimed by {stored.claim.holder}; use --force to release another manager's claim",
@@ -585,8 +588,8 @@ def _release(config: Configuration, args: argparse.Namespace, home: Path) -> int
 
 
 def _work(config: Configuration, args: argparse.Namespace, home: Path) -> int:
-    from github_issue_worker.application.manager import branch_name
     from github_issue_worker.domain.claim import Holder
+    from github_issue_worker.domain.issue import branch_name
     from github_issue_worker.domain.work import RunKind
     from github_issue_worker.wiring import build_runtime
 
@@ -601,6 +604,9 @@ def _work(config: Configuration, args: argparse.Namespace, home: Path) -> int:
     slot = min(slots, key=lambda s: s.priority)
     issue = watch.host.issue(number)
     stored = watch.store.read(number)
+    if stored is not None and stored.claim.leader is not None:
+        print(f"worked with {repository}#{stored.claim.leader}; work that one", file=sys.stderr)
+        return 1
     branch = stored.claim.branch if stored else branch_name(issue)
     handle = watch.coordinator.claim(number, Holder(runtime.manager_id, slot.name), branch)
     if handle is None:

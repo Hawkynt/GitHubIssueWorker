@@ -24,6 +24,7 @@ OUTCOME_SCHEMA: dict[str, Any] = {
         "subIssues",
         "threads",
         "waitFor",
+        "bundle",
     ],
     "properties": {
         "outcome": {"type": "string", "enum": list(_KINDS)},
@@ -42,6 +43,21 @@ OUTCOME_SCHEMA: dict[str, Any] = {
                     "text": {"type": "string"},
                     "options": {"type": "array", "items": {"type": "string"}},
                     "recommendation": {"type": "string"},
+                },
+            },
+        },
+        "bundle": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["issue", "fits", "reason", "restatement", "labels"],
+                "properties": {
+                    "issue": {"type": "integer"},
+                    "fits": {"type": "boolean"},
+                    "reason": {"type": "string"},
+                    "restatement": {"type": "string"},
+                    "labels": {"type": "array", "items": {"type": "string"}},
                 },
             },
         },
@@ -107,6 +123,18 @@ class ThreadAnswer:
 
 
 @dataclass(frozen=True, slots=True)
+class BundleAnswer:
+    """Whether a candidate can be worked together with the issue of the run, and why (F4.8)."""
+
+    issue: int
+    fits: bool
+    reason: str = ""
+    restatement: str = ""
+    """The candidate in the agent's own words; without one it does not fit."""
+    labels: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Outcome:
     kind: OutcomeKind
     summary: str
@@ -122,6 +150,8 @@ class Outcome:
     """On a pull request, the answer to each unresolved review thread it was given (F16.8)."""
     wait_for: int | None = None
     """The open pull request a new issue has to wait for (F4.7); 0 in the file means none."""
+    bundle: tuple[BundleAnswer, ...] = ()
+    """What the understanding run says of the issues that may be worked with this one (F4.8)."""
 
     @staticmethod
     def parse(text: str) -> Outcome:
@@ -175,6 +205,20 @@ class Outcome:
         wait_for = data.get("waitFor") or 0
         if type(wait_for) is not int or wait_for < 0:
             raise OutcomeError("waitFor must be the number of a pull request, or 0")
+        bundle = []
+        for entry in data.get("bundle") or []:
+            number = entry.get("issue")
+            if type(number) is not int:
+                raise OutcomeError("every entry of bundle needs the number of its issue")
+            bundle.append(
+                BundleAnswer(
+                    issue=number,
+                    fits=entry.get("fits") is True,
+                    reason=str(entry.get("reason") or "").strip(),
+                    restatement=str(entry.get("restatement") or "").strip(),
+                    labels=tuple(str(label) for label in entry.get("labels") or []),
+                )
+            )
         return Outcome(
             kind=kind,
             summary=summary,
@@ -185,4 +229,5 @@ class Outcome:
             sub_issues=sub_issues,
             threads=threads,
             wait_for=wait_for or None,
+            bundle=tuple(bundle),
         )
