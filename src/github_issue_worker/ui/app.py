@@ -33,7 +33,13 @@ from github_issue_worker.configuration import (
     validate,
 )
 from github_issue_worker.ui import pages
-from github_issue_worker.ui.forms import FormField, apply_form, fields_of
+from github_issue_worker.ui.forms import (
+    REPOSITORY_FIELDS,
+    FormField,
+    apply_form,
+    areas_from,
+    fields_of,
+)
 from github_issue_worker.ui.model import ActionError, Backend
 from github_issue_worker.watch_list import is_covered, without
 
@@ -62,6 +68,14 @@ def _problems(error: ConfigurationError) -> tuple[list[str], frozenset[str]]:
 
 def _dump(config: BaseModel) -> dict[str, Any]:
     return config.model_dump(mode="json", by_alias=True, exclude_unset=True)
+
+
+def _prefer(data: dict[str, Any], old: str, new: str | None) -> None:
+    """The areas that prefer a worker follow it to its new name, or prefer none (F3.12)."""
+    for repository in data.get("repositories", []):
+        for area in repository.get("areas", []):
+            if area.get("worker") == old:
+                area["worker"] = new
 
 
 def create_app(backend: Backend) -> FastAPI:
@@ -248,8 +262,13 @@ def create_app(backend: Backend) -> FastAPI:
             repositories.append({"repository": name})
         position = config.repositories.index(own) if own else -1
         repositories[position] = apply_form(
-            repositories[position], pages.OVERRIDE_FIELDS, submitted, blank, own or blank
+            repositories[position], REPOSITORY_FIELDS, submitted, blank, own or blank
         )
+        areas = areas_from(submitted)
+        if areas is not None:
+            repositories[position].pop("areas", None)
+            if areas:
+                repositories[position]["areas"] = areas
         if own is None and repositories[-1] == {"repository": name}:
             repositories.pop()  # nothing overridden: the owner's entry goes on standing for it
         try:
@@ -466,6 +485,7 @@ def create_app(backend: Backend) -> FastAPI:
         data["workers"] = [
             worker_data(submitted) if w["name"] == name else w for w in data.get("workers", [])
         ]
+        _prefer(data, name, submitted.get("name", "").strip())
         try:
             proven(validate(data), submitted.get("name", name))
             save(data)
@@ -492,6 +512,7 @@ def create_app(backend: Backend) -> FastAPI:
     def remove_worker(name: str) -> RedirectResponse:
         data = _dump(backend.config())
         data["workers"] = [w for w in data.get("workers", []) if w["name"] != name]
+        _prefer(data, name, None)
         save(data)
         return back("/", f"Worker {name} removed; its issue goes back to the queue.")
 

@@ -28,6 +28,7 @@ from github_issue_worker.application.merge_train import (
     pull_of,
 )
 from github_issue_worker.application.poller import PollResult, PollState
+from github_issue_worker.domain.area import Area, areas_of
 from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.bundle import Bundle, candidates, may_join
 from github_issue_worker.domain.claim import (
@@ -197,6 +198,8 @@ class RepositoryWatch:
     """How many issues one run may work together (F4.8); 1: each on its own."""
     base_branch: str | None = None
     """The configured base; a pull request into it is not stacked, whatever was merged from it."""
+    areas: tuple[Area, ...] = ()
+    """Labels that bring a preferred worker, a limit and instructions of their own (F3.12)."""
 
     def require_access(self) -> None:
         """Stop a running job before its next outward write, keeping its checkpoint."""
@@ -331,6 +334,9 @@ class Manager:
     """What was claimed along with another issue in this pass; it waits no longer (F4.8)."""
     _full: set[str] = field(default_factory=set, init=False)
     """Repositories found at their limit of active issues in this pass."""
+    _full_areas: set[tuple[str, Area]] = field(default_factory=set, init=False)
+    """Areas found at their limit in this pass, so a long queue in one costs a single look at the
+    claims (F3.12)."""
     _open_counts: dict[str, int] = field(default_factory=dict, init=False)
     _counted: set[str] = field(default_factory=set, init=False)
     """Repositories whose open-issue count still holds: no issue changed since."""
@@ -427,6 +433,7 @@ class Manager:
         self._counted -= self._recount
         self._recount.clear()
         self._full.clear()
+        self._full_areas.clear()
         self._joined.clear()
         if self.order == "fewest-issues":
             self._start_waiting(watches)
@@ -497,7 +504,12 @@ class Manager:
             with self._lock:
                 now = self.clock.now()
                 free = {slot.name for slot in self._free(self.workers, now)}
-                able = [o for o in offers if any(slot.name in free for slot in o.eligible)]
+                able = [
+                    o
+                    for o in offers
+                    if any(slot.name in free for slot in o.eligible)
+                    and not self._in_full_area(o.watch, o.item.issue)
+                ]
                 if not able:
                     break
                 first = _by_urgency(able, now)[0]
@@ -1006,30 +1018,37 @@ class Manager:
             self._offer(watch, context, kind, repair, eligible, label=not at_train)
             return
 
+        if self._in_full_area(watch, issue):
+            self._hold_back(watch, number, label=not at_train)
+            return
+
         with self._lock:
             free = self._free(eligible, now)
             if not free or (self.order == "weight" and not self._turn(watch, free)):
                 self._wait(watch, number, eligible, label=not at_train)
                 return
-            if (
-                sum(
-                    1
-                    for number in watch.store.issues()
-                    if (stored := watch.store.read(number)) is not None
-                    and stored.claim.leader is None  # a bundle counts as one
-                    and not watch.coordinator.policy.may_claim(stored.claim, now)
-                )
-                >= watch.max_active_issues_per_repository
-            ):
+            active = [
+                held.claim
+                for other in watch.store.issues()
+                if (held := watch.store.read(other)) is not None
+                and not watch.coordinator.policy.may_claim(held.claim, now)
+            ]
+            # A bundle counts as one.
+            alone = sum(held.leader is None for held in active)
+            if alone >= watch.max_active_issues_per_repository:
                 self._full.add(watch.name)
-                self._pending[watch.name].add(number)
-                if not at_train:
-                    self._label(watch, number, "worker:queued")
+                self._hold_back(watch, number, label=not at_train)
+                return
+            areas = areas_of(watch.areas, issue.labels)
+            self._note_full_areas(watch, areas, active)
+            if self._in_full_area(watch, issue):
+                self._hold_back(watch, number, label=not at_train)
                 return
             if self.stopping():
                 return
-            by_priority = sorted(free, key=lambda candidate: candidate.priority)
-            slot = next((s for s in by_priority if self.reserve(s.account)), None)
+            preferred = {area.worker for area in areas}
+            by_preference = sorted(free, key=lambda one: (one.group not in preferred, one.priority))
+            slot = next((s for s in by_preference if self.reserve(s.account)), None)
             if slot is None:
                 self._wait(watch, number, eligible, label=not at_train)
                 return
@@ -1052,7 +1071,7 @@ class Manager:
                 )
             comments = new_input(context)
             if kind is RunKind.FIRST:
-                handle, said_there = self._gather(watch, slot, handle, context)
+                handle, said_there = self._gather(watch, slot, handle, context, active, free)
                 comments += said_there
             self.poll_states[watch.name] = replace(
                 self.poll_states.get(watch.name, PollState()), waiting_since=now
@@ -1060,10 +1079,17 @@ class Manager:
             self._start(watch, slot, handle, issue, comments, kind)
 
     def _gather(
-        self, watch: RepositoryWatch, slot: WorkerSlot, handle: ClaimHandle, context: WorkContext
+        self,
+        watch: RepositoryWatch,
+        slot: WorkerSlot,
+        handle: ClaimHandle,
+        context: WorkContext,
+        active: list[Claim],
+        free: list[WorkerSlot],
     ) -> tuple[ClaimHandle, tuple[Comment, ...]]:
         """Claim further queued issues for a run that starts on a new one (F4.8), and return what
-        was said on them. Whether they fit is for the understanding run to say."""
+        was said on them. Whether they fit is for the understanding run to say. ``active`` are the
+        claims that were live before this run, ``free`` the workers it could have gone to."""
         leader = context.issue
         if watch.max_bundle < 2 or not may_join(leader):
             return handle, ()
@@ -1071,12 +1097,20 @@ class Manager:
         known = [self._known.get((watch.name, n)) for n in self._in_turn(watch, queued)]
         joined: list[int] = []
         said: list[Comment] = []
+        entered = set(areas_of(watch.areas, leader.labels))
         try:
             for issue in candidates(leader, [item for item in known if item is not None]):
                 if len(joined) + 1 >= watch.max_bundle:
                     break
                 number = issue.number
                 if not self._serves(slot, issue) or watch.store.read(number) is not None:
+                    continue
+                areas = areas_of(watch.areas, issue.labels)
+                if self._preferred_elsewhere(slot, issue, areas, free):
+                    continue
+                further = [area for area in areas if area not in entered]
+                self._note_full_areas(watch, further, active)
+                if any((watch.name, area) in self._full_areas for area in further):
                     continue
                 comments = tuple(watch.host.comments(number))
                 there = replace(
@@ -1095,6 +1129,7 @@ class Manager:
                 if taken is None:
                     continue  # another manager was faster
                 joined.append(number)
+                entered.update(areas)
                 self._joined.add((watch.name, number))
                 said += new_input(there)
                 # Looked at once more, should the leader's claim not get to name it.
@@ -1107,6 +1142,15 @@ class Manager:
             listed = ", ".join(f"#{number}" for number in joined)
             log.info("%s#%d: may be worked with %s", watch.name, leader.number, listed)
         return handle, tuple(said)
+
+    def _preferred_elsewhere(
+        self, slot: WorkerSlot, issue: Issue, areas: Iterable[Area], free: list[WorkerSlot]
+    ) -> bool:
+        """Whether a free worker other than ``slot`` is the one the issue's areas prefer."""
+        preferred = {area.worker for area in areas}
+        return slot.group not in preferred and any(
+            other.group in preferred and self._serves(other, issue) for other in free
+        )
 
     def _consider_companion(
         self, watch: RepositoryWatch, handle: ClaimHandle, context: WorkContext
@@ -1147,6 +1191,42 @@ class Manager:
         watch.coordinator.set_bundle(handle, bundle.without(bundle.issues))
         for companion in found.values():
             self._queue_alone(watch, companion)
+
+    def _hold_back(self, watch: RepositoryWatch, number: int, label: bool) -> None:
+        """Queue an issue that a limit keeps from starting; it competes for no worker."""
+        self._pending[watch.name].add(number)
+        if label:
+            self._label(watch, number, "worker:queued")
+
+    def _in_full_area(self, watch: RepositoryWatch, issue: Issue) -> bool:
+        return any(
+            (watch.name, area) in self._full_areas for area in areas_of(watch.areas, issue.labels)
+        )
+
+    def _note_full_areas(
+        self, watch: RepositoryWatch, areas: Iterable[Area], active: list[Claim]
+    ) -> None:
+        """Remember which of ``areas`` have their limit of ``active`` claims (F3.12). A bundle
+        counts once in every area one of its issues belongs to."""
+        for area in areas:
+            if area.max_active_issues is None:
+                continue
+            held = {
+                claim.leader or claim.issue
+                for claim in active
+                if area.has(self._labels_of(watch, claim.issue))
+            }
+            if len(held) >= area.max_active_issues:
+                self._full_areas.add((watch.name, area))
+
+    def _labels_of(self, watch: RepositoryWatch, number: int) -> frozenset[str]:
+        """The labels of a claimed issue; none when it was deleted or moved away since."""
+        try:
+            return self._issue(watch, number).labels
+        except GitHubError as error:
+            if error.status in (404, 410):
+                return frozenset()
+            raise
 
     def _offer(
         self,

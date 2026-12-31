@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from html import escape
 from typing import Any, Literal
@@ -48,7 +48,18 @@ from github_issue_worker.ui.charts import (
     stacked_columns,
     timeline,
 )
-from github_issue_worker.ui.forms import HELP, FormField, display, fields_of, is_set, value_at
+from github_issue_worker.ui.forms import (
+    AREA_FIELDS,
+    BLANK_AREA,
+    HELP,
+    REPOSITORY_FIELDS,
+    FormField,
+    area_name,
+    display,
+    fields_of,
+    is_set,
+    value_at,
+)
 from github_issue_worker.ui.hue_wheel import LABELS, hue_wheel
 from github_issue_worker.ui.model import (
     LOG_TAIL,
@@ -1715,10 +1726,9 @@ def cockpit_page(
 # --- repositories --------------------------------------------------------------------------------
 
 
-OVERRIDE_FIELDS = fields_of(RepositoryOverrides)
 OWNER_FIELDS = [
     *(f for f in fields_of(OwnerSettings) if f.path == "except"),
-    *OVERRIDE_FIELDS,
+    *REPOSITORY_FIELDS,
 ]
 
 
@@ -1790,6 +1800,7 @@ def repositories_page(
                 _override_form(
                     own or RepositorySettings(repository=repository.name),
                     config.defaults,
+                    [w.name for w in config.workers],
                     inherited if is_covered(config, repository.name) else None,
                 ),
                 repository.name,
@@ -1840,6 +1851,32 @@ def _override_inputs(
     )
 
 
+def _area_rows(repository: RepositorySettings, workers: Iterable[str]) -> str:
+    """One group of fields per area and an empty one for the next (F3.12)."""
+    groups = []
+    for index, area in enumerate([*repository.areas, BLANK_AREA]):
+        inputs = "".join(
+            _input(
+                replace(
+                    field,
+                    path=area_name(index, field.path),
+                    kind="choice" if field.path == "worker" else field.kind,
+                    choices=tuple(workers) if field.path == "worker" else field.choices,
+                ),
+                display(value_at(area, field.path)),
+                placeholder="none" if field.path == "worker" else "",
+                help_text=HELP[f"areas.{field.path}"],
+            )
+            for field in AREA_FIELDS
+        )
+        if area.label:
+            name = area_name(index, "remove")
+            inputs += f'<p><label><input type=checkbox name="{name}" value=true> Remove</label></p>'
+        title = f"Area {area.label}" if area.label else "New area"
+        groups.append(f"<fieldset><legend>{e(title)}</legend>{inputs}</fieldset>")
+    return "".join(groups)
+
+
 def _owner_panel(
     entry: OwnerSettings, config: Configuration, watched: Iterable[RepositoryView]
 ) -> str:
@@ -1866,14 +1903,16 @@ def _owner_panel(
 def _override_form(
     repository: RepositorySettings,
     defaults: DefaultsSettings,
+    workers: Iterable[str],
     inherited: RepositorySettings | None = None,
 ) -> str:
-    inputs = _override_inputs(OVERRIDE_FIELDS, repository, defaults, inherited)
+    inputs = _override_inputs(REPOSITORY_FIELDS, repository, defaults, inherited)
     source = "its owner's settings, then the defaults" if inherited else "the defaults"
     return (
         f'<details><summary>Overrides</summary><form method=post action="/repositories/save">'
         f'<input type=hidden name="repository" value="{e(repository.repository)}">'
         f"<p class=quiet>Empty fields use {source} from Settings.</p>{inputs}"
+        f"{_area_rows(repository, workers)}"
         "<button class=primary>Save overrides</button></form></details>"
     )
 
@@ -2009,6 +2048,7 @@ def _input(
     source: str = "",
     error: bool = False,
     saved: str | None = None,
+    help_text: str | None = None,
 ) -> str:
     name = e(field.path)
     ident = _ident(field)
@@ -2032,6 +2072,8 @@ def _input(
         )
     elif field.kind == "env":
         control = f'<textarea id="{ident}" name="{name}" rows=3 cols=34 placeholder="NAME=value"{hint}>{e(value)}</textarea>'
+    elif field.kind == "lines":
+        control = f'<textarea id="{ident}" name="{name}" rows=4 cols=34{hint}>{e(value)}</textarea>'
     elif field.kind == "secret":
         state = "set; leave empty to keep" if value else "not set"
         control = f'<input type=password id="{ident}" name="{name}" placeholder="{state}" autocomplete=off{hint}>'
@@ -2042,7 +2084,8 @@ def _input(
             f'<input type={kind}{step} id="{ident}" name="{name}" value="{e(value)}" '
             f'placeholder="{e(placeholder)}" size=30{hint}>'
         )
-    help_text = HELP.get(field.path, "")
+    if help_text is None:
+        help_text = HELP.get(field.path, "")
     note = f"<div class=source>{e(source)}</div>" if source else ""
     return (
         f'<div class="field{" error" if error else ""}"><label for="{ident}">{e(field.label)}</label>'

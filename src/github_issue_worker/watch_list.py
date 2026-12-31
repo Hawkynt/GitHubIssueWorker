@@ -57,6 +57,8 @@ def settings_for(config: Configuration, repository: str) -> RepositorySettings:
         value = _first_set(getattr(own, key, None), getattr(owner, key))
         if value is not None:
             values[key] = value
+    if own is not None and own.areas:
+        values["areas"] = own.areas  # an owner's entry has none
     return RepositorySettings(repository=own.repository if own else repository, **values)
 
 

@@ -68,6 +68,16 @@ def test_given_a_bundle_size_on_an_owner_when_expanded_then_only_an_own_size_goe
     assert [settings.bundle.max for settings in found] == [3, 1, 3]
 
 
+def test_given_a_covered_repository_with_areas_when_expanded_then_it_keeps_them() -> None:
+    given = config(
+        {"owner": "Hawkynt", "mode": "labeled"},
+        {"repository": "Hawkynt/a", "areas": [{"label": "area:ui", "instructions": "Hi."}]},
+    )
+    own, other, *_ = watch_list(given, WRITABLE)
+    assert [(area.label, area.instructions) for area in own.areas] == [("area:ui", "Hi.")]
+    assert (own.mode, other.areas) == ("labeled", [])
+
+
 def test_given_an_excepted_repository_with_its_own_entry_then_the_owners_keys_do_not_apply() -> (
     None
 ):
@@ -110,6 +120,8 @@ def test_an_owner_entry_survives_the_file() -> None:
         ([{"mode": "all"}], "repositories[0].repository"),
         ([{"repository": "o/r", "except": []}], "repositories[0].except"),
         ([{"owner": "o"}, {"owner": "O"}], "repositories[1].owner"),
+        ([{"owner": "o", "areas": [{"label": "x"}]}], "repositories[0].areas"),
+        ([{"owner": "o"}, {"repository": "o/r", "areas": [{}]}], "repositories[1].areas[0].label"),
     ],
 )
 def test_an_invalid_entry_is_reported_with_its_path(entries: list[object], path: str) -> None:

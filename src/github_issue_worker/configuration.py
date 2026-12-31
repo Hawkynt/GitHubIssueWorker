@@ -281,6 +281,18 @@ class DefaultsSettings(_Settings):
     bundle: BundleSettings = Field(default_factory=BundleSettings)
 
 
+class AreaSettings(_Settings):
+    """A part of a repository whose issues are treated in their own way (F3.12)."""
+
+    label: str = Field(min_length=1)
+    """Issues and pull requests with this label belong to the area."""
+    paths: list[str] = Field(default_factory=list)
+    worker: str | None = None
+    """The worker preferred for the area."""
+    instructions: str | None = None
+    max_active_issues: int | None = Field(default=None, ge=1)
+
+
 class RepositoryOverrides(_Settings):
     """The keys of ``defaults`` an entry of ``repositories`` may override."""
 
@@ -308,9 +320,11 @@ class RepositoryOverrides(_Settings):
 
 
 class RepositorySettings(RepositoryOverrides):
-    """A watched repository. Every key but ``repository`` overrides the same key of ``defaults``."""
+    """A watched repository. Every key but ``repository`` and ``areas`` overrides the same key of
+    ``defaults``."""
 
     repository: RepositoryName
+    areas: list[AreaSettings] = Field(default_factory=list)
 
 
 class OwnerSettings(RepositoryOverrides):
@@ -471,6 +485,22 @@ def _semantic_problems(config: Configuration) -> list[Problem]:
                     )
                 )
             owners.add(entry.owner.casefold())
+
+    for index, repository in enumerate(config.repositories):
+        if not isinstance(repository, RepositorySettings):
+            continue
+        labels: set[str] = set()
+        for number, area in enumerate(repository.areas):
+            at = f"repositories[{index}].areas[{number}]"
+            if area.label.casefold() in labels:
+                problems.append(
+                    Problem(path=f"{at}.label", message=f"duplicate area label {area.label!r}")
+                )
+            labels.add(area.label.casefold())
+            if area.worker is not None and area.worker not in seen:
+                problems.append(
+                    Problem(path=f"{at}.worker", message=f"no worker {area.worker!r} in workers")
+                )
 
     if not _is_loopback(config.ui.bind) and not config.ui.token:
         problems.append(Problem(path="ui.token", message="a non-loopback ui.bind requires a token"))
