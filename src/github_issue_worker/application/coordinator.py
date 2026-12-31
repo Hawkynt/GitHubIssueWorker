@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
+from github_issue_worker.domain.bundle import Bundle
 from github_issue_worker.domain.claim import (
     Claim,
     ClaimPolicy,
@@ -60,6 +61,57 @@ class Coordinator:
             return ClaimHandle(self.store.replace(current.version, taken), taken)
         except ClaimConflict:
             return None
+
+    def join(
+        self, issue: int, leader: int, holder: Holder, branch: str, model: str = ""
+    ) -> ClaimHandle | None:
+        """Claim an issue nobody has started on for the bundle ``leader`` leads, or None when it
+        has a claim already or another claimant won (F4.8)."""
+        self.before_write()
+        if self.store.read(issue) is not None:
+            return None
+        fresh = self.policy.new_claim(
+            issue=issue, holder=holder, now=self.clock.now(), branch=branch, model=model
+        ).replace(bundle=Bundle(leader), step=f"with #{leader}")
+        try:
+            self.before_write()
+            return ClaimHandle(self.store.create(fresh), fresh)
+        except ClaimConflict:
+            return None
+
+    def companions(self, leader: Claim) -> dict[int, ClaimHandle]:
+        """The claims of the issues worked with ``leader``'s. One that names another leader, or
+        none, was let go already."""
+        found = {}
+        for number in leader.companions:
+            stored = self.store.read(number)
+            if stored is not None and stored.claim.leader == leader.issue:
+                found[number] = ClaimHandle(stored.version, stored.claim)
+        return found
+
+    def is_done(self, issue: int) -> bool:
+        stored = self.store.read(issue)
+        return stored is not None and stored.claim.state is ClaimState.DONE
+
+    def follow(self, handle: ClaimHandle, leader: Claim) -> ClaimHandle:
+        """Give a companion's claim to whoever holds its leader's. The leader's claim is the lock
+        of the whole bundle, so this one's own lease does not matter."""
+        claim = handle.claim
+        if claim.state is ClaimState.WORKING and claim.holder == leader.holder:
+            return handle
+        moved = self.policy.taken_over(claim, leader.holder, self.clock.now(), model=leader.model)
+        return self._write(handle, moved.replace(step=f"with #{leader.issue}"))
+
+    def leave(self, handle: ClaimHandle, step: str) -> ClaimHandle:
+        """Release a companion that is no longer worked with its leader."""
+        return self.release(
+            ClaimHandle(handle.version, handle.claim.replace(bundle=None)), step=step
+        )
+
+    def set_bundle(self, handle: ClaimHandle, bundle: Bundle | None) -> ClaimHandle:
+        if handle.claim.bundle == bundle:
+            return handle
+        return self._write(handle, handle.claim.replace(bundle=bundle))
 
     def give_up(self, issue: int) -> Claim | None:
         """Release a stalled claim at ``failed`` instead of taking it over once more (F11.12).
@@ -247,6 +299,7 @@ class Coordinator:
             wait_for=wait_for,
             consumed_through=through,
             takeovers=0,
+            bundle=None if state is ClaimState.DONE else claim.bundle,
         )
         return self._write(handle, finished)
 

@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from github_issue_worker.domain.bundle import Bundle
 from github_issue_worker.domain.claim import (
     Claim,
     ClaimPolicy,
@@ -325,3 +326,15 @@ def test_given_a_claim_written_before_heads_were_recorded_when_read_then_the_hea
     data = policy.new_claim(7, Holder("m", "w"), T0, "b").to_json()
     data["consumedThrough"] = {"comment": 5, "review": None}
     assert Claim.from_json(data).consumed_through.head is None
+
+
+def test_a_claim_says_which_bundle_it_belongs_to_and_an_old_one_says_nothing() -> None:
+    claim = POLICY.new_claim(43, Holder("m", "w"), T0, "issue/43")
+    assert "bundle" not in claim.to_json() and claim.leader is None and claim.companions == ()
+    companion = claim.replace(bundle=Bundle(42))
+    assert companion.to_json()["bundle"] == {"id": 42}
+    assert companion.leader == 42 and companion.companions == ()
+    leader = claim.replace(bundle=Bundle(43, (44, 45), agreed=True))
+    assert leader.leader is None and leader.companions == (44, 45)
+    for one in (claim, companion, leader):
+        assert Claim.from_json(one.to_json()) == one

@@ -149,3 +149,17 @@ def test_a_wait_names_a_pull_request_and_zero_is_no_wait(value: str, expected: i
 def test_a_wait_for_something_else_than_a_number_is_rejected(value: str) -> None:
     with pytest.raises(OutcomeError):
         Outcome.parse(f'{{"outcome": "done", "summary": "x", "waitFor": {value}}}')
+
+
+def test_the_answers_about_a_bundle_parse_and_only_a_plain_yes_fits() -> None:
+    entries = [
+        {"issue": 43, "fits": True, "reason": "same file", "restatement": "R", "labels": ["bug"]},
+        {"issue": 44, "fits": "maybe"},
+    ]
+    parsed = Outcome.parse(json.dumps({"outcome": "done", "summary": "ok", "bundle": entries}))
+    assert [(a.issue, a.fits, a.restatement, a.labels) for a in parsed.bundle] == [
+        (43, True, "R", ("bug",)),
+        (44, False, "", ()),
+    ]
+    with pytest.raises(OutcomeError, match="number of its issue"):
+        Outcome.parse(json.dumps({"outcome": "done", "summary": "ok", "bundle": [{"fits": True}]}))
