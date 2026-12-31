@@ -79,6 +79,7 @@ from github_issue_worker.ports.agents import (
     ObservableAgent,
     RunObservation,
     RunReport,
+    TokenUsage,
 )
 from github_issue_worker.ports.claims import ClaimStore
 from github_issue_worker.ports.github import GhUnavailable, GitHubError
@@ -236,8 +237,10 @@ def execute(
     log: Path | None = None,
     name: str | None = None,
     on_observation: Callable[[RunObservation], None] | None = None,
+    on_usage: Callable[[TokenUsage], None] | None = None,
 ) -> RunReport:
-    """One agent run. Its output streams to ``log``; ``name`` lets the UI stop it (F14.4)."""
+    """One agent run. Its output streams to ``log``; ``name`` lets the UI stop it (F14.4).
+    ``on_usage`` is told what the run used, also when it was stopped."""
     report: RunReport | None = None
     stderr = ""
     observed_run = run
@@ -285,6 +288,8 @@ def execute(
         stderr = result.stderr
         # Read reported usage even on timeout or stop, before deciding the workflow's outcome.
         report = adapter.report(run, result.exit_code, result.stdout, result.stderr)
+        if on_usage is not None and report.usage is not None:
+            on_usage(report.usage)
         models.extend(model for model in report.models if model not in models)
         report = replace(report, models=tuple(models), worked=worked or report.did_work)
         if result.killed:
@@ -519,6 +524,7 @@ class Runtime:
                     log=self._new_log(slot, watch.name, issue.number),
                     name=slot.name,
                     on_observation=lambda observation: self._observe_signal(slot, observation),
+                    on_usage=lambda usage: self._add_cost(slot, usage),
                 ),
             ),
             verify=Verifier(
@@ -577,6 +583,11 @@ class Runtime:
             ),
         )
         return report
+
+    def _add_cost(self, slot: WorkerSlot, usage: TokenUsage) -> None:
+        """An issue's run is several agent runs, each with a cost of its own."""
+        if usage.cost_usd is not None:
+            slot.cost_usd = (slot.cost_usd or 0.0) + usage.cost_usd
 
     def _observe_signal(self, slot: WorkerSlot, observation: RunObservation) -> None:
         slot.worked = slot.worked is True or observation.worked
@@ -925,9 +936,14 @@ class Runtime:
                     record.finished,
                     active=record.active,
                     models=record.models,
+                    issues=record.issues,
+                    cost_usd=record.cost_usd,
                 ),
             )
         for issue, runs in entries.items():
+            stored = watch.store.read(issue) if busy else None
+            if stored is not None and stored.claim.leader in busy:
+                continue  # a write would take the claim from the run that works the bundle
             watch.coordinator.record_runs(issue, tuple(runs))
 
     @property

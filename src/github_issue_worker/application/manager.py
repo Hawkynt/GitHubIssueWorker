@@ -156,6 +156,8 @@ class WorkerSlot:
     worked: bool | None = None
     """Actual activity in this issue run; False while an observable invocation is only probing."""
     models: list[str] = field(default_factory=list)
+    cost_usd: float | None = None
+    """What the agent said the current run cost so far."""
     auth_error: str | None = None
     """An installation needing sign-in keeps its issues and takes no new work."""
     login_ends: datetime | None = None
@@ -666,7 +668,9 @@ class Manager:
 
         busy = pending | own
         if watch.backlog.limit is not None:
-            for number in own:  # a bundle's other issues are in work as well (F4.8)
+            # A bundle's other issues are in work as well (F4.8), also while the next of them waits
+            # for a worker to lead the rest (F4.9).
+            for number in own | (taken & pending):
                 stored = watch.store.read(number)
                 busy.update(stored.claim.companions if stored else ())
         taken |= waiting & busy
@@ -1091,7 +1095,7 @@ class Manager:
         was said on them. Whether they fit is for the understanding run to say. ``active`` are the
         claims that were live before this run, ``free`` the workers it could have gone to."""
         leader = context.issue
-        if watch.max_bundle < 2 or not may_join(leader):
+        if watch.max_bundle < 2 or not may_join(leader) or handle.claim.bundle is not None:
             return handle, ()
         queued = self._pending.get(watch.name, set()) | set(self._turns.get(watch.name, ()))
         known = [self._known.get((watch.name, n)) for n in self._in_turn(watch, queued)]
@@ -1343,7 +1347,7 @@ class Manager:
         try:
             handle = watch.coordinator.move(handle, holder)
             if pull.merged:
-                run = finish(
+                merges = finish(
                     watch.host,
                     watch.coordinator,
                     self.clock,
@@ -1352,8 +1356,9 @@ class Manager:
                     pull,
                     lambda: self.clean(watch, number, handle.claim.branch),
                 )
-                if run is not None and run.manager == self.manager_id:
-                    self._remember(watch, number, run)
+                for merged, run in merges.items():
+                    if run.manager == self.manager_id:
+                        self._remember(watch, merged, run)
                 log.info("%s#%d: merged by the merge train: %s", watch.name, number, pull.url)
                 return
             if issue.state == "open" and not issue.is_pull_request:
@@ -1370,7 +1375,8 @@ class Manager:
             log.info("%s#%d: another manager finishes it", watch.name, number)
 
     def _remember(self, watch: RepositoryWatch, number: int, run: RunEntry) -> None:
-        """The local history gets the merge too; its line replaces the run's earlier one."""
+        """Put a run into the local history; a later line for the same run, with the merge the
+        train made, replaces the earlier one."""
         if self.on_finished is None:
             return
         self.on_finished(
@@ -1388,6 +1394,8 @@ class Manager:
                 manager=run.manager,
                 active=run.active,
                 models=run.models,
+                issues=run.issues,
+                cost_usd=run.cost_usd,
             )
         )
 
@@ -1629,6 +1637,7 @@ class Manager:
         slot.busy = True
         slot.worked = None
         slot.models.clear()
+        slot.cost_usd = None
         slot.current = (watch.name, issue.number)
         slot.issue_title = issue.title
         slot.started_at = self.clock.now()
@@ -1667,7 +1676,13 @@ class Manager:
             finally:
                 try:
                     self._record(
-                        watch, slot, issue, kind, "crashed" if crashed else verdict.kind, started
+                        watch,
+                        slot,
+                        issue,
+                        kind,
+                        "crashed" if crashed else verdict.kind,
+                        started,
+                        self._agreed(watch, issue.number) if crashed else verdict.companions,
                     )
                 finally:
                     # A worker stays occupied through its last outward write. Otherwise a
@@ -1716,6 +1731,16 @@ class Manager:
 
         self.spawn(job)
 
+    def _agreed(self, watch: RepositoryWatch, number: int) -> tuple[int, ...]:
+        """The other issues a crashed run worked: only the claim still knows them."""
+        try:
+            stored = watch.store.read(number)
+        except Exception:
+            log.exception("%s#%d: its bundle could not be read", watch.name, number)
+            return ()
+        bundle = stored.claim.bundle if stored else None
+        return bundle.issues if bundle is not None and bundle.agreed else ()
+
     def _record(
         self,
         watch: RepositoryWatch,
@@ -1724,61 +1749,43 @@ class Manager:
         kind: RunKind,
         verdict: str,
         started: datetime,
+        companions: tuple[int, ...] = (),
     ) -> None:
+        """Keep a finished run, for every issue it worked (F4.11)."""
         if verdict not in ("merged", HANDED_OVER) and (
             slot.worked is False
             or (verdict in ("paused", "auth-blocked") and slot.worked is not True)
         ):
             return  # A quota-only probe keeps its transcript, not a work-history entry.
-        model = _model_of(slot) or "unknown model"
-        models = tuple(dict.fromkeys(display_model(name) for name in slot.models))
-        finished = self.clock.now()
-        try:
-            # In the claim, so every manager of the fleet counts the run the same way.
-            watch.require_access()
-            watch.coordinator.record_run(
-                issue.number,
-                RunEntry(
-                    self.manager_id,
-                    slot.name,
-                    slot.agent,
-                    model,
-                    kind.value,
-                    verdict,
-                    started,
-                    finished,
-                    active=True,
-                    models=models,
-                ),
-            )
-        except RepositorySuspended:
-            pass  # The local history is published after access returns.
-        except Exception:
-            log.exception(
-                "%s#%d: the run could not be recorded in its claim", watch.name, issue.number
-            )
-        if self.on_finished is None:
-            return
-        try:
-            self.on_finished(
-                RunRecord(
-                    repository=watch.name,
-                    issue=issue.number,
-                    worker=slot.name,
-                    agent=slot.agent,
-                    model=model,
-                    kind=kind.value,
-                    verdict=verdict,
-                    started=started,
-                    finished=finished,
-                    issue_started=started,
-                    manager=self.manager_id,
-                    active=True,
-                    models=models,
+        run = RunEntry(
+            self.manager_id,
+            slot.name,
+            slot.agent,
+            _model_of(slot) or "unknown model",
+            kind.value,
+            verdict,
+            started,
+            self.clock.now(),
+            active=True,
+            models=tuple(dict.fromkeys(display_model(name) for name in slot.models)),
+            issues=(issue.number, *companions) if companions else (),
+            cost_usd=slot.cost_usd,
+        )
+        for number in (issue.number, *companions):
+            try:
+                # In the claim, so every manager of the fleet counts the run the same way.
+                watch.require_access()
+                watch.coordinator.record_run(number, run)
+            except RepositorySuspended:
+                pass  # The local history is published after access returns.
+            except Exception:
+                log.exception(
+                    "%s#%d: the run could not be recorded in its claim", watch.name, number
                 )
-            )
-        except Exception:
-            log.exception("%s#%d: the run could not be recorded", watch.name, issue.number)
+            try:
+                self._remember(watch, number, run)
+            except Exception:
+                log.exception("%s#%d: the run could not be recorded", watch.name, number)
 
     def _label(self, watch: RepositoryWatch, number: int, label: str) -> None:
         if self._labelled.get((watch.name, number)) != label:

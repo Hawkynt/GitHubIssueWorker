@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import stat
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1335,3 +1336,39 @@ def test_bundles_are_off_by_default_and_a_repository_may_have_its_own_size() -> 
     assert [repository_run(config, r).max_bundle for r in config.repositories] == [3, 1, 3]
     plain = parse('{"repositories": [{"repository": "o/a"}]}')
     assert repository_run(plain, plain.repositories[0]).max_bundle == 1
+
+
+def test_a_bundles_run_is_published_with_its_issues_but_not_while_the_bundle_is_worked(
+    tmp_path: Path,
+) -> None:
+    from github_issue_worker.application.history import RunRecord
+
+    clock = FakeClock(datetime(2026, 10, 30, tzinfo=UTC))
+    store = InMemoryClaimStore()
+    coordinator = Coordinator(store, clock, ClaimPolicy(timedelta(days=7), timedelta(days=1)))
+    holder = Holder("m", "claude")
+    assert coordinator.claim(1, holder, "issue/1-x") and coordinator.join(2, 1, holder, "issue/2")
+    watch = RepositoryWatch(name="o/a", host=FakeHost(), coordinator=coordinator, store=store)
+    runtime = Runtime(
+        config=parse("{}"),
+        home=tmp_path,
+        api=None,  # type: ignore[arg-type]
+        state=JsonStateStore(tmp_path / "state.json"),
+        manager_id="m",
+        workspace=FakeWorkspace(tmp_path),  # type: ignore[arg-type]
+        state_path=tmp_path / "state.json",
+    )
+    began = clock.now()
+    run = RunRecord("o/a", 2, "claude", "claude", "M", "first", "crashed", began, began, began)
+    runtime.history.append(replace(run, manager="m", issues=(1, 2), cost_usd=0.5))
+    slot = WorkerSlot("claude", "claude", "a", busy=True, current=("o/a", 1))
+    runtime.slots = [slot]
+    before = store.read(2)
+    runtime.publish_history(watch)
+    assert store.read(2) == before  # the run's handle on the claim stays good
+
+    slot.busy = False
+    runtime.publish_history(watch)
+    claim = store.current(2)
+    assert claim is not None
+    assert [(entry.issues, entry.cost_usd) for entry in claim.runs] == [((1, 2), 0.5)]

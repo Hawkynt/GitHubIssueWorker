@@ -4,6 +4,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from github_issue_worker.application.history import (
     HistoryStore,
     RunRecord,
@@ -13,6 +15,7 @@ from github_issue_worker.application.history import (
     daily_merged,
     kpis,
     model_ledger,
+    once_per_run,
     resolve_times,
     weekly_mix,
 )
@@ -243,3 +246,41 @@ def test_every_manager_computes_the_same_statistics_from_the_claims() -> None:
     on_laptop = merged_history(laptop_local, shared)
     assert on_desktop == on_laptop and len(on_desktop) == 2
     assert kpis(on_desktop, NOW) == kpis(on_laptop, NOW)
+
+
+def test_a_bundles_run_adds_its_merges_per_issue_and_its_time_and_cost_once(
+    tmp_path: Path,
+) -> None:
+    store = HistoryStore(tmp_path / "history.jsonl")
+    alone = replace(record(9, 1, minutes=10), cost_usd=0.5)
+    together = replace(record(1, 0, minutes=30), issues=(1, 2, 3), cost_usd=1.5)
+    for run in (alone, *(replace(together, issue=number) for number in together.issues)):
+        store.append(run)
+    runs = store.load()
+    assert runs[1] == together
+
+    assert kpis(runs, NOW).total == 4 and kpis(runs, NOW).today == 3
+    (row,) = model_ledger(runs)
+    assert (row.runs, row.merged, row.merge_share) == (2, 4, 1.0)
+    assert row.work_time == timedelta(minutes=40) and row.cost_usd == pytest.approx(2.0)
+    assert row.median_resolve == timedelta(minutes=30)  # no issue was merged any sooner
+    assert sum(weekly_mix(runs, NOW)[1][row.model]) == 2
+    assert sum(map(sum, activity(runs))) == 2
+    assert resolve_times(runs)[0].count == 4
+
+
+def test_the_ledger_gives_time_and_cost_to_the_final_model_and_keeps_an_unknown_cost_unknown() -> (
+    None
+):
+    switched = replace(
+        record(1, 1, minutes=30, model="Final"), models=("Initial", "Final"), cost_usd=0.0
+    )
+    rows = {row.model: row for row in model_ledger([switched, record(2, 0, model="Silent")])}
+    assert rows["Initial"].runs == 1 and rows["Initial"].work_time == timedelta()
+    assert rows["Final"].work_time == timedelta(minutes=30) and rows["Final"].cost_usd == 0
+    assert rows["Initial"].cost_usd is None and rows["Silent"].cost_usd is None
+
+
+def test_runs_that_started_in_the_same_second_without_a_bundle_stay_apart() -> None:
+    runs = [record(1, 0), record(2, 0)]
+    assert once_per_run(runs) == runs

@@ -1,4 +1,4 @@
-"""F4.8: several issues that fit together are worked in one run."""
+"""F4.8, F4.9: several issues that fit together are worked in one run, and one may leave it."""
 
 from __future__ import annotations
 
@@ -10,17 +10,27 @@ from pathlib import Path
 import pytest
 
 from github_issue_worker.application.coordinator import ClaimHandle
+from github_issue_worker.application.history import (
+    LedgerRow,
+    RunRecord,
+    fleet_records,
+    kpis,
+    merged_history,
+    model_ledger,
+)
 from github_issue_worker.application.issue_run import IssueRun, RunSettings, Verdict
 from github_issue_worker.application.manager import Manager, RepositoryWatch, WorkerSlot
 from github_issue_worker.application.repository_removal import release_repository
 from github_issue_worker.domain.backlog import BacklogFilter
 from github_issue_worker.domain.bundle import Bundle
-from github_issue_worker.domain.claim import Claim, ClaimState, Holder
+from github_issue_worker.domain.claim import Claim, ClaimState, Holder, RunEntry
 from github_issue_worker.domain.issue import Comment, Issue
 from github_issue_worker.domain.outcome import BundleAnswer, Outcome, Question
+from github_issue_worker.domain.run_limit import RunCutOff
 from github_issue_worker.domain.work import RunKind
 from github_issue_worker.ports.agents import AgentRun, RunReport, UsageLimit
 from github_issue_worker.ports.github import GitHubError
+from github_issue_worker.product import MARKER_PREFIX
 from tests.application.run_fakes import FakeWorkspace
 from tests.application.test_backlog import backlog, changed, old
 from tests.application.test_manager import ME, OWNER, Fixture, issue, slot
@@ -41,11 +51,23 @@ class BundleFixture(Fixture):
         self.watch.max_bundle = most
         self.watch.merge_train = method == "train"
         self.manager.run_issue = self.work
+        post = self.host.comment
+
+        def comment(on: int, body: str) -> None:
+            """What a manager posts is read again by the runs after it."""
+            post(on, body)
+            newest = max((said.id for said in self.host.issue_comments), default=0)
+            self.say(on, newest + 1, f"{body}\n\n{MARKER_PREFIX}by {ME} -->")
+
+        self.host.comment = comment  # type: ignore[method-assign]
         self.unfit: set[int] = set()
         self.understand: Callable[[RunReport], RunReport] = lambda report: report
         self.implement: Callable[[int], RunReport | None] = lambda number: None
+        self.unclear: set[int] = set()
+        """Candidates the understanding run has a question about."""
         self.prompts: list[tuple[int, str, str]] = []
         self.verified = 0
+        self.shortage = ""
 
     def commits(self, number: int, *issues: int) -> None:
         for item in issues:
@@ -57,7 +79,9 @@ class BundleFixture(Fixture):
         self.prompts.append((number, "understand" if first else "implement", run.prompt))
         if first:
             answers = tuple(
-                BundleAnswer(n, n not in self.unfit, f"reason {n}", f"Restated {n}.")
+                BundleAnswer(n, False, f"reason {n}", questions=(QUESTION,))
+                if n in self.unclear
+                else BundleAnswer(n, n not in self.unfit, f"reason {n}", f"Restated {n}.")
                 for n in claim.companions
             )
             return self.understand(
@@ -96,6 +120,7 @@ class BundleFixture(Fixture):
             sleep=lambda seconds: self.clock.advance(timedelta(seconds=seconds)),
             settings=RunSettings(worker=worker.name, merge_method=self.method, areas=watch.areas),
             trusted=lambda login: True,
+            disk_shortage=lambda: self.shortage,
         ).run(handle, item, comments, kind)
 
     def claim(self, number: int) -> Claim:
@@ -226,27 +251,258 @@ def test_a_question_before_the_work_frees_the_others(tmp_path: Path) -> None:
     assert sorted(f.host.closed) == [2, 3] and f.claim(1).step == "needs-input"
 
 
-def test_a_question_during_the_work_holds_the_bundle_until_one_of_them_is_answered(
+ASKS = RunReport("s", Outcome("needs-input", "Unclear.", questions=(QUESTION,)))
+
+
+def leaves(number: int, *questions: Question) -> RunReport:
+    """The run is done, but for one issue of the bundle."""
+    answer = BundleAnswer(number, False, "The format is unknown.", questions=questions)
+    return RunReport("s", Outcome("done", "ok", bundle=(answer,)))
+
+
+def take_out(f: BundleFixture, number: int, issue: int) -> None:
+    tree = f.workspace.trees[number]
+    tree[:] = [commit for commit in tree if f"(#{issue})" not in commit.message]
+
+
+def test_a_question_about_a_candidate_is_answered_and_worked_by_another_manager(
     tmp_path: Path,
 ) -> None:
     f = BundleFixture(tmp_path)
-    asks = RunReport("s", Outcome("needs-input", "Unclear.", questions=(QUESTION,)))
-    f.implement = lambda number: asks
+    f.unclear = {3}
+    seen: list[tuple[ClaimState, str, str | None]] = []
+
+    def look(number: int) -> None:
+        if number == 1:
+            seen.append((f.claim(3).state, f.claim(3).step, f.host.worker_label[3]))
+
+    f.implement = look
+    f.new_issues(*(issue(n, minutes=n) for n in (1, 2, 3)))
+    f.say(3, 5, "Mind the tabs.")
+    f.manager.tick()
+    f.later()
+    assert seen == [(ClaimState.RELEASED, "needs-input", "worker:needs-input")]
+    assert "**1. Which one?**" in f.told(3) and "- #3 waits for an answer" in f.told(1)
+    assert sorted(f.host.closed) == [1, 2] and f.runs_of("implement") == [1]
+    assert f.claim(3).bundle is None
+
+    f.manager = another_manager(f)
+    f.new_issues(f.host.issues[3])
+    f.manager.tick()
+    assert f.runs_of("implement") == [1]  # nobody answered yet
+    f.say(3, 50, "Take a.")
+    f.new_issues(f.host.issues[3])
+    f.later()
+    assert f.runs_of("implement") == [1, 3] and sorted(f.host.closed) == [1, 2, 3]
+    assert f.claim(3).holder == Holder(OTHER, "codex")
+    brief = f.prompts[-1][2]
+    assert "**1. Which one?**" in brief and "- b" in brief and "Take a." in brief
+    assert "Mind the tabs." in brief and MARKER_PREFIX not in brief
+
+
+def test_an_answered_question_is_not_repeated_in_later_briefs(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train", most=1)
+    f.implement = lambda number: ASKS
+    f.new_issues(issue(1))
+    f.manager.tick()
+    f.implement = lambda number: None
+    for comment, body in ((50, "Take a."), (90, "One more thing.")):
+        f.say(1, comment, body)
+        f.new_issues(f.host.issues[1])
+        f.later()
+    assert f.runs_of("implement") == [1, 1, 1]
+    assert "Which one?" in f.prompts[-2][2] and "Which one?" not in f.prompts[-1][2]
+
+
+@pytest.mark.parametrize("asks", [False, True])
+def test_an_issue_that_cannot_be_finished_leaves_and_the_others_are_shipped_without_it(
+    tmp_path: Path, asks: bool
+) -> None:
+    f = BundleFixture(tmp_path)
+    step = "needs-input" if asks else "failed"
+
+    def work(number: int) -> RunReport | None:
+        if number != 1:
+            return None
+        if not f.workspace.trees[1]:
+            f.commits(1, 1, 2, 3)
+            return leaves(2, *([QUESTION] if asks else []))
+        assert f.claim(2).state is ClaimState.RELEASED and f.claim(2).step == step
+        assert f.verified == 0 and not f.workspace.pushes
+        take_out(f, 1, 2)
+        return RunReport("s", Outcome("done", "ok"))
+
+    f.implement = work
     f.three()
+    f.later()
+    assert f.runs_of("implement") == [1, 1] and "- + part (#2)" in f.prompts[-1][2]
+    assert f.verified == 1 and sorted(f.host.closed) == [1, 3]
+    body = f.host.pulls[100].body
+    assert body.endswith("\n\nCloses #1\nCloses #3") and "change of 2" not in body
+    assert f.host.worker_label[2] == f"worker:{step}" and f.claim(2).bundle is None
+    assert "The format is unknown." in f.told(2)
+    assert ("**1. Which one?**" in f.told(2)) is asks
+
+    f.say(2, 90, "It is CSV.")
+    f.new_issues(f.host.issues[2])
+    f.later()
+    assert sorted(f.host.closed) == [1, 2, 3] and "It is CSV." in f.prompts[-1][2]
+    assert ("Which one?" in f.prompts[-1][2]) is asks
+
+
+def test_an_issue_that_leaves_at_the_train_gives_up_its_closing_line(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.three()
+
+    def work(number: int) -> RunReport:
+        take_out(f, 1, 2)
+        return leaves(2, QUESTION)
+
+    f.implement = work
+    f.say(2, 60, "Also on Windows.")
+    f.later()
+    assert f.host.pulls[100].body.endswith("Closes #1\nCloses #3")
+    assert f.claim(1).step == f.claim(3).step == "train"
+    f.later()
+    # The comment was read before the question was asked: it is no answer to it.
+    assert f.runs_of("implement") == [1, 1] and f.claim(2).step == "needs-input"
+
+
+@pytest.mark.parametrize("kind", ["needs-input", "impossible"])
+def test_the_others_go_on_together_when_the_first_issue_leaves(tmp_path: Path, kind: str) -> None:
+    f = BundleFixture(tmp_path)
+
+    def work(number: int) -> RunReport | None:
+        if number == 1 and not f.workspace.trees[1]:
+            f.commits(1, 1, 2)
+            return RunReport("s", Outcome(kind, "Unclear.", questions=(QUESTION,)))  # type: ignore[arg-type]
+        if number == 1:
+            take_out(f, 1, 2)
+        return None
+
+    f.implement = work
+    f.three()
+    f.later()
+    assert f.runs_of("understand") == [1] and f.runs_of("implement") == [1, 2]
+    assert sorted(f.host.closed) == [2, 3] and len(f.host.pulls) == 1
+    assert f.host.pulls[100].body.endswith("\n\nCloses #2\nCloses #3")
+    assert f.claim(1).step == "needs-input" and f.claim(1).state is ClaimState.RELEASED
+    assert f.claim(1).bundle == Bundle(1, (), agreed=True, left=(2, 3))
+
+    f.say(1, 90, "Take a.")
+    f.new_issues(f.host.issues[1])
+    f.later()
+    assert "- + part (#2)" in f.prompts[-1][2]
+    assert sorted(f.host.closed) == [1, 2, 3]
+    assert f.host.pulls[101].body.endswith("\n\nCloses #1")
+
+
+def test_another_manager_may_take_the_others_after_the_first_issue_left(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+
+    def work(number: int) -> RunReport | None:
+        f.manager.workers[0].enabled = False  # this machine takes nothing more
+        return ASKS
+
+    f.implement = work
+    f.three()
+    f.later()
+    assert not f.host.closed and f.runs_of("implement") == [1]
+    assert {f.host.worker_label[n] for n in (2, 3)} == {"worker:queued"}
+
+    f.implement = lambda number: None
+    f.manager = another_manager(f)
+    f.new_issues(*(f.host.issues[n] for n in (3, 2, 1)))
+    f.manager.tick()
+    f.later()
+    assert sorted(f.host.closed) == [2, 3] and f.runs_of("implement") == [1, 2]
+    assert {f.claim(n).holder for n in (2, 3)} == {Holder(OTHER, "codex")}
+
+
+@pytest.mark.parametrize("writes", range(4))
+def test_a_crash_while_the_first_issue_leaves_loses_none_of_the_others(
+    tmp_path: Path, writes: int
+) -> None:
+    f = BundleFixture(tmp_path)
+    leave, set_bundle, done = f.coordinator.leave, f.coordinator.set_bundle, [0]
+
+    def cut(write: Callable[..., ClaimHandle]) -> Callable[..., ClaimHandle]:
+        def step(*args: object, **kwargs: object) -> ClaimHandle:
+            if f.runs_of("implement") == [1]:
+                if done[0] == writes:
+                    done[0] = -1
+                    raise RuntimeError("power cut")
+                done[0] += 1 if done[0] >= 0 else 0
+            return write(*args, **kwargs)
+
+        return step
+
+    object.__setattr__(f, "coordinator", _Cut(f, cut(leave), cut(set_bundle)))
+    f.implement = lambda number: ASKS if number == 1 else None
+    f.three()
+    for _ in range(6):
+        f.later()
+    assert (done[0] == -1) == (writes < 3)  # two issues let go, and the first one's own claim
+    assert sorted(f.host.closed) == [2, 3] and f.claim(1).step == "needs-input"
+    assert f.runs_of("implement").count(2) == 1
+
+
+class _Cut:
+    """The fixture's coordinator, cut off at one of the writes that hand the lead on."""
+
+    def __init__(
+        self,
+        f: BundleFixture,
+        leave: Callable[..., ClaimHandle],
+        set_bundle: Callable[..., ClaimHandle],
+    ) -> None:
+        self._coordinator, self.leave, self.set_bundle = f.coordinator, leave, set_bundle
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._coordinator, name)
+
+
+def test_an_answer_that_came_before_the_question_was_posted_is_not_lost(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.unclear = {2}
+    f.new_issues(*(issue(n, minutes=n) for n in (1, 2, 3)))
+    f.say(3, 40, "Read by the run.")
+
+    def meanwhile(report: RunReport) -> RunReport:
+        f.say(2, 30, "It is CSV.")
+        return report
+
+    f.understand = meanwhile
+    f.manager.tick()
+    f.understand = lambda report: report
+    f.new_issues(f.host.issues[2])
+    f.later()
+    assert sorted(f.host.closed) == [1, 2, 3] and "It is CSV." in f.prompts[-1][2]
+
+
+def test_a_question_of_the_first_issue_holds_the_bundle_once_its_pull_request_is_open(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path, method="train")
+    f.three()
+    f.implement = lambda number: ASKS
+    f.say(1, 60, "One more thing.")
+    f.later()
     for number in (1, 2, 3):
         assert f.host.worker_label[number] == "worker:needs-input"
         assert f.claim(number).state is ClaimState.RELEASED
     assert "Worked together with #1" in f.told(3)
     f.later()
-    assert f.runs_of("implement") == [1]
+    assert f.runs_of("implement") == [1, 1]
 
     f.implement = lambda number: None
-    f.say(3, 50, "Take a.")
+    f.say(3, 90, "Take a.")
     f.new_issues(f.host.issues[3])
     f.manager.tick()
     f.later()
-    assert f.runs_of("implement") == [1, 1] and "Take a." in f.prompts[-1][2]
-    assert sorted(f.host.closed) == [1, 2, 3]
+    assert f.runs_of("implement") == [1, 1, 1]
+    assert "Take a." in f.prompts[-1][2] and "Which one?" in f.prompts[-1][2]
+    assert {f.claim(n).step for n in (1, 2, 3)} == {"train"}
 
 
 def test_two_managers_racing_never_work_one_issue_twice(tmp_path: Path) -> None:
@@ -261,17 +517,18 @@ def test_two_managers_racing_never_work_one_issue_twice(tmp_path: Path) -> None:
             )
         return join(number, *args, **kwargs)  # type: ignore[arg-type]
 
-    f.watch.coordinator = _Racing(f, beaten)  # type: ignore[assignment]
+    f.watch.coordinator = _Racing(f, join=beaten)  # type: ignore[assignment]
     f.manager.tick()
     assert sorted(f.host.closed) == [1, 3]
     assert f.claim(2).holder == Holder(OTHER, "codex") and f.claim(2).state.holds
 
 
 class _Racing:
-    """The fixture's coordinator with another ``join``."""
+    """The fixture's coordinator with other methods in place of some of its own."""
 
-    def __init__(self, f: BundleFixture, join: Callable[..., ClaimHandle | None]) -> None:
-        self._coordinator, self.join = f.coordinator, join
+    def __init__(self, f: BundleFixture, **replaced: Callable[..., object]) -> None:
+        self._coordinator = f.coordinator
+        self.__dict__.update(replaced)
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._coordinator, name)
@@ -394,8 +651,8 @@ def test_a_skipped_issue_is_taken_out_with_its_commits_and_its_closing_line(
 @pytest.mark.parametrize("how", ["closed", "skipped"])
 def test_the_others_go_on_when_their_leader_is_closed_or_skipped(tmp_path: Path, how: str) -> None:
     f = BundleFixture(tmp_path)
-    asks = RunReport("s", Outcome("needs-input", "Unclear.", questions=(QUESTION,)))
-    f.implement = lambda number: asks
+    cut = RunCutOff("time", "2 h")
+    f.implement = lambda number: RunReport("s", None, cut_off=cut)
     f.three()
     f.implement = lambda number: None
     if how == "closed":
@@ -504,6 +761,92 @@ def test_candidates_nobody_judged_before_a_crash_are_let_go(tmp_path: Path) -> N
     assert sorted(f.host.closed) == [1, 2, 3]
 
 
+def statistics(f: BundleFixture, records: list[RunRecord]) -> tuple[LedgerRow, int]:
+    """What the cockpit makes of the claims and of the local history, which must agree."""
+    shared = fleet_records(f.watch.name, [f.claim(n) for n in sorted(f.store.issues())])
+    found = []
+    for runs in (merged_history([], shared), merged_history(records, shared)):
+        (row,) = model_ledger(runs)
+        found.append((row, kpis(runs, f.clock.now()).total))
+    assert found[0] == found[1]
+    return found[0]
+
+
+@pytest.mark.parametrize("method", ["squash", "train"])
+def test_a_run_of_three_issues_adds_three_merges_and_its_time_and_cost_once(
+    tmp_path: Path, method: str
+) -> None:
+    f = BundleFixture(tmp_path, method=method)
+    records: list[RunRecord] = []
+    f.manager.on_finished = records.append
+
+    def spend(number: int) -> None:
+        f.clock.advance(timedelta(minutes=30))
+        f.manager.workers[0].cost_usd = 1.5
+
+    f.implement = spend
+    f.three()
+    took = timedelta(minutes=30)
+    if method == "train":
+        assert [r.verdict for r in records] == ["handed-over"] * 3
+        f.host.pulls[100] = replace(f.host.pulls[100], merged=True, state="closed", merge_sha="5a")
+        f.later(timedelta(minutes=6))
+        took += timedelta(minutes=6)  # the merge is credited to the run that handed it over
+    for number in (1, 2, 3):
+        (run,) = f.claim(number).runs
+        assert (run.verdict, run.issues, run.cost_usd) == ("merged", (1, 2, 3), 1.5)
+    merges = [r for r in records if r.verdict == "merged"]
+    assert sorted(r.issue for r in merges) == [1, 2, 3]
+    assert {(r.issues, r.cost_usd) for r in merges} == {((1, 2, 3), 1.5)}
+    row, total = statistics(f, merges)
+    assert total == 3 and (row.runs, row.merged, row.merge_share) == (1, 3, 1.0)
+    assert row.work_time == took and row.cost_usd == pytest.approx(1.5)
+
+
+def test_only_the_issues_still_in_the_bundle_share_its_run(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    f.unfit = {2}
+    f.three()
+    assert f.claim(1).runs[0].issues == f.claim(3).runs[0].issues == (1, 3)
+    (alone,) = f.claim(2).runs  # its own, right after
+    assert alone.issues == () and f.runs_of("implement") == [1, 2]
+
+
+@pytest.mark.parametrize("agreed", [False, True])
+def test_a_crashed_run_counts_for_the_issues_that_were_agreed_on(
+    tmp_path: Path, agreed: bool
+) -> None:
+    f = BundleFixture(tmp_path)
+
+    def crash(anything: object) -> RunReport:
+        raise RuntimeError("power cut")
+
+    if agreed:
+        f.implement = crash
+    else:
+        f.understand = crash
+    f.three()
+    recorded = {n: [run.verdict for run in f.claim(n).runs] for n in (1, 2, 3)}
+    assert recorded == {1: ["crashed"], 2: ["crashed"] * agreed, 3: ["crashed"] * agreed}
+    assert f.claim(1).runs[0].issues == ((1, 2, 3) if agreed else ())
+
+
+def test_a_claim_that_cannot_be_written_keeps_the_run_from_no_other_issue(tmp_path: Path) -> None:
+    f = BundleFixture(tmp_path)
+    records: list[RunRecord] = []
+    f.manager.on_finished = records.append
+
+    def fails(issue: int, entry: RunEntry, attempts: int = 5) -> None:
+        if issue == 2:
+            raise GitHubError(502, "bad gateway")
+        f.coordinator.record_run(issue, entry, attempts)
+
+    f.watch.coordinator = _Racing(f, record_run=fails)  # type: ignore[assignment]
+    f.three()
+    assert [len(f.claim(n).runs) for n in (1, 2, 3)] == [1, 0, 1]
+    assert [r.issue for r in records] == [1, 2, 3]
+
+
 def test_given_fewest_issues_first_when_bundled_then_the_others_no_longer_wait(
     tmp_path: Path,
 ) -> None:
@@ -561,3 +904,38 @@ def test_given_a_backlog_limit_when_bundled_then_every_issue_of_the_bundle_count
     jobs.pop()()
     f.manager.tick()
     assert f.claim(3).state.holds
+
+
+def test_given_a_backlog_limit_when_the_first_issue_leaves_then_the_others_still_count(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    f.watch.backlog = BacklogFilter(limit=3)
+    backlog(f, *(old(n) for n in range(1, 7)))
+
+    def ask(number: int) -> RunReport:
+        f.manager.workers[0].enabled = False  # the others wait for a worker
+        return ASKS
+
+    f.implement = ask
+    for _ in range(4):
+        f.later()
+    assert f.claim(2).companions == (3,) and f.claim(2).state is ClaimState.RELEASED
+    assert 4 in f.host.worker_label  # the place of the first one, which waits for an answer
+    assert not {5, 6} & set(f.host.worker_label)
+
+
+def test_given_low_space_when_an_issue_would_fail_then_the_bundle_is_paused_together(
+    tmp_path: Path,
+) -> None:
+    f = BundleFixture(tmp_path)
+    f.shortage = "1.0 GB free, 5 GB needed"
+    f.implement = lambda number: leaves(2)
+    f.three()
+    assert {f.claim(n).state for n in (1, 2, 3)} == {ClaimState.PAUSED}
+    assert f.host.worker_label[2] == "worker:paused" and "I gave up" not in f.told(2)
+
+    f.shortage, f.implement = "", lambda number: None
+    f.later(timedelta(hours=2))
+    f.later()
+    assert sorted(f.host.closed) == [1, 2, 3]

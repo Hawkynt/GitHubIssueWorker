@@ -61,8 +61,9 @@ def execute_result(
     issue: int = 73,
     worker: str = "worker.1",
     adapter: AgentAdapter | None = None,
+    slot: WorkerSlot | None = None,
 ) -> tuple[Path, RunReport]:
-    slot = WorkerSlot(name=worker, agent="claude", account="account")
+    slot = slot or WorkerSlot(name=worker, agent="claude", account="account")
     path = runtime._new_log(slot, repository, issue)
     tree = runtime.home / "cache" / "worktree"
     tree.mkdir(parents=True, exist_ok=True)
@@ -77,7 +78,12 @@ def execute_result(
 
     monkeypatch.setattr(wiring, "run_invocation", process)
     report = wiring.execute(
-        adapter or ClaudeAdapter("unused"), AgentRun(tree, "Work on this issue"), 10, path, worker
+        adapter or ClaudeAdapter("unused"),
+        AgentRun(tree, "Work on this issue"),
+        10,
+        path,
+        worker,
+        on_usage=lambda usage: runtime._add_cost(slot, usage),
     )
     return path, report
 
@@ -200,6 +206,19 @@ def test_retries_and_continuations_within_one_second_keep_separate_records(
     for path, cost in zip(paths, (0.125, 0.25, None), strict=True):
         assert path.read_text(encoding="utf-8") == output(cost)
         assert metadata(path)["cost_usd"] == cost
+
+
+def test_a_worker_adds_up_what_its_agent_runs_cost_also_a_stopped_one(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slot = WorkerSlot(name="worker.1", agent="claude", account="account")
+    execute_result(runtime, monkeypatch, ProcessResult(0, output(None), ""), slot=slot)
+    assert slot.cost_usd is None
+    execute_result(runtime, monkeypatch, ProcessResult(0, output(0.25), ""), slot=slot)
+    stopped = ProcessResult(1, output(0.5), "", killed=True)
+    with pytest.raises(RunStopped):
+        execute_result(runtime, monkeypatch, stopped, slot=slot)
+    assert slot.cost_usd == 0.75
 
 
 def test_different_issues_repositories_and_workers_keep_their_own_data(

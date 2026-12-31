@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -338,3 +339,12 @@ def test_a_claim_says_which_bundle_it_belongs_to_and_an_old_one_says_nothing() -
     assert leader.leader is None and leader.companions == (44, 45)
     for one in (claim, companion, leader):
         assert Claim.from_json(one.to_json()) == one
+
+
+def test_a_bundles_run_names_its_issues_and_its_cost_in_the_claim() -> None:
+    entry = replace(_run(0), issues=(42, 43), cost_usd=0.25)
+    data = entry.to_json()
+    assert data["issues"] == [42, 43] and data["costUsd"] == 0.25
+    assert RunEntry.from_json(data) == entry
+    alone = _run(0).to_json()
+    assert "issues" not in alone and "costUsd" not in alone
