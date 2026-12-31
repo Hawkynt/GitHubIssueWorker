@@ -246,6 +246,10 @@ class DefaultsSettings(_Settings):
     merge_method: MergeMethod = "squash"
     ci_repair_attempts: int = Field(default=3, ge=0)
     process_backlog: bool = False
+    backlog_limit: int | None = Field(default=None, ge=1)
+    """How many backlog issues are queued or in work at once (F2.9)."""
+    backlog_labels: list[str] = Field(default_factory=list)
+    backlog_exclude_labels: list[str] = Field(default_factory=list)
     create_missing_labels: bool = False
     max_active_issues_per_repository: int = Field(default=4, ge=1)
     priority: int = Field(default=1, ge=1)
@@ -283,6 +287,9 @@ class RepositorySettings(_Settings):
     merge_method: MergeMethod | None = None
     ci_repair_attempts: int | None = Field(default=None, ge=0)
     process_backlog: bool | None = None
+    backlog_limit: int | None = Field(default=None, ge=1)
+    backlog_labels: list[str] | None = None
+    backlog_exclude_labels: list[str] | None = None
     create_missing_labels: bool | None = None
     max_active_issues_per_repository: int | None = Field(default=None, ge=1)
     priority: int | None = Field(default=None, ge=1)

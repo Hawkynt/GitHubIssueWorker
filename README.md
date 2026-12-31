@@ -873,6 +873,28 @@ verified, gate-checked commits.
 **Presence** on `refs/ghiw/managers/<manager>` is renewed every 15 minutes. It feeds the UI's fleet
 view, the *unserved* check, and shared account limits. It never decides a takeover, only the claim
 does. A manager not seen for an hour shows as offline, and its presence ref is pruned after 30 days.
+It is published as soon as the manager has confirmed access to the repository, also while the manager
+is paused or finishes its last runs before it exits. Per account it holds the number of running workers and, for a
+[paced](#-usage-limits) account, `workers.max`, the current number and the latest weekly reading:
+
+```json
+{
+  "manager": "office-pc-7f3a",
+  "since": "2026-10-30T07:58:10.120000+00:00",
+  "renewedAt": "2026-10-30T12:13:12.480000+00:00",
+  "accounts": {
+    "ca978112ca1bbdca": {
+      "running": 2, "max": 4, "workers": 3,
+      "reading": {
+        "at": "2026-10-30T12:00:04+00:00", "used": 0.46, "resetsAt": "2026-11-02T08:00:00+00:00"
+      }
+    }
+  }
+}
+```
+
+An account appears as the start of the SHA-256 of its name, because a proposed name holds the login's
+e-mail address and everybody who can read the repository can read its refs.
 
 **Nothing stalls.** Every way an issue can get stuck has a recovery:
 
@@ -1003,6 +1025,21 @@ left:
   a model call. Its weekly line for all models counts; an account without a five-hour limit has only
   that one. An agent that cannot tell leaves its account at `workers.min`.
 - `stopClaimingAt` does not hold a paced account back in its weekly window.
+
+**Managers on one account share the number.** They find each other through their
+[presence](#-fleet-coordination), so they need a watched repository in common and the same account
+name. Together they run no more than the number, and never more than `workers.max`:
+
+- The workers of every manager seen within the last hour count, also those of one that does not pace
+  the account. A manager not seen for an hour counts for nothing.
+- With a different `workers.max` on each, the lowest one holds while its manager is online.
+- There is one number: a manager takes over the decision made on the latest reading. What the others
+  use needs no extra sum, since the account's rate already contains it.
+- Before it starts a run, a manager announces it in its presence and then reads the others'. If that
+  makes too many, it takes the announcement back and the issue waits for the next poll.
+- A manager that comes online starts nothing on a shared account until the others have renewed their
+  presence and so know of it, at most about 15 minutes. A restart within the hour does not wait.
+- A manager that does not pace the account starts its runs without asking.
 
 **Memory is a limit too.** No run starts, on any account, while the machine has less than
 `manager.minAvailableMemoryGb` (default 6 GB) of memory available. The issue waits in the queue, a
@@ -1141,6 +1178,9 @@ first, and a moved UI listener reopens on its new address.
     "mergeMethod": "squash",
     "ciRepairAttempts": 3,
     "processBacklog": false,
+    "backlogLimit": null,
+    "backlogLabels": [],
+    "backlogExcludeLabels": [],
     "createMissingLabels": false,
     "maxActiveIssuesPerRepository": 4,
     "priority": 1,
@@ -1168,7 +1208,7 @@ first, and a moved UI listener reopens on its new address.
 | `trustedUsers` | `[]` | Logins trusted in addition to everyone with write access. |
 | `ui.port`, `ui.bind`, `ui.token` | 8765, loopback, none | The local UI. A non-loopback `bind` requires a `token`. |
 | `accounts.<name>` | `{}` | An account workers bill against; usage limits are shared by all its workers. Each worker runs one issue at a time; add an agent again to run more at once. An older `maxConcurrentRuns` of N is read once as N workers. |
-| `accounts.<name>.workers.min`, `.max` | 1, off | How many of the account's workers run at once, following its weekly quota; see [Usage limits](#-usage-limits). Without `max` the account is not paced and all its workers run. |
+| `accounts.<name>.workers.min`, `.max` | 1, off | How many of the account's workers run at once, on all managers together, following its weekly quota; see [Usage limits](#-usage-limits). Without `max` the account is not paced and all its workers run. |
 | `accounts.<name>.useUpBefore.from`, `.to` | 24 h, 6 h | The weekly quota of a paced account shall be used up between `from` and `to` before its reset. Durations may be written as `24:00:00` or `1.00:00:00`. |
 | `modelColors.anthropic` `.openai` `.google` `.meta` `.xai` `.deepseek` `.nvidia` `.alibaba` `.mistral` `.moonshot` `.zai` `.other` | `70/50`, `240/30`, `159/30`, `210/20`, `291/20`, `187/20`, `131/20`, `32/20`, `108/20`, `268/20`, `7/20`, `329/50` | A model maker's hue segment: its centre on the OKLCH colour wheel and its width in degrees; the defaults do not overlap. A model's maker is read from its brand or model line (`Llama` Meta, `Grok` xAI, `Nemotron` NVIDIA, `Qwen` Alibaba, `Mistral`/`Codestral` Mistral, `Kimi` Moonshot, `GLM` Z.ai). A model's hue is picked inside its maker's segment by the model's name (`opus`, `sonnet`, `haiku`, `fable`) and does not move when only the version changes. Makers not named share `other`, each keeping a fixed part of it. A segment that sets only `hue` or only `width` keeps its maker's default for the other. |
 | `workers[].name` | — | Unique on this manager. Together with the manager id it is the claim holder. |
@@ -1199,6 +1239,9 @@ first, and a moved UI listener reopens on its new address.
 | `mergeMethod` | `squash` | `squash`, `merge` or `rebase`: used when the repository allows it, else the first allowed method. `train`: hand the pull request to the repository's [merge train](#merge-trains) and take the next issue. `auto`: `train` when the default branch has `.github/workflows/train.yml`, else `squash`. |
 | `ciRepairAttempts` | 3 | Red-CI repair rounds before asking. |
 | `processBacklog` | `false` | Also queue issues that were already open before the repository was watched, including when switched on later: they are listed once per start and whenever it is switched on. Off, so adding a repository never starts a flood. |
+| `backlogLimit` | none | How many backlog issues one manager keeps queued or in work at once; the next follows when one is finished or waits for a person. Without it every backlog issue is queued at once, and each queued issue costs a request per poll. |
+| `backlogLabels` | `[]` | Only backlog issues carrying all of these labels are taken up. Case is ignored. |
+| `backlogExcludeLabels` | `[]` | Backlog issues carrying any of these labels are left alone, such as `status:blocked`, `type:epic` or `roadmap`. |
 | `createMissingLabels` | `false` | Let triage create a label that does not exist yet. The `worker:*` labels are always created. |
 | `priority` | 1 | With `fleet.order: "weight"`, the repository's share of the workers while several repositories wait for one: 2 gets about twice the running issues of 1. Every waiting repository still gets its turn. |
 | `maxActiveIssuesPerRepository` | 4 | Fleet-wide soft limit of live working and paused claims in one repository, including takeover grace. Defaults to 4; a repository override takes precedence. |
@@ -1361,6 +1404,14 @@ operational items, demonstrated on a real repository. Commits that implement an 
   every mode and stops a run in progress at its next checkpoint.
 - [ ] 🟦 **F2.8** Optional webhook receiver as an alternative to polling, for hosts that are
   reachable.
+- [x] 🟧 **F2.9** The backlog, the issues opened before the watch began, is taken up in portions and by
+  label. `backlogLabels` must all be there, none of `backlogExcludeLabels` may be; an issue whose
+  labels change joins or leaves. At most `backlogLimit` of them are queued or in work at once on one
+  manager, `priority:*` first, then the oldest pending event; the next follows when one is finished
+  or waits for a person. An issue that is left out or not yet its turn gets no label, claim or
+  request of its own, and a trusted comment on it is still answered. Issues opened after the watch
+  began are never limited or filtered. A changed limit or filter applies live. The first watch reads
+  the open issues only, never the closed ones.
 
 ### F3 — Queue and state
 
@@ -1694,8 +1745,10 @@ operational items, demonstrated on a real repository. Commits that implement an 
 - [x] 🟥 **F13.9** The weekly quota is read from the agent where it can tell. `claude -p /usage`,
   tested against captured output, with and without a five-hour limit.
 - [x] 🟧 **F13.10** No new run below `manager.minAvailableMemoryGb` of available memory (default 6).
-- [ ] 🟧 **F13.11** Managers on one account share its number of workers through their presence
-  (F11.10): together they run no more than `workers.max`.
+- [x] 🟧 **F13.11** Managers on one account share its number of workers through their presence
+  (F11.10): together they run no more than `workers.max`, the lowest one when they differ. An offline
+  manager counts for nothing; one that comes back starts nothing until the others know of it. Tested
+  with two managers on one account, and with both starting the last run at the same time.
 - [ ] 🟧 **F13.12** The weekly quota of a `codex` account is read from Codex.
 - [x] 🟧 **F13.13** The UI and `status` show a paced account's weekly use and its number of workers.
 

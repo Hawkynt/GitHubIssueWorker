@@ -67,6 +67,17 @@ def test_given_a_busy_preferred_worker_then_another_takes_the_issue_at_once() ->
     assert [run.worker for run in f.runs] == ["other"]
 
 
+def test_given_no_place_left_on_the_preferred_workers_account_then_another_takes_the_issue() -> (
+    None
+):
+    f = Fixture([slot("other", account="b", priority=5), slot("painter", account="a")])
+    f.manager.reserve = lambda account: account == "b"
+    f.watch.areas = (Area("area:ui", worker="painter"),)
+    f.new_issues(issue(1, UI))
+    f.manager.tick()
+    assert [run.worker for run in f.runs] == ["other"]
+
+
 def test_given_a_routing_label_then_it_wins_over_the_preferred_worker() -> None:
     f = Fixture([slot("painter"), slot("codex", "codex")])
     f.watch.areas = (Area("area:ui", worker="painter"),)
